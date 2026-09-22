@@ -299,7 +299,27 @@ to reproduce real SAS CANCORR's own `OUT=` column names. Scope cuts: no
 significance testing (no Wilks' Lambda / approximate F tests — only the
 canonical correlation coefficients themselves are printed), and WITH-side
 scores are not included in `OUT=` (real SAS's `OUT=` has both sides; only
-the VAR side is implemented here)), and `SURVEYSELECT`
+the VAR side is implemented here)), `MDS` (multidimensional scaling via
+scikit-learn's `manifold.MDS` — `VAR var1 var2 ...;` names at least 2
+numeric columns (required) treated as raw coordinate data, from which
+`sklearn.manifold.MDS`'s own default `metric='euclidean'` behavior derives
+pairwise Euclidean dissimilarities internally — a deliberate scope cut
+versus real SAS MDS's much richer input-data-type/`LEVEL=`/`CONDITION=`/
+`SHAPE=` options for pre-supplied dissimilarity-matrix input, which aren't
+implemented here. A `DIMENSION=k` PROC-statement option picks the number
+of output dimensions, defaulting to `2`, matching real SAS MDS's own
+default; it's the only tuning option supported. Fits with a fixed
+`random_state` and `n_init=4` for deterministic output — MDS's SMACOF
+algorithm is otherwise nondeterministic across runs, the same rationale
+`FASTCLUS`'s `KMeans` fit fixes `random_state` for. Prints "The MDS
+Procedure", the achieved stress value (`MDS.stress_`), and a rounded
+preview of the embedded coordinates. `OUTPUT OUT=`/`OUT=` (same dual-form
+handling as `PRINCOMP`/`FACTOR`/`CANCORR`) gets the fit-subset rows
+(missing `VAR` values dropped) augmented with 1-based `Dim1..DimK`
+embedding-coordinate columns, real SAS MDS's own naming convention for
+these. Scope cuts: Euclidean-distance-from-raw-coordinates only, no
+pre-supplied dissimilarity matrix input; no `INDIVIDUAL`/`MATRIX` output
+beyond the coordinate table), and `SURVEYSELECT`
 (simple random sampling — `METHOD=SRS`, the only supported method and
 real SAS's own default, so `METHOD=` can be omitted entirely; exactly
 one of `N=n` (an exact sample size) or `SAMPRATE=rate` (a proportion,
@@ -726,7 +746,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `CORR`/`REG`/`LOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
-  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`HPFOREST` raise a clear
+  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`HPFOREST`/`MDS` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),

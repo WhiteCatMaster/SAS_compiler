@@ -3057,6 +3057,83 @@ def proc_cancorr_fit(df: pd.DataFrame, var_list: list, with_list: list) -> pd.Da
     return result
 
 
+def proc_mds_fit(df: pd.DataFrame, cols: list, k: int = 2) -> pd.DataFrame:
+    """Multidimensional scaling (scikit-learn's `manifold.MDS`). `cols`
+    (SAS's `VAR` list, required -- at least 2 variables, mirroring
+    proc_cancorr_fit's "must each name at least one variable" guard,
+    extended here since pairwise distances need at least 2 dimensions to
+    be meaningful) are coerced numeric and rows with any missing value
+    among them are dropped, the same `.notna().all(axis=1)` masking
+    pattern every other multivariate PROC here uses.
+
+    Unlike PRINCOMP/FACTOR/CANCORR, the VAR columns are *not* standardized
+    before fitting -- real SAS MDS operates on a dissimilarity matrix (or
+    raw coordinate data it derives one from) rather than a
+    correlation/covariance structure, so there's no PRINCOMP-style
+    "eigenvalues of the correlation matrix" rationale for standardizing
+    here, and `sklearn.manifold.MDS` itself has no such convention either.
+
+    Scope cuts versus real SAS MDS (a much richer procedure): only
+    Euclidean distance computed from raw VAR-column coordinate data is
+    supported -- no pre-supplied dissimilarity/distance matrix input, and
+    none of real SAS MDS's `LEVEL=`/`CONDITION=`/`SHAPE=` measurement-level
+    options for how input data should be interpreted (this reproduces
+    `sklearn.manifold.MDS`'s own default `metric='euclidean'`/metric-MDS
+    behavior). `DIMENSION=` (here, `k`) is the only tuning option; no
+    `INDIVIDUAL`/`MATRIX`/other output beyond the fitted coordinate table.
+    Fit with a fixed `random_state`, `n_init > 1`, and an explicit
+    `init="random"` (silencing a FutureWarning about that parameter's
+    default changing in a future scikit-learn release, without changing
+    this function's own current behavior) for determinism and embedding
+    quality -- MDS's SMACOF fitting algorithm is otherwise nondeterministic
+    (sensitive to random initialization) across runs, the same reason
+    `proc_fastclus_fit`'s KMeans call also fixes `random_state`.
+
+    Prints "The MDS Procedure", the achieved stress value (`MDS.stress_`,
+    the fitted embedding's sum-of-squared dissimilarity-vs-distance
+    error -- lower is a better fit), and a preview of the embedded
+    coordinates (head of the table, rounded, mirroring PRINCOMP/FACTOR's
+    printed-table rounding conventions). Returns the fit-subset rows
+    augmented with 1-based `Dim1..DimK` embedding-coordinate columns,
+    real SAS MDS's own naming convention for these."""
+    from sklearn.manifold import MDS
+
+    if len(cols) < 2:
+        raise RuntimeError(
+            "PROC MDS: VAR must name at least 2 variables"
+        )
+
+    sub = df[cols].apply(pd.to_numeric, errors="coerce")
+    mask = sub.notna().all(axis=1)
+    clean = sub[mask]
+
+    if len(clean) <= k:
+        raise RuntimeError(
+            f"PROC MDS: too few complete observations ({len(clean)}) to "
+            f"fit a model with DIMENSION={k}"
+        )
+
+    mds = MDS(n_components=k, random_state=0, n_init=4, init="random")
+    coords = mds.fit_transform(clean.to_numpy())
+
+    print("The MDS Procedure")
+    print(f"Number of Dimensions: {k}")
+    print(f"Stress: {mds.stress_:.6f}")
+    print()
+    coord_table = pd.DataFrame(
+        coords, index=clean.index,
+        columns=[f"Dim{i + 1}" for i in range(k)],
+    )
+    print("Configuration (first 10 observations)")
+    print(coord_table.head(10).round(4).to_string())
+    print()
+
+    result = df.loc[mask].copy()
+    for i in range(k):
+        result[f"Dim{i + 1}"] = coords[:, i]
+    return result
+
+
 def proc_discrim_fit(df: pd.DataFrame, class_var: str, var_names: list) -> pd.DataFrame:
     """Linear discriminant analysis / classification (scikit-learn's
     LinearDiscriminantAnalysis). `class_var` is the single grouping/
