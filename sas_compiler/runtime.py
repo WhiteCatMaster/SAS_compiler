@@ -2137,6 +2137,81 @@ def proc_quantreg_fit(df: pd.DataFrame, y: str, xs: list, quantile: float = 0.5,
     return result
 
 
+# Single source of truth for PROC COUNTREG's supported DIST= values,
+# shared between codegen's compile-time validation (which only needs the
+# key set, so this module stays importable from codegen.py without paying
+# for a statsmodels import at compiler-load time) and proc_countreg_fit's
+# own runtime validation below.
+COUNTREG_DIST_NAMES = frozenset({"poisson", "negbin"})
+
+
+def proc_countreg_fit(df: pd.DataFrame, y: str, xs: list, dist: str = "poisson",
+                       out_stats: dict | None = None):
+    """Fit a count-data regression (statsmodels'
+    discrete.discrete_model.Poisson or NegativeBinomial), print its
+    summary, and optionally return the input rows augmented with a
+    predicted-count column per `out_stats` (e.g. {'pred': ['predname']}) --
+    mirrors proc_reg_fit/proc_quantreg_fit's OUTPUT OUT= handling exactly,
+    just with PRED= (real SAS COUNTREG's own OUTPUT keyword for the fitted
+    mean count, mu = exp(X @ beta)) as the only recognized statistic
+    instead of P=/R=.
+
+    `dist` selects POISSON (the default, matching real SAS COUNTREG's own
+    default) or NEGBIN (Negative Binomial, NB2 parameterization --
+    estimates a single dispersion parameter alpha alongside the regression
+    coefficients; statsmodels' own default overdispersion model, and the
+    closest analogue to real SAS COUNTREG's own default NB2 dispersion).
+    Both fit with a log link internally (each estimator's own built-in
+    link), matching real SAS COUNTREG's default LINK=LOG.
+
+    Scope cuts (see codegen._gen_proc_countreg for where DIST= is
+    validated at compile time): no CLASS variable support (predictors are
+    always coerced to numeric, matching PROC REG's plain-numeric baseline
+    rather than PROC GLM/LOGISTIC's CLASS support); no zero-inflated or
+    hurdle model variants (real SAS COUNTREG's ZEROMODEL statement is not
+    implemented); no OFFSET=/exposure support (real SAS COUNTREG's
+    EXPOSURE option under MODEL's `/` clause is not parsed); no
+    alternative Negative Binomial parameterizations (only NB2 is fit,
+    not NB1/NB-P)."""
+    import statsmodels.api as sm
+    from statsmodels.discrete.discrete_model import NegativeBinomial, Poisson
+
+    dist_key = dist.lower()
+    if dist_key not in COUNTREG_DIST_NAMES:
+        raise ValueError(
+            f"PROC COUNTREG: unsupported DIST={dist!r}; supported "
+            "distributions are POISSON, NEGBIN"
+        )
+
+    sub = df[[y] + xs].apply(pd.to_numeric, errors="coerce").dropna()
+    if len(sub) <= len(xs):
+        raise RuntimeError(
+            f"PROC COUNTREG: too few complete observations ({len(sub)}) to "
+            f"fit a model with {len(xs)} predictor(s)"
+        )
+
+    X = sm.add_constant(sub[xs])
+    try:
+        if dist_key == "negbin":
+            model = NegativeBinomial(sub[y], X, loglike_method="nb2").fit(disp=0)
+        else:
+            model = Poisson(sub[y], X).fit(disp=0)
+    except Exception as e:
+        raise ValueError(
+            f"PROC COUNTREG: fit failed for DIST={dist!r}: {e}"
+        ) from e
+
+    print(f"The COUNTREG Procedure (DIST={dist_key.upper()})")
+    print(model.summary())
+    print(f"Log Likelihood: {model.llf:.4f}")
+    if not out_stats:
+        return None
+    result = df.loc[sub.index].copy()
+    for name in out_stats.get("pred", []):
+        result[name] = model.predict(X)
+    return result
+
+
 def _build_class_design_matrix(df: pd.DataFrame, y: str, xs: list, class_vars: list | None):
     """Shared by PROC GLM and PROC LOGISTIC: build a design matrix where
     predictors named in `class_vars` are dummy-encoded (drop_first) as
