@@ -426,7 +426,36 @@ resubstitution error rate only, no cross-validated pruning / `PRUNE=`
 tuning option (no `MAXBRANCH=`, `MINLEAFSIZE=`, `SPLITCRIT=`, ...); no
 `CODE=`/`RULES=` scoring-code export; no tree-plot/ODS graphics output
 (this compiler's `SGPLOT`-based plotting infrastructure is a separate
-feature, out of scope for this integration)), and
+feature, out of scope for this integration)),
+`HPFOREST` (random forest classification via scikit-learn's
+`RandomForestClassifier` — structurally almost identical to `HPSPLIT`
+above, its direct template, but fitting an ensemble of trees instead of
+a single tree. `CLASS target;` and the shared `MODEL target = x1 x2
+...;` syntax work exactly as in `HPSPLIT` (response on the CLASS
+statement and again on `MODEL`'s left-hand side, which must match;
+plain-numeric predictors on the right-hand side, no dummy-encoding). An
+`NTREES=n` PROC-statement option sets the number of trees in the
+forest; omitted, it defaults to scikit-learn's own default (100 trees).
+A `MAXDEPTH=n` PROC-statement option sets each tree's max depth, same
+meaning as `HPSPLIT`'s own `MAXDEPTH=`; omitted, it defaults to
+scikit-learn's own unlimited depth. Always prints "The HPFOREST
+Procedure" with the same resubstitution classification summary shape as
+`HPSPLIT` (confusion matrix plus resubstitution accuracy/error rate)
+plus a Variable Importance table (`feature_importances_`, scikit-
+learn's own average across all trees in the forest, one row per
+predictor). `OUTPUT OUT=`/`OUT=` (same dual-form handling as `HPSPLIT`)
+returns the fit-subset rows augmented with a predicted-class column
+named `_INTO_`. A fixed `random_state` is used internally so that
+compiled output is deterministic across runs — a random forest is
+otherwise nondeterministic (bootstrap sampling plus random feature
+subsets per split), unlike `HPSPLIT`'s single tree. Scope cuts:
+classification only (a `CLASS` statement is required, same as
+`HPSPLIT` — real SAS `HPFOREST` also supports regression forests, out
+of scope here); resubstitution error rate only, no out-of-bag (OOB)
+error estimate and no cross-validation (matching `HPSPLIT`'s own scope
+cut); `MAXDEPTH=`/`NTREES=` are the only supported tuning options (no
+`MTRY=`, `VOTE=`, `LEAFSIZE=`, ...); no `CODE=` scoring-code export; no
+tree-plot/ODS graphics output), and
 `ROBUSTREG` (robust linear regression via statsmodels
 `RLM` — structurally identical to `REG`, swapping ordinary least
 squares for M-estimation with Huber's T norm, so a handful of gross
@@ -697,7 +726,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `CORR`/`REG`/`LOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
-  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT` raise a clear
+  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`HPFOREST` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),
