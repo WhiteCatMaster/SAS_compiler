@@ -1350,6 +1350,8 @@ class CodeGen:
             self._gen_proc_discrim(proc)
         elif name == "hpsplit":
             self._gen_proc_hpsplit(proc)
+        elif name == "hpforest":
+            self._gen_proc_hpforest(proc)
         elif name == "robustreg":
             self._gen_proc_robustreg(proc)
         elif name == "quantreg":
@@ -2755,6 +2757,98 @@ class CodeGen:
         self.w(
             f"_classified = _r.proc_hpsplit_fit(_df, {class_var!r}, {xs!r}, "
             f"max_depth={max_depth!r})"
+        )
+        if out:
+            self._store_out(out_raw, out, "_classified")
+
+    def _gen_proc_hpforest(self, proc: A.ProcStep):
+        """PROC HPFOREST (random forest classification via scikit-learn's
+        RandomForestClassifier). Structurally almost identical to PROC
+        HPSPLIT (its direct template) -- an ensemble of trees rather
+        than a single tree. CLASS names the single categorical response
+        variable (required -- mirrors PROC DISCRIM/HPSPLIT's CLASS
+        groupvar requirement); MODEL target = x1 x2 ...; (the shared
+        MODEL syntax, parsed via _parse_model_stmt like REG/GLM/PLS/
+        HPSPLIT) names the response again on its left-hand side -- it
+        must match the CLASS variable -- and the numeric predictors on
+        its right-hand side. Predictors are treated as plain numeric
+        only, no dummy-encoding of categorical predictors (matching
+        HPSPLIT's own plain-numeric baseline; trees split numeric
+        thresholds natively so this isn't a real limitation).
+
+        NTREES=n (PROC-statement option) sets the number of trees in the
+        forest (n_estimators); omitted, it passes straight through to
+        scikit-learn's own default (100), matching this compiler's
+        "let scikit-learn's default stand in for the real SAS default"
+        philosophy used elsewhere (e.g. HPSPLIT's MAXDEPTH=). MAXDEPTH=n
+        sets each tree's max_depth, identical in meaning to HPSPLIT's
+        own MAXDEPTH=; omitted, it passes straight through to scikit-
+        learn's own default (None, unlimited depth).
+
+        OUTPUT OUT=/OUT= (dual-form, same handling as PROC HPSPLIT/
+        DISCRIM/FASTCLUS/PRINCOMP/PLS) gets the fit-subset rows
+        augmented with a predicted-class column named `_INTO_`
+        (mirroring HPSPLIT's own naming choice for the same kind of
+        column, not necessarily real SAS HPFOREST's own output variable
+        naming).
+
+        Like PROC HPSPLIT, the classification summary (resubstitution
+        confusion matrix + accuracy) plus a feature-importance table
+        (averaged across all trees in the forest, via scikit-learn's
+        native `.feature_importances_` on the fitted
+        RandomForestClassifier) are always printed, whether or not OUT=
+        was given.
+
+        Scope cuts (see runtime.proc_hpforest_fit's docstring for the
+        runtime-side detail): classification only (a CLASS statement is
+        required; real SAS HPFOREST also supports regression forests,
+        out of scope here -- omitting CLASS raises a compile error
+        rather than silently doing something else); resubstitution
+        error rate only, no out-of-bag (OOB) error estimate and no
+        cross-validation (matching PROC HPSPLIT/DISCRIM's own scope
+        cut); MAXDEPTH=/NTREES= are the only supported tuning options
+        (no MTRY=, VOTE=, LEAFSIZE=, ...); no CODE=/scoring-code export;
+        no tree-plot/ODS graphics output (this compiler's separate
+        SGPLOT-based plotting infrastructure, out of scope for this
+        integration). A fixed random_state is used internally for
+        reproducibility -- a random forest is otherwise nondeterministic
+        (unlike a single unconstrained decision tree, which HPSPLIT fits
+        deterministically in most cases), so this compiler pins it so
+        that compiled output is deterministic across runs."""
+        dsname = self._resolve_ds(proc)
+        class_clause = self._clause(proc, "class")
+        if not class_clause or len(class_clause) != 1:
+            raise CodegenError(
+                "PROC HPFOREST requires a CLASS statement with exactly one variable"
+            )
+        class_var = class_clause[0][0]
+        model_raw = self._clause(proc, "model")
+        if not model_raw:
+            raise CodegenError("PROC HPFOREST requires a MODEL statement")
+        y, xs = self._parse_model_stmt(model_raw)
+        if y != class_var:
+            raise CodegenError(
+                f"PROC HPFOREST: MODEL response {y!r} must match the CLASS "
+                f"variable {class_var!r}"
+            )
+        maxdepth_raw = proc.options.get("maxdepth")
+        max_depth = int(maxdepth_raw) if isinstance(maxdepth_raw, str) else None
+        ntrees_raw = proc.options.get("ntrees")
+        n_estimators = int(ntrees_raw) if isinstance(ntrees_raw, str) else None
+        output_clause = self._clause(proc, "output")
+        out = None
+        out_raw = None
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            out_raw = output_clause.get("out_raw")
+        elif isinstance(proc.options.get("out"), str):
+            out = normalize_dsname(proc.options["out"])
+            out_raw = proc.options["out"]
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_classified = _r.proc_hpforest_fit(_df, {class_var!r}, {xs!r}, "
+            f"max_depth={max_depth!r}, n_estimators={n_estimators!r})"
         )
         if out:
             self._store_out(out_raw, out, "_classified")

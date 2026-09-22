@@ -3223,6 +3223,108 @@ def proc_hpsplit_fit(df: pd.DataFrame, class_var: str, var_names: list,
     return result
 
 
+def proc_hpforest_fit(df: pd.DataFrame, class_var: str, var_names: list,
+                       max_depth: int | None = None,
+                       n_estimators: int | None = None) -> pd.DataFrame:
+    """PROC HPFOREST (random forest classification via scikit-learn's
+    RandomForestClassifier). Structurally close to proc_hpsplit_fit (its
+    direct template) -- an ensemble of trees rather than a single tree.
+    `class_var` is the single required categorical response (coerced to
+    a string, like proc_hpsplit_fit's class_var); `var_names` are the
+    numeric predictors, coerced with `pd.to_numeric` and treated as
+    plain numeric only -- no dummy-encoding of categorical predictors
+    (matching proc_hpsplit_fit's own plain-numeric baseline; trees split
+    numeric thresholds natively so this isn't a real limitation). Rows
+    with any missing value among `var_names` or `class_var` are dropped
+    before fitting, same masking pattern as proc_hpsplit_fit.
+
+    `max_depth`: None (MAXDEPTH= omitted) passes straight through to
+    scikit-learn's own default (unlimited depth), same as
+    proc_hpsplit_fit. `n_estimators`: None (NTREES= omitted) passes
+    straight through to scikit-learn's own default (100 trees), matching
+    this compiler's "let scikit-learn's own default stand in for the
+    real SAS default" philosophy used elsewhere.
+
+    A fixed `random_state` is passed to RandomForestClassifier so that
+    compiled output is deterministic across runs -- unlike a single
+    unconstrained decision tree (proc_hpsplit_fit), a random forest
+    draws bootstrap samples and random feature subsets per split, so it
+    is nondeterministic unless seeded.
+
+    Prints "The HPFOREST Procedure", the same resubstitution
+    classification summary shape as proc_hpsplit_fit (a confusion matrix
+    via `pd.crosstab(actual, predicted)` plus overall resubstitution
+    accuracy/error rate), and a feature-importance table
+    (`model.feature_importances_`, one row per predictor -- for a forest
+    this is scikit-learn's own average of each tree's importance, no
+    extra computation needed here).
+
+    Returns the fit-subset rows augmented with a predicted-class column
+    (`_INTO_`, mirroring proc_hpsplit_fit's naming choice for the same
+    kind of column -- not necessarily real SAS HPFOREST's own output
+    variable naming).
+
+    Scope cuts: classification only (a CLASS statement is required;
+    real SAS HPFOREST also supports regression forests when the target
+    isn't a CLASS variable, out of scope here), resubstitution error
+    rate only -- no out-of-bag (OOB) error estimate and no cross-
+    validation (matching proc_hpsplit_fit's own scope cut), MAXDEPTH=/
+    NTREES= are the only supported tuning options (no MTRY=, VOTE=,
+    LEAFSIZE=, ...), no CODE= scoring-code export, and no tree-plot/ODS
+    graphics output."""
+    from sklearn.ensemble import RandomForestClassifier
+
+    sub = df[var_names].apply(pd.to_numeric, errors="coerce")
+    sub[class_var] = df[class_var].astype(str)
+    mask = sub.notna().all(axis=1) & df[class_var].notna()
+    clean = sub[mask]
+
+    X = clean[var_names]
+    y = clean[class_var]
+
+    levels = sorted(y.unique())
+    if len(levels) < 2:
+        raise RuntimeError(
+            "PROC HPFOREST: the CLASS variable has fewer than 2 non-missing "
+            f"levels ({len(levels)}) -- classification requires at least "
+            "2 classes"
+        )
+    if len(clean) == 0:
+        raise RuntimeError(
+            "PROC HPFOREST: no complete observations to fit a model"
+        )
+
+    kwargs = {"max_depth": max_depth, "random_state": 0}
+    if n_estimators is not None:
+        kwargs["n_estimators"] = n_estimators
+    forest = RandomForestClassifier(**kwargs)
+    forest.fit(X, y)
+    pred = forest.predict(X)
+
+    print("The HPFOREST Procedure")
+    print()
+    print("Classification Summary (Resubstitution)")
+    ct = pd.crosstab(pd.Series(y.to_numpy(), name="Actual Class"),
+                      pd.Series(pred, name="Predicted Class"))
+    print(ct.to_string())
+    print()
+    accuracy = float((pred == y.to_numpy()).mean())
+    print(f"Resubstitution Accuracy: {accuracy:.4f}")
+    print(f"Resubstitution Error Rate: {1.0 - accuracy:.4f}")
+    print()
+    print("Variable Importance")
+    imp = pd.DataFrame({
+        "Variable": var_names,
+        "Importance": forest.feature_importances_,
+    }).sort_values("Importance", ascending=False).reset_index(drop=True)
+    print(imp.to_string(index=False))
+    print()
+
+    result = df.loc[mask].copy()
+    result["_INTO_"] = pred
+    return result
+
+
 # SAS METHOD= name (lowercased) -> scipy.cluster.hierarchy.linkage method=
 # name. WARD and WARDS are both accepted spellings for scipy's "ward".
 _CLUSTER_METHODS = {
