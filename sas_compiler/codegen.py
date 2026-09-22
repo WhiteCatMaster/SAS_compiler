@@ -1368,6 +1368,8 @@ class CodeGen:
             self._gen_proc_cancorr(proc)
         elif name == "mds":
             self._gen_proc_mds(proc)
+        elif name == "countreg":
+            self._gen_proc_countreg(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -2295,6 +2297,55 @@ class CodeGen:
             out_stats_lit = repr(self._output_stat_dict(output_clause))
         self.w(
             f"_scored = _r.proc_quantreg_fit(_df, {y!r}, {xs!r}, quantile={quantile!r}, "
+            f"out_stats={out_stats_lit})"
+        )
+        if out:
+            self._store_out(output_clause.get("out_raw"), out, "_scored")
+
+    def _gen_proc_countreg(self, proc: A.ProcStep):
+        """Count-data regression (Poisson / Negative Binomial) via
+        statsmodels.discrete.discrete_model.Poisson/NegativeBinomial --
+        structurally identical to PROC REG/ROBUSTREG/QUANTREG (plain-numeric
+        `MODEL y = x1 x2 ...;` predictors only, no CLASS support), but for a
+        count-valued response instead of a continuous one. DIST= is detected
+        from the MODEL clause's raw `/`-suffix text exactly like PROC
+        GENMOD's DIST=/LINK= detection, independently of _parse_model_stmt
+        (which only ever returns the clean (y, xs) predictor list from
+        before the `/`); it defaults to POISSON when omitted, matching real
+        SAS COUNTREG's own default. Only DIST=POISSON and DIST=NEGBIN
+        (Negative Binomial, NB2 parameterization) are supported -- see
+        runtime.proc_countreg_fit's docstring for the full scope cuts
+        (no CLASS, no zero-inflated/hurdle variants, no OFFSET=/exposure).
+
+        OUTPUT OUT= PRED= reuses the same generic _output_stat_dict/
+        _store_out machinery PROC REG/QUANTREG use for their OUTPUT OUT=
+        P=/R=, just with PRED= (real SAS COUNTREG's own OUTPUT keyword for
+        the fitted mean count) as the recognized statistic instead of P=/R=."""
+        dsname = self._resolve_ds(proc)
+        model_raw = self._clause(proc, "model")
+        if not model_raw:
+            raise CodegenError("PROC COUNTREG requires a MODEL statement")
+        y, xs = self._parse_model_stmt(model_raw)
+        model_opts = model_raw.split("/", 1)[1] if "/" in model_raw else ""
+
+        dist_m = re.search(r"(?i)\bdist\s*=\s*(\w+)", model_opts)
+        dist = dist_m.group(1).lower() if dist_m else "poisson"
+        if dist not in _rt.COUNTREG_DIST_NAMES:
+            raise CodegenError(
+                f"PROC COUNTREG: unsupported DIST={dist.upper()!r}; supported "
+                "distributions are POISSON, NEGBIN"
+            )
+
+        output_clause = self._clause(proc, "output")
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        out_stats_lit = "None"
+        out = None
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            out_stats_lit = repr(self._output_stat_dict(output_clause))
+        self.w(
+            f"_scored = _r.proc_countreg_fit(_df, {y!r}, {xs!r}, dist={dist!r}, "
             f"out_stats={out_stats_lit})"
         )
         if out:

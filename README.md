@@ -500,7 +500,26 @@ before the statsmodels summary, mirroring `REG`/`ROBUSTREG`. Scope cut:
 real SAS QUANTREG can fit several quantiles in one run via a
 space-/paren-separated `QUANTILE=0.25 0.5 0.75` list — only a single
 quantile value is supported here, and giving more than one raises a
-clear compile error rather than silently keeping only the first), and
+clear compile error rather than silently keeping only the first),
+`COUNTREG` (count-data regression via statsmodels
+`discrete.discrete_model.Poisson`/`NegativeBinomial` — structurally
+identical to `REG`/`ROBUSTREG`/`QUANTREG` (plain-numeric `MODEL y = x1
+x2 ...;` predictors only, no `CLASS`), for a count-valued response. A
+`DIST=` MODEL `/`-option (detected the same way `GENMOD`'s `DIST=`/
+`LINK=` are) picks `POISSON` (the default when `DIST=` is omitted,
+matching real SAS COUNTREG's own default) or `NEGBIN` (Negative
+Binomial, NB2 parameterization — estimates a single dispersion
+parameter `alpha` alongside the regression coefficients; statsmodels'
+own default overdispersion model). Prints "The COUNTREG Procedure"
+with the fitted `DIST=`, the statsmodels summary (coefficient/std
+err/z/p-value table, like `REG`/`LOGISTIC`/`GENMOD`), and the
+log-likelihood. `OUTPUT OUT= PRED=` (real SAS COUNTREG's own keyword
+for the fitted mean count) mirrors `REG`/`QUANTREG`'s `OUTPUT OUT=
+P=/R=` handling exactly, just with `PRED=` as the recognized
+statistic. Scope cuts: no `CLASS` statement; no zero-inflated/hurdle
+model variants (real SAS COUNTREG's `ZEROMODEL` statement); no
+`OFFSET=`/exposure support; only the NB2 Negative Binomial
+parameterization is fit (no NB1/NB-P)), and
 `MIXED` (linear mixed-effects models via statsmodels
 `MixedLM` — scoped down hard to a single random-intercept model: the
 shared `MODEL y = x1 x2 ...;` syntax for the fixed effects (plain
@@ -576,7 +595,7 @@ statement has many derivative-/confidence-interval-related keywords out
 of scope here) — `NLIN` is print-only, like `TTEST`/`ANOVA`/`CLUSTER`).
 `MODEL y = x1 x2
 ...;` is the shared syntax for `REG`, `LOGISTIC`, `GLM`, `ANOVA`,
-`GENMOD`, `ROBUSTREG`, `QUANTREG`, `MIXED`, `PLS`, and `HPSPLIT` (`NLIN`
+`GENMOD`, `ROBUSTREG`, `QUANTREG`, `COUNTREG`, `MIXED`, `PLS`, and `HPSPLIT` (`NLIN`
 uses its own `MODEL y = <expr>;` shape, described above, not this shared
 one).
 
@@ -746,8 +765,9 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `CORR`/`REG`/`LOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
-  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`HPFOREST`/`MDS` raise a clear
-  `NotImplementedError` naming the missing PROC, rather than silently
+  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`HPFOREST`/`MDS`/
+  `COUNTREG` raise a clear `NotImplementedError` naming the missing PROC,
+  rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),
   `CRITERION=` (a numeric fuzzy-equality tolerance), and `TRANSFORM`
