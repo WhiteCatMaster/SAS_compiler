@@ -1364,6 +1364,8 @@ class CodeGen:
             self._gen_proc_nlin(proc)
         elif name == "cancorr":
             self._gen_proc_cancorr(proc)
+        elif name == "mds":
+            self._gen_proc_mds(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -2679,6 +2681,47 @@ class CodeGen:
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         self.w(f"_scored = _r.proc_cancorr_fit(_df, {var_list!r}, {with_list!r})")
+        if out:
+            self._store_out(out_raw, out, "_scored")
+
+    def _gen_proc_mds(self, proc: A.ProcStep):
+        """PROC MDS (multidimensional scaling via scikit-learn's
+        `manifold.MDS`). `VAR` names the numeric columns to embed
+        (required, mirroring PRINCOMP/FACTOR's own "requires a VAR
+        statement" pattern) -- at least 2 variables, since pairwise
+        distances between fewer than 2 dimensions aren't meaningful.
+
+        `DIMENSION=k` (PROC-statement option) sets the number of output
+        embedding dimensions; omitted, it defaults to 2, matching real SAS
+        MDS's own default. That's the only tuning option supported --
+        see runtime.proc_mds_fit's docstring for the full list of scope
+        cuts versus real SAS MDS's much richer input-data-type/LEVEL=
+        options.
+
+        `OUT=`/`OUTPUT OUT=` (PROC option or OUTPUT statement, same
+        dual-form handling as PRINCOMP/FACTOR/CANCORR) gets the fit-subset
+        rows (missing VAR values dropped) augmented with 1-based
+        `Dim1..DimK` embedding-coordinate columns -- real SAS MDS's own
+        naming convention for these."""
+        dsname = self._resolve_ds(proc)
+        var_clause = self._clause(proc, "var")
+        if not var_clause:
+            raise CodegenError("PROC MDS requires a VAR statement")
+        var_list = [n for n, _ in var_clause]
+        dim_raw = proc.options.get("dimension")
+        k = int(dim_raw) if isinstance(dim_raw, str) else 2
+        output_clause = self._clause(proc, "output")
+        out = None
+        out_raw = None
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            out_raw = output_clause.get("out_raw")
+        elif isinstance(proc.options.get("out"), str):
+            out = normalize_dsname(proc.options["out"])
+            out_raw = proc.options["out"]
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(f"_scored = _r.proc_mds_fit(_df, {var_list!r}, k={k!r})")
         if out:
             self._store_out(out_raw, out, "_scored")
 
