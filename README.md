@@ -439,7 +439,24 @@ weight, ignoring finite-population correction and any design
 structure), not real SURVEYFREQ's own design-based Taylor-series
 variance estimator; there is also no confidence-interval or
 chi-square-test option support for two-way tables since two-way tables
-themselves are out of scope here), and `ARIMA` (ARIMA time series modeling/forecasting via
+themselves are out of scope here), `SURVEYREG` (survey-weighted linear regression via statsmodels
+`WLS` — structurally identical to `REG`, swapping ordinary least
+squares for weighted least squares with an optional `WEIGHT wtvar;`
+statement supplying the survey weight; omitting `WEIGHT` treats every
+row as weight 1, i.e. an unweighted (plain OLS) analysis, the same
+unweighted-fallback convention `SURVEYMEANS`/`SURVEYFREQ` use. Prints
+"The SURVEYREG Procedure" plus the full statsmodels summary (R²,
+F-statistic, and coefficient table with estimate/std error/t-value/
+p-value, exactly like `REG`'s own summary), and supports the same
+`OUTPUT OUT= P=/R=` machinery as `REG`/`ROBUSTREG`/`QUANTREG` for
+predicted values / residuals. Scope cuts: real SAS `SURVEYREG` supports
+complex survey designs via `STRATA`/`CLUSTER` statements and reports
+design-based Taylor-series linearization standard errors that account
+for stratification and clustering — neither is implemented here;
+`STRATA`/`CLUSTER` both raise a clear compile error rather than being
+silently ignored, and the reported coefficient standard errors/p-values
+are plain WLS model-based standard errors, not real `SURVEYREG`'s own
+design-based variance estimator), and `ARIMA` (ARIMA time series modeling/forecasting via
 statsmodels — scoped hard to a single batch-mode `IDENTIFY`/`ESTIMATE`/
 `FORECAST` block: `IDENTIFY VAR=var;` names the series, `ESTIMATE
 P=p D=d Q=q;` fits `ARIMA(p, d, q)` (any subset of `P=`/`D=`/`Q=`
@@ -971,10 +988,11 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `FORMAT`/`TRANSPOSE`/`IMPORT`/`EXPORT`/`DATASETS`/`UNIVARIATE`/`RANK`/
   `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
-  `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
-  `TIMESERIES`/`ESM`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`HPFOREST`/
-  `MDS`/`COUNTREG`/`VARCLUS`/`KDE`/`SURVEYMEANS`/`CORRESP`/`MULTTEST`/`POWER`
-  raise a clear `NotImplementedError` naming the missing PROC, rather than silently
+  `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`SURVEYREG`/`ARIMA`/`LIFETEST`/`PHREG`/
+  `DISCRIM`/`MIXED`/`TIMESERIES`/`ESM`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/
+  `HPSPLIT`/`HPFOREST`/`MDS`/`COUNTREG`/`VARCLUS`/`KDE`/`SURVEYMEANS`/
+  `CORRESP`/`MULTTEST`/`POWER` raise a clear `NotImplementedError` naming
+  the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),
   `CRITERION=` (a numeric fuzzy-equality tolerance), and `TRANSFORM`

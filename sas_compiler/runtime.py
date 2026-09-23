@@ -2227,6 +2227,43 @@ def proc_reg_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None = No
     return result
 
 
+def proc_surveyreg_fit(df: pd.DataFrame, y: str, xs: list, weight: str | None = None,
+                        out_stats: dict | None = None):
+    """PROC SURVEYREG, scoped to a plain WEIGHT statement -- no STRATA/
+    CLUSTER design information and no design-based Taylor-series
+    linearization variance estimator (real SURVEYREG's default). Fits a
+    weighted least squares regression (statsmodels WLS) using `weight`
+    as the observation weight (every row gets weight 1, i.e. plain OLS,
+    when `weight` is None -- the same unweighted-fallback convention
+    proc_surveymeans/proc_surveyfreq_report use), prints its summary
+    (coefficient table plus R-square/F-statistic, exactly like
+    proc_reg_fit's own `model.summary()`), and optionally returns the
+    input rows augmented with predicted/residual columns per `out_stats`
+    (e.g. {'p': ['pred'], 'r': ['resid']}) -- mirrors proc_reg_fit
+    exactly. The reported standard errors/p-values are WLS's own
+    model-based standard errors, not real SURVEYREG's survey-design-
+    adjusted ones."""
+    import statsmodels.api as sm
+
+    cols = [y] + xs + ([weight] if weight else [])
+    sub = df[cols].apply(pd.to_numeric, errors="coerce").dropna()
+
+    w = sub[weight] if weight else pd.Series(1.0, index=sub.index)
+    X = sm.add_constant(sub[xs])
+    model = sm.WLS(sub[y], X, weights=w).fit()
+
+    print("The SURVEYREG Procedure")
+    print(model.summary())
+    if not out_stats:
+        return None
+    result = df.loc[sub.index].copy()
+    for name in out_stats.get("p", []):
+        result[name] = model.predict(X)
+    for name in out_stats.get("r", []):
+        result[name] = model.resid
+    return result
+
+
 def proc_robustreg_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None = None):
     """Fit a robust linear regression (statsmodels RLM, M-estimation with
     Huber's T norm), print its summary, and optionally return the input
