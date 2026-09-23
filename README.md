@@ -242,7 +242,31 @@ distance. Scope cut: no `OUTTREE=` dataset — SAS's OUTTREE is a
 fairly involved specialized tree-structure dataset, and real PROC
 CLUSTER users mostly care about the printed Cluster History and/or a
 dendrogram, neither of which needs it; no `OUT=` dataset either, this
-PROC is print-only like `TTEST`/`ANOVA`/`NPAR1WAY`), and `TTEST` (via
+PROC is print-only like `TTEST`/`ANOVA`/`NPAR1WAY`), `VARCLUS`
+(variable clustering — unlike `CLUSTER`/`FASTCLUS`, which cluster
+*observations* (rows), `VARCLUS` clusters *variables* (columns) based
+on how correlated they are with each other. `VAR var1 var2 ...;` names
+the numeric variables to cluster (required, at least 2 — clustering
+needs at least a pair of variables to compute a correlation between).
+The pairwise Pearson correlation matrix between the `VAR` variables is
+computed, converted to a distance (`1 - abs(correlation)`), and
+`scipy.cluster.hierarchy.linkage` (average linkage) plus `fcluster` cut
+that variable-by-variable distance matrix into clusters — the same
+scipy machinery `CLUSTER` already uses for rows, just transposed to
+operate on columns instead. `MAXCLUSTERS=n` (PROC-statement option,
+same name as `FASTCLUS`'s own) sets the number of clusters, defaulting
+to 2 when omitted (matching `FASTCLUS`'s own `MAXCLUSTERS=` default).
+Prints "The VARCLUS Procedure" and a Cluster Summary table listing each
+`VAR` variable and its assigned 1-based cluster number; an optional
+`OUTPUT OUT=`/`OUT=` (same dual-form handling as `FASTCLUS`) gets a
+small dataset with one row per `VAR` variable holding its name and
+assigned cluster number. Scope cut (a documented simplification): real
+SAS `VARCLUS` defaults to an iterative, principal-component-based
+*divisive* algorithm that automatically picks the number of clusters
+via an eigenvalue-greater-than-1 stopping rule when `MAXCLUSTERS=` is
+omitted — that automatic stopping rule is out of scope here; this is a
+fixed-`k` agglomerative approximation using correlation distance, not
+real SAS `VARCLUS`'s own divisive/eigenvalue algorithm), and `TTEST` (via
 scipy — one-sample against `H0=` (default 0, `VAR var1 var2 ...;`
 alone), two-sample independent groups (`CLASS groupvar; VAR var1
 var2 ...;`, reporting both pooled-variance and Satterthwaite/Welch
@@ -781,8 +805,8 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
   `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`HPFOREST`/`MDS`/
-  `COUNTREG` raise a clear `NotImplementedError` naming the missing PROC,
-  rather than silently
+  `COUNTREG`/`VARCLUS` raise a clear `NotImplementedError` naming the missing
+  PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),
   `CRITERION=` (a numeric fuzzy-equality tolerance), and `TRANSFORM`
