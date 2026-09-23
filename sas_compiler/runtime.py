@@ -6171,6 +6171,82 @@ def proc_shewhart_xrchart(df: pd.DataFrame, var: str, subgroup: str, out_path: s
     return out_path
 
 
+# ---------------- PROC CUSUM ----------------
+def proc_cusum_fit(df: pd.DataFrame, var: str, k: float = 0.5, h: float = 5.0,
+                    mu0: float | None = None, sigma0: float | None = None,
+                    out_path: str = "cusum_1.png"):
+    """PROC CUSUM, scoped to the classic two-sided tabular CUSUM chart for
+    a single VAR of individual (ungrouped) observations -- real SAS CUSUM
+    also supports a V-mask display, standardized/non-standardized chart
+    variants, subgrouped data, and a FIR (fast initial response) head
+    start, none of which are implemented here.
+
+    The target mean/sigma used to standardize each observation default to
+    the data's own sample mean/std (ddof=1) when MU0=/SIGMA0= are not
+    given -- a documented default of this compiler, not necessarily
+    matching real SAS CUSUM's own default target-value handling (which
+    often expects/encourages a known historical target).
+
+    K= (reference value, in sigma units, default 0.5) and H= (decision
+    interval, default 5) follow real SAS CUSUM's own option names. The
+    upper/lower cumulative sums are the standard textbook recursion:
+        C+_i = max(0, C+_{i-1} + (x_i - mu0)/sigma0 - k)
+        C-_i = max(0, C-_{i-1} - (x_i - mu0)/sigma0 - k)
+    both starting at 0; a point is out-of-control when C+_i > h or
+    C-_i > h. Prints a short report and saves a two-line chart (C+ and
+    C-, with +-h decision-interval reference lines and out-of-control
+    points marked) to OUT_PATH, returning that path."""
+    values = pd.to_numeric(df[var], errors="coerce").dropna().reset_index(drop=True)
+    n = len(values)
+    target_mean = mu0 if mu0 is not None else float(values.mean())
+    target_sigma = sigma0 if sigma0 is not None else float(values.std(ddof=1))
+
+    c_plus = [0.0] * n
+    c_minus = [0.0] * n
+    prev_plus = 0.0
+    prev_minus = 0.0
+    for i, x in enumerate(values):
+        z = (x - target_mean) / target_sigma if target_sigma else 0.0
+        prev_plus = max(0.0, prev_plus + z - k)
+        prev_minus = max(0.0, prev_minus - z - k)
+        c_plus[i] = prev_plus
+        c_minus[i] = prev_minus
+
+    oob = [i for i in range(n) if c_plus[i] > h or c_minus[i] > h]
+
+    print("The CUSUM Procedure")
+    print(f"Variable: {var}    N: {n}")
+    print(f"Target Mean (Mu0): {target_mean:.6f}    Target Sigma (Sigma0): {target_sigma:.6f}")
+    print(f"K: {k}    H: {h}")
+    if oob:
+        print(f"Out-of-control observations (0-based index): {oob}")
+    else:
+        print("Out-of-control observations: none")
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    idx = list(range(n))
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.plot(idx, c_plus, marker="o", label="C+ (upper CUSUM)", color="tab:blue")
+    ax.plot(idx, c_minus, marker="o", label="C- (lower CUSUM)", color="tab:orange")
+    if oob:
+        ax.scatter([i for i in oob], [max(c_plus[i], c_minus[i]) for i in oob],
+                   color="red", zorder=5, label="Out of control")
+    ax.axhline(h, color="gray", linestyle="--", linewidth=1)
+    ax.axhline(-h, color="gray", linestyle="--", linewidth=1)
+    ax.set_xlabel("Observation")
+    ax.set_ylabel("Cumulative Sum")
+    ax.set_title(f"CUSUM Chart for {var}")
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(out_path)
+    plt.close(fig)
+    print(f"PROC CUSUM: saved {out_path}")
+    return out_path
+
+
 # ---------------- SET ... KEY= keyed lookup ----------------
 def keyed_lookup(df: pd.DataFrame, pdv: dict, row: dict | None = None) -> bool:
     """`SET dataset KEY=indexname;` -- this compiler has no persistent

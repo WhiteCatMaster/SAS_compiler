@@ -170,6 +170,7 @@ class CodeGen:
         self.db_libs: dict = {}  # libref -> conn string, in program order
         self.sgplot_counter = 0  # for default OUT= filenames (sgplot_1.png, ...)
         self.shewhart_counter = 0  # for default OUT= filenames (shewhart_1.png, ...)
+        self.cusum_counter = 0  # for default OUT= filenames (cusum_1.png, ...)
         self.loop_stack: list = []
         self.fcmp_functions: set = set()  # PROC FCMP function names, callable by name
         self.fcmp_char_functions: set = set()  # ...and which of those return character
@@ -1415,6 +1416,8 @@ class CodeGen:
             self._gen_proc_varcomp(proc)
         elif name == "hpneural":
             self._gen_proc_hpneural(proc)
+        elif name == "cusum":
+            self._gen_proc_cusum(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -4542,6 +4545,36 @@ class CodeGen:
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         self.w(f"_r.proc_shewhart_xrchart(_df, {var!r}, {subgroup!r}, {out_path!r})")
+
+    def _gen_proc_cusum(self, proc: A.ProcStep):
+        dsname = self._resolve_ds(proc)
+        var_clause = self._clause(proc, "var")
+        if not var_clause:
+            raise CodegenError("PROC CUSUM requires a VAR statement")
+        if len(var_clause) != 1:
+            raise CodegenError("PROC CUSUM supports only a single VAR variable (individual observations, not subgrouped)")
+        var_name = var_clause[0][0]
+
+        k_opt = proc.options.get("k")
+        k_val = float(k_opt) if k_opt is not None else 0.5
+        h_opt = proc.options.get("h")
+        h_val = float(h_opt) if h_opt is not None else 5.0
+        mu0_opt = proc.options.get("mu0")
+        mu0_val = float(mu0_opt) if mu0_opt is not None else None
+        sigma0_opt = proc.options.get("sigma0")
+        sigma0_val = float(sigma0_opt) if sigma0_opt is not None else None
+
+        self.cusum_counter += 1
+        out_path = proc.options.get("out")
+        if not isinstance(out_path, str):
+            out_path = f"cusum_{self.cusum_counter}.png"
+
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_r.proc_cusum_fit(_df, {var_name!r}, k={k_val!r}, h={h_val!r}, "
+            f"mu0={mu0_val!r}, sigma0={sigma0_val!r}, out_path={out_path!r})"
+        )
 
     def _gen_proc_rank(self, proc: A.ProcStep):
         dsname = self._resolve_ds(proc)
