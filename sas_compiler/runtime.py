@@ -3311,6 +3311,103 @@ def proc_cluster_report(df: pd.DataFrame, cols: list, method: str = "average",
     return None
 
 
+# PROC DISTANCE METHOD= (SAS name, lowercased) -> scipy.spatial.distance.pdist
+# metric= name. Kept in sync with the mapping validated again in
+# codegen._gen_proc_distance (which validates first, at compile time).
+_DISTANCE_METHODS = {
+    "euclid": "euclidean",
+    "cityblock": "cityblock",
+    # scipy's "correlation" metric is exactly 1 - Pearson correlation
+    # between the two vectors -- precisely the CORR formula documented
+    # below, so no separate implementation is needed.
+    "corr": "correlation",
+}
+
+
+def proc_distance_fit(df: pd.DataFrame, cols: list, method: str = "euclid",
+                       std: bool = False, id_var: str | None = None) -> pd.DataFrame:
+    """PROC DISTANCE: pairwise row-to-row distance/dissimilarity matrix over
+    VAR columns, via scipy.spatial.distance.pdist/squareform. Structurally
+    the closest sibling is proc_cluster_report, which computes a distance
+    matrix internally as part of its hierarchical-clustering pipeline --
+    this function exposes that same matrix-computation step directly as
+    its own output, rather than feeding it into a clustering algorithm.
+
+    Prints "The DISTANCE Procedure" and the NxN matrix (row/column labels:
+    an ID var's values when `id_var` is given, matching PROC CLUSTER's own
+    ID convention, else plain 1-based observation numbers), and returns
+    the full matrix as a DataFrame with columns Distance1..DistanceN (one
+    row per observation) for OUT= -- this compiler's own OUT= column-
+    naming choice, not necessarily identical to real SAS DISTANCE's own
+    _NAME_/column-per-observation convention.
+
+    METHOD= (already validated by codegen, but re-validated here too, like
+    proc_cluster_report does, since this function may be called directly)
+    selects the distance metric: EUCLID (default, matching real SAS
+    DISTANCE's own default) is Euclidean distance, CITYBLOCK is Manhattan/
+    L1 distance (real SAS DISTANCE's own option name for it), and CORR is
+    1 - Pearson correlation between each pair of rows, treated as vectors
+    across the VAR columns -- exactly scipy's "correlation" pdist metric.
+    Scope cut: real SAS DISTANCE's much richer similarity-coefficient
+    framework for nominal/ordinal/mixed data (GOWER, DGOWER, L(p), SIZE,
+    SHAPE, HAMMING, DICE, JACCARD, ...) is not implemented here.
+
+    std=True standardizes each VAR column to zero mean / unit sample
+    (ddof=1) variance before computing distances -- the same
+    standardization convention proc_princomp_fit/proc_factor_fit/
+    proc_pls_fit/proc_cancorr_fit already use in this compiler (real SAS
+    DISTANCE's own STD=STD option). std=False (the default) uses the raw
+    values directly, matching real SAS DISTANCE's own default of no
+    standardization. Scope cut: real SAS DISTANCE's RANGE/MAXABS/MEAN/
+    other standardization methods are not implemented here.
+
+    Missing-value handling: rows with any missing VAR value are dropped
+    (simple row-wise deletion) -- real SAS DISTANCE's configurable
+    missing-value treatment options are not implemented here."""
+    from scipy.spatial.distance import pdist, squareform
+
+    scipy_metric = _DISTANCE_METHODS.get(method.lower())
+    if scipy_metric is None:
+        raise ValueError(
+            f"PROC DISTANCE: unrecognized METHOD= {method!r}; supported "
+            f"methods are {sorted(_DISTANCE_METHODS)!r}"
+        )
+
+    sub = df[cols].apply(pd.to_numeric, errors="coerce")
+    mask = sub.notna().all(axis=1)
+    clean = sub[mask]
+
+    if len(clean) < 2:
+        raise ValueError(
+            "PROC DISTANCE: at least 2 non-missing observations are "
+            f"required, found {len(clean)}"
+        )
+
+    if id_var is not None:
+        labels = [str(v) for v in df.loc[mask, id_var].tolist()]
+    else:
+        labels = [str(i) for i in range(1, len(clean) + 1)]
+
+    data = clean.to_numpy(dtype=float)
+    if std:
+        data = (data - clean.mean().to_numpy()) / clean.std(ddof=1).to_numpy()
+
+    n = len(clean)
+    dist = squareform(pdist(data, metric=scipy_metric))
+
+    print("The DISTANCE Procedure")
+    std_note = ", Standardized (STD)" if std else ""
+    print(f"Distance Method: {method.upper()}{std_note}")
+    print()
+    width = max(10, max(len(l) for l in labels) + 2)
+    print("".rjust(width) + "".join(l.rjust(width) for l in labels))
+    for i, li in enumerate(labels):
+        print(li.rjust(width) + "".join(f"{dist[i, j]:.4f}".rjust(width) for j in range(n)))
+    print()
+
+    return pd.DataFrame(dist, columns=[f"Distance{j + 1}" for j in range(n)])
+
+
 def _lifetest_median_survival(summary: pd.DataFrame) -> str:
     """Median survival time from a SurvfuncRight `.summary()` table: the
     first Time at which the KM curve's survival probability drops to <=
