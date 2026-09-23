@@ -1376,6 +1376,8 @@ class CodeGen:
             self._gen_proc_varclus(proc)
         elif name == "kde":
             self._gen_proc_kde(proc)
+        elif name == "surveymeans":
+            self._gen_proc_surveymeans(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -3663,6 +3665,26 @@ class CodeGen:
             f"seed={seed_val!r}, strata={strata_list!r})"
         )
         self._store_out(out_raw, out, "_df")
+
+    def _gen_proc_surveymeans(self, proc: A.ProcStep):
+        dsname = self._resolve_ds(proc)
+        var_clause = self._clause(proc, "var")
+        if not var_clause:
+            raise CodegenError("PROC SURVEYMEANS requires a VAR statement")
+        var_list = [n for n, _ in var_clause]
+
+        weight_clause = self._clause(proc, "weight")
+        if weight_clause and len(weight_clause) > 1:
+            raise CodegenError("PROC SURVEYMEANS supports only a single WEIGHT variable")
+        weight_var = weight_clause[0][0] if weight_clause else None
+
+        output_clause = self._clause(proc, "output")
+
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(f"_stats_df = _r.proc_surveymeans(_df, {var_list!r}, weight={weight_var!r})")
+        if output_clause and output_clause.get("out"):
+            self._store_out(output_clause.get("out_raw"), output_clause["out"], "_stats_df")
 
     def _opt_src(self, raw: str | None, flat: str) -> str:
         """Like _proc_src but for BASE=/DATA= style options carrying a raw

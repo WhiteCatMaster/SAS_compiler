@@ -371,7 +371,22 @@ requests contributes all of its rows rather than erroring; `OUT=` is
 required, like real SAS. Scope cuts: only `METHOD=SRS` is implemented
 — systematic, PPS, and SAS's other sampling methods are not — and
 there is no `OUTALL=`/`SELECTALL` or other advanced option support),
-and `ARIMA` (ARIMA time series modeling/forecasting via
+`SURVEYMEANS` (survey-weighted descriptive statistics — one or more
+numeric `VAR var1 var2 ...;` variables and an optional `WEIGHT wtvar;`
+statement; omitting `WEIGHT` treats every row as weight 1, i.e. an
+unweighted analysis. For each VAR variable, computes the survey-weighted
+N, Mean (`sum(w*x)/sum(w)`), StdErr, and a 95% confidence interval
+(`LowerCL`/`UpperCL`) for the mean, printed in a "The SURVEYMEANS
+Procedure" statistics table and, with `OUTPUT OUT=ds;`, written to a
+dataset with one row per VAR variable (columns `Variable`/`N`/`Mean`/
+`StdErr`/`LowerCL`/`UpperCL`). Scope cuts: only a `WEIGHT` statement is
+supported — no `STRATA`/`CLUSTER` statements and no `VARMETHOD=` choice
+of variance estimator; the standard error is a simplified
+simple-random-sampling approximation (weighted variance of the variable
+divided by N, square-rooted, with a t-distribution 95% CI exactly like
+PROC MEANS' own `LCLM`/`UCLM` — see `t_crit`), not real SURVEYMEANS'
+default Taylor-series linearization variance estimator for
+stratified/clustered designs), and `ARIMA` (ARIMA time series modeling/forecasting via
 statsmodels — scoped hard to a single batch-mode `IDENTIFY`/`ESTIMATE`/
 `FORECAST` block: `IDENTIFY VAR=var;` names the series, `ESTIMATE
 P=p D=d Q=q;` fits `ARIMA(p, d, q)` (any subset of `P=`/`D=`/`Q=`
@@ -822,8 +837,8 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
   `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`HPFOREST`/`MDS`/
-  `COUNTREG`/`VARCLUS`/`KDE` raise a clear `NotImplementedError` naming the
-  missing PROC, rather than silently
+  `COUNTREG`/`VARCLUS`/`KDE`/`SURVEYMEANS` raise a clear `NotImplementedError`
+  naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),
   `CRITERION=` (a numeric fuzzy-equality tolerance), and `TRANSFORM`

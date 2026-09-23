@@ -3936,6 +3936,61 @@ def proc_surveyselect(df: pd.DataFrame, n: int | None = None, samprate: float | 
     return result
 
 
+def proc_surveymeans(df: pd.DataFrame, var_list: list[str], weight: str | None = None) -> pd.DataFrame:
+    """PROC SURVEYMEANS, scoped to a plain WEIGHT statement -- no STRATA/
+    CLUSTER and no VARMETHOD= choice (real SURVEYMEANS' default is
+    VARMETHOD=TAYLOR, a Taylor-series linearization variance estimator for
+    stratified/clustered designs; that's out of scope here).
+
+    For each variable in `var_list`, computes:
+      - N: the count of non-missing (and non-missing-weight) rows used.
+      - Mean: the survey-weighted mean, sum(w*x) / sum(w).
+      - StdErr: a simple-random-sampling-style standard error -- the
+        weighted variance of the variable, sum(w*(x-mean)**2) / sum(w),
+        divided by N (not sum(w)), then square-rooted. This is the
+        simplest standard SRS-with-replacement variance estimator, a
+        deliberate simplification of real SURVEYMEANS' own Taylor-series
+        linearization estimator (which additionally accounts for
+        STRATA/CLUSTER design effects).
+      - LowerCL/UpperCL: a 95% confidence interval for the mean, Mean +/-
+        t_crit(N-1) * StdErr -- the same t-distribution approach PROC
+        MEANS' own LCLM/UCLM use (see `t_crit`), fixed at 95% (no ALPHA=).
+
+    When `weight` is None every row is given weight 1, i.e. this reduces
+    to an unweighted (plain arithmetic mean) analysis.
+
+    Prints "The SURVEYMEANS Procedure" plus a one-row-per-variable
+    statistics table, and returns a DataFrame with columns Variable/N/
+    Mean/StdErr/LowerCL/UpperCL -- used both for that printed table and,
+    unchanged, for OUTPUT OUT=."""
+    print("The SURVEYMEANS Procedure")
+    rows = []
+    for v in var_list:
+        cols = [v] + ([weight] if weight else [])
+        sub = df[cols].dropna()
+        x = sub[v].astype(float).to_numpy()
+        w = sub[weight].astype(float).to_numpy() if weight else np.ones(len(x))
+        n = len(x)
+        wsum = w.sum()
+        if n == 0 or wsum == 0:
+            mean = se = lcl = ucl = float("nan")
+        else:
+            mean = float((w * x).sum() / wsum)
+            if n > 1:
+                variance = float((w * (x - mean) ** 2).sum() / wsum)
+                se = (variance / n) ** 0.5
+                tcrit = t_crit(n - 1)
+                lcl = mean - tcrit * se
+                ucl = mean + tcrit * se
+            else:
+                se = lcl = ucl = float("nan")
+        rows.append({"Variable": v, "N": n, "Mean": mean, "StdErr": se,
+                      "LowerCL": lcl, "UpperCL": ucl})
+    result = pd.DataFrame(rows)
+    print(result.to_string(index=False))
+    return result
+
+
 # ---------------- PROC ARIMA ----------------
 def proc_arima_fit(df: pd.DataFrame, var: str, order: tuple = (0, 0, 0),
                     lead: int | None = None) -> pd.DataFrame | None:
