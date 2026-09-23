@@ -273,7 +273,29 @@ implemented, so a probit model is always fit regardless of any `LINK=`
 given), `GLM` (OLS via
 statsmodels like `REG`, plus a `CLASS var1 var2;` statement that
 dummy-encodes categorical predictors — drop-first indicator columns —
-before fitting; same `OUTPUT OUT= P=/R=` support), and `FASTCLUS`
+before fitting; same `OUTPUT OUT= P=/R=` support), `RSREG` (response
+surface regression — like `REG`, `MODEL y = x1 x2 ...;` is required with
+a plain numeric predictor list (no `CLASS`), but the runtime
+automatically expands the predictors into a full quadratic design
+(every `xi` linear term, every `xi*xi` squared term, and every `xi*xj`
+pairwise interaction, `i<j` — real SAS RSREG's own behavior, without
+writing those terms out by hand) before fitting OLS via statsmodels;
+prints a "The RSREG Procedure" header, a coefficient table (estimate,
+std error, p-value per term) and R-Square, then RSREG's classic
+canonical analysis: the symmetric matrix of quadratic-term coefficients
+(diagonal = each `xi*xi` coefficient, off-diagonal = half the `xi*xj`
+coefficient) and linear-term vector are used to solve for the fitted
+surface's stationary point (`numpy.linalg.solve`, not an explicit
+matrix inverse), which is then classified as "Minimum", "Maximum", or
+"Saddle Point" from the sign of that matrix's eigenvalues
+(`numpy.linalg.eigh`); same `OUTPUT OUT= P=/R=` support as `REG`/`GLM`.
+Scope cuts: no `CLASS` statement; no ridge-analysis / eigenvector-
+direction reporting beyond the simple Minimum/Maximum/Saddle Point
+classification — real SAS RSREG's ridge analysis additionally
+distinguishes a "ridge system" when an eigenvalue is near zero, which
+is not implemented here (a singular/near-singular quadratic-term matrix
+raises a clear error instead of a meaningless stationary point); no
+`LACKFIT`/pure-error lack-of-fit test), and `FASTCLUS`
 (k-means clustering via scikit-learn — `VAR var1 var2 ...;` for the
 input columns, `MAXCLUSTERS=n` for k (default 2), and `OUTPUT OUT=`
 for the input rows plus a 1-based `cluster` column, alongside a
@@ -851,7 +873,7 @@ values per option are supported here).
 `MODEL y = x1 x2
 ...;` is the shared syntax for `REG`, `LOGISTIC`, `GLM`, `ANOVA`,
 `GENMOD`, `ROBUSTREG`, `QUANTREG`, `COUNTREG`, `MIXED`, `PLS`,
-`GLMSELECT`, and `HPSPLIT` (`NLIN`
+`GLMSELECT`, `RSREG`, and `HPSPLIT` (`NLIN`
 uses its own `MODEL y = <expr>;` shape, described above, not this shared
 one), and
 `KDE` (univariate kernel density estimation via scipy's `gaussian_kde` —
@@ -1040,7 +1062,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`SURVEYREG`/`ARIMA`/`LIFETEST`/`PHREG`/
   `DISCRIM`/`MIXED`/`TIMESERIES`/`ESM`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/
   `HPSPLIT`/`HPFOREST`/`MDS`/`COUNTREG`/`VARCLUS`/`KDE`/`SURVEYMEANS`/
-  `CORRESP`/`MULTTEST`/`POWER`/`GLMSELECT`/`SHEWHART` raise a clear
+  `CORRESP`/`MULTTEST`/`POWER`/`GLMSELECT`/`SHEWHART`/`RSREG` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),

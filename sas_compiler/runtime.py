@@ -2254,6 +2254,122 @@ def proc_surveyreg_fit(df: pd.DataFrame, y: str, xs: list, weight: str | None = 
 
     print("The SURVEYREG Procedure")
     print(model.summary())
+
+    if not out_stats:
+        return None
+    result = df.loc[sub.index].copy()
+    for name in out_stats.get("p", []):
+        result[name] = model.predict(X)
+    for name in out_stats.get("r", []):
+        result[name] = model.resid
+    return result
+
+
+def proc_rsreg_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None = None):
+    """Fit a response-surface (full quadratic) regression -- real SAS
+    PROC RSREG's core behavior: given predictors x1..xk, automatically
+    build the design matrix with every linear term (xi), every squared
+    term (xi**2), and every pairwise interaction (xi*xj, i<j), fit OLS
+    (statsmodels) of `y` on that expanded design, print a coefficient
+    table plus R-square, then perform RSREG's classic canonical analysis
+    of the fitted quadratic surface: the stationary point (where the
+    surface's gradient is zero) and its Minimum/Maximum/Saddle Point
+    classification from the eigenvalues of the quadratic-term matrix.
+
+    Scope cuts: no CLASS statement (predictors are always coerced to
+    numeric, matching REG/GLM's own plain-numeric baseline); no ridge-
+    analysis / eigenvector-direction reporting beyond the simple
+    Minimum/Maximum/Saddle Point classification -- real SAS RSREG's
+    ridge analysis additionally distinguishes "ridge systems" when an
+    eigenvalue is near zero, which is not implemented here (a near-
+    singular quadratic-term matrix instead raises a clear error, below,
+    rather than silently producing a meaningless stationary point); no
+    LACKFIT/pure-error lack-of-fit test. OUTPUT OUT= P=/R= mirrors
+    proc_reg_fit exactly."""
+    import statsmodels.api as sm
+
+    sub = df[[y] + xs].apply(pd.to_numeric, errors="coerce").dropna()
+
+    # Build the full quadratic design: linear, squared, then pairwise
+    # interaction terms, named the way real SAS RSREG labels them
+    # (e.g. "x1*x1", "x1*x2") in its own printed output.
+    quad_names = [f"{x}*{x}" for x in xs]
+    inter_names = [f"{xs[i]}*{xs[j]}" for i in range(len(xs)) for j in range(i + 1, len(xs))]
+    term_order = list(xs) + quad_names + inter_names
+
+    design = {x: sub[x] for x in xs}
+    for x, name in zip(xs, quad_names):
+        design[name] = sub[x] ** 2
+    idx = 0
+    for i in range(len(xs)):
+        for j in range(i + 1, len(xs)):
+            design[inter_names[idx]] = sub[xs[i]] * sub[xs[j]]
+            idx += 1
+
+    X_terms = pd.DataFrame(design, index=sub.index)[term_order]
+    X = sm.add_constant(X_terms)
+    model = sm.OLS(sub[y], X).fit()
+
+    print("The RSREG Procedure")
+    print()
+    print("Parameter Estimates")
+    print(f"{'Parameter':<16}{'Estimate':>14}{'Std Error':>14}{'Pr > |t|':>14}")
+    for name in ["Intercept"] + term_order:
+        key = "const" if name == "Intercept" else name
+        print(
+            f"{name:<16}{model.params[key]:>14.4f}"
+            f"{model.bse[key]:>14.4f}{model.pvalues[key]:>14.4f}"
+        )
+    print()
+    print(f"R-Square: {model.rsquared:.4f}")
+    print()
+
+    # Canonical analysis: map the quadratic-term coefficients onto the
+    # symmetric matrix B of a quadratic form b'x + x'Bx (diagonal = each
+    # xi**2 coefficient, off-diagonal i,j = half the xi*xj interaction
+    # coefficient), and the linear-term coefficient vector b. The
+    # stationary point solves b + 2*B*x = 0, i.e. x = -0.5 * inv(B) @ b.
+    k = len(xs)
+    B = np.zeros((k, k))
+    b = np.zeros(k)
+    for i, xi in enumerate(xs):
+        b[i] = model.params[xi]
+        B[i, i] = model.params[f"{xi}*{xi}"]
+    for i in range(k):
+        for j in range(i + 1, k):
+            half_coef = model.params[f"{xs[i]}*{xs[j]}"] / 2.0
+            B[i, j] = half_coef
+            B[j, i] = half_coef
+
+    try:
+        x_stationary = np.linalg.solve(B, -0.5 * b)
+    except np.linalg.LinAlgError:
+        raise ValueError(
+            "PROC RSREG: canonical analysis failed -- the matrix of "
+            "quadratic-term coefficients is singular (or near-singular), "
+            "so no unique stationary point exists. Real SAS RSREG would "
+            "diagnose this as a 'ridge system' via ridge analysis; that "
+            "is not implemented here, so this raises instead of silently "
+            "returning a meaningless stationary point."
+        )
+
+    eigvals, _ = np.linalg.eigh(B)
+    if np.all(eigvals > 0):
+        classification = "Minimum"
+    elif np.all(eigvals < 0):
+        classification = "Maximum"
+    else:
+        classification = "Saddle Point"
+
+    print("Canonical Analysis")
+    print("Stationary Point")
+    for name, val in zip(xs, x_stationary):
+        print(f"  {name:<14}{val:>14.4f}")
+    print()
+    print(f"Classification: {classification}")
+    print("Eigenvalues: " + ", ".join(f"{e:.4f}" for e in eigvals))
+    print()
+
     if not out_stats:
         return None
     result = df.loc[sub.index].copy()

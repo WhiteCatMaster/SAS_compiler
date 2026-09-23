@@ -1395,6 +1395,8 @@ class CodeGen:
             self._gen_proc_glmselect(proc)
         elif name == "shewhart":
             self._gen_proc_shewhart(proc)
+        elif name == "rsreg":
+            self._gen_proc_rsreg(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -2331,6 +2333,36 @@ class CodeGen:
         self.w(
             f"_scored = _r.proc_surveyreg_fit(_df, {y!r}, {xs!r}, weight={weight_var!r}, "
             f"out_stats={out_stats_lit})"
+        )
+        if out:
+            self._store_out(output_clause.get("out_raw"), out, "_scored")
+
+    def _gen_proc_rsreg(self, proc: A.ProcStep):
+        """PROC RSREG (response surface regression) -- structurally close
+        to PROC REG: MODEL y = x1 x2 ...; is required, with a plain
+        numeric predictor list (no CLASS, same scope cut as REG/GLM).
+        Unlike REG, the runtime automatically expands the predictor list
+        into a full quadratic design (linear + squared + pairwise
+        interaction terms) before fitting OLS, and additionally performs
+        RSREG's classic canonical analysis (stationary point + Minimum/
+        Maximum/Saddle Point classification) on the fitted surface.
+        OUTPUT OUT= P=/R= is handled by the same generic machinery as
+        REG/GLM/ROBUSTREG/QUANTREG."""
+        dsname = self._resolve_ds(proc)
+        model_raw = self._clause(proc, "model")
+        if not model_raw:
+            raise CodegenError("PROC RSREG requires a MODEL statement")
+        y, xs = self._parse_model_stmt(model_raw)
+        output_clause = self._clause(proc, "output")
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        out_stats_lit = "None"
+        out = None
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            out_stats_lit = repr(self._output_stat_dict(output_clause))
+        self.w(
+            f"_scored = _r.proc_rsreg_fit(_df, {y!r}, {xs!r}, out_stats={out_stats_lit})"
         )
         if out:
             self._store_out(output_clause.get("out_raw"), out, "_scored")
