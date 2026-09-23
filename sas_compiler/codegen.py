@@ -1407,6 +1407,8 @@ class CodeGen:
             self._gen_proc_mianalyze(proc)
         elif name == "fmm":
             self._gen_proc_fmm(proc)
+        elif name == "capability":
+            self._gen_proc_capability(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -2031,6 +2033,47 @@ class CodeGen:
         if output_clause and output_clause.get("out"):
             out = output_clause["out"]
             self._store_out(output_clause.get("out_raw"), out, "pd.DataFrame(_uni_rows)")
+
+    def _gen_proc_capability(self, proc: A.ProcStep):
+        """PROC CAPABILITY: Normal-distribution process capability indices
+        (Cp/Cpk/Pp/Ppk) plus an estimated percent-out-of-spec, for a single
+        `VAR var;` against `SPEC LSL=lo USL=hi;` tolerance limits. See the
+        docstring on `runtime.proc_capability_report` for the full scope
+        cut list (Normal-distribution only, no HISTOGRAM/PPPLOT/QQPLOT/
+        CDFPLOT/goodness-of-fit, Pp/Ppk numerically identical to Cp/Cpk
+        since there's no subgrouping input here to estimate a separate
+        short-term/within-subgroup sigma from)."""
+        dsname = self._resolve_ds(proc)
+        var_clause = self._clause(proc, "var")
+        if not var_clause:
+            raise CodegenError("PROC CAPABILITY requires a VAR statement naming the variable to analyze")
+        if len(var_clause) != 1:
+            raise CodegenError("PROC CAPABILITY supports exactly one VAR variable")
+        varname = var_clause[0][0]
+
+        spec_raw = self._clause(proc, "spec")
+        lsl = usl = None
+        if isinstance(spec_raw, str):
+            m_lsl = re.search(r"\bLSL\s*=\s*(-?\d+(?:\.\d+)?)", spec_raw, re.I)
+            m_usl = re.search(r"\bUSL\s*=\s*(-?\d+(?:\.\d+)?)", spec_raw, re.I)
+            if m_lsl:
+                lsl = float(m_lsl.group(1))
+            if m_usl:
+                usl = float(m_usl.group(1))
+        if lsl is None and usl is None:
+            raise CodegenError(
+                "PROC CAPABILITY requires a SPEC statement with LSL= and/or USL="
+            )
+
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(f"_s = pd.to_numeric(_df[{varname!r}], errors='coerce').dropna()")
+        self.w(f"_cap_row = _r.proc_capability_report(_s, {lsl!r}, {usl!r})")
+
+        output_clause = self._clause(proc, "output")
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            self._store_out(output_clause.get("out_raw"), out, "pd.DataFrame([_cap_row])")
 
     @staticmethod
     def _parse_model_stmt(raw: str):

@@ -1470,6 +1470,115 @@ def proc_univariate_normality(s: pd.Series):
                 print("  Kolmogorov-Smirnov not computed")
 
 
+def proc_capability_report(s: pd.Series, lsl: float | None, usl: float | None) -> dict:
+    """Print a PROC CAPABILITY-style process capability report for one
+    variable's non-missing values against `SPEC LSL=lo USL=hi;` tolerance
+    limits (at least one of `lsl`/`usl` is required -- enforced by the
+    codegen caller, not here), and return a one-row dict of the computed
+    statistics/indices for an `OUTPUT OUT=` dataset (this compiler's own
+    column names -- n/mean/std/lsl/usl/cp/cpk/pp/ppk/pct_out_of_spec --
+    not an attempt to reproduce real SAS CAPABILITY's own OUTPUT-statement
+    keyword=name mapping).
+
+    Scope cuts (deliberate, documented -- real PROC CAPABILITY is a much
+    richer distribution-fitting/histogram/probability-plotting procedure):
+      - Normal-distribution capability only. Real SAS CAPABILITY can also
+        fit and report capability against other distributions (e.g.
+        `HISTOGRAM / WEIBULL(...)`) -- out of scope here.
+      - `Pp`/`Ppk` ("overall" capability, using the overall sample std)
+        are numerically IDENTICAL to `Cp`/`Cpk` ("potential" capability)
+        here, both computed from the same overall sample standard
+        deviation (ddof=1). Real SAS CAPABILITY can compute `Cp`/`Cpk`
+        from a separate short-term/within-subgroup sigma estimate when
+        subgrouped data is available (like `SHEWHART`'s `XRCHART var
+        *subgroup;`); this implementation has no subgrouping input, so
+        rather than fabricate a distinct within-subgroup sigma, both
+        pairs are reported from the same overall sigma -- an honest scope
+        cut, not a silently-wrong approximation.
+      - No `HISTOGRAM`/`PPPLOT`/`QQPLOT`/`CDFPLOT` output, no
+        goodness-of-fit tests.
+
+    Cp/Cpk/Pp/Ppk follow real SAS CAPABILITY's own definitions:
+      Cp  = (USL - LSL) / (6 * sigma)               -- both limits only
+      Cpk = min((USL - mean) / (3 * sigma),
+                (mean - LSL) / (3 * sigma))          -- whichever limit(s)
+                                                         are given
+    A one-sided spec (only LSL or only USL) is a valid, real-SAS-supported
+    case: `Cp` is not applicable (printed as `.`, matching real SAS's own
+    convention of printing a missing value rather than erroring), and
+    `Cpk` uses whichever single one-sided value is available.
+    """
+    from scipy.stats import norm as _norm
+
+    n = len(s)
+    mean = s.mean() if n else float("nan")
+    sigma = s.std(ddof=1) if n > 1 else float("nan")
+
+    def _one_sided_cpk_usl():
+        return (usl - mean) / (3 * sigma) if (usl is not None and sigma) else None
+
+    def _one_sided_cpk_lsl():
+        return (mean - lsl) / (3 * sigma) if (lsl is not None and sigma) else None
+
+    cp = (usl - lsl) / (6 * sigma) if (lsl is not None and usl is not None and sigma) else None
+    cpk_usl = _one_sided_cpk_usl()
+    cpk_lsl = _one_sided_cpk_lsl()
+    if cpk_usl is not None and cpk_lsl is not None:
+        cpk = min(cpk_usl, cpk_lsl)
+    elif cpk_usl is not None:
+        cpk = cpk_usl
+    elif cpk_lsl is not None:
+        cpk = cpk_lsl
+    else:
+        cpk = None
+    # Documented scope cut: Pp/Ppk are numerically identical to Cp/Cpk here
+    # (both computed from the same overall sample std) -- see docstring.
+    pp, ppk = cp, cpk
+
+    pct_out = None
+    if sigma and not pd.isna(sigma):
+        pct_out = 0.0
+        if lsl is not None:
+            pct_out += 100 * _norm.cdf((lsl - mean) / sigma)
+        if usl is not None:
+            pct_out += 100 * (1 - _norm.cdf((usl - mean) / sigma))
+
+    def _fmt(v):
+        return "." if v is None or (isinstance(v, float) and pd.isna(v)) else f"{v:.4f}"
+
+    print("The CAPABILITY Procedure")
+    print()
+    print("Basic Statistics")
+    print(f"  N                {n}")
+    print(f"  Mean             {mean if not pd.isna(mean) else '.'}")
+    print(f"  Std Deviation    {sigma if not pd.isna(sigma) else '.'}")
+    print()
+    print("Specification Limits")
+    print(f"  Lower Spec Limit (LSL)  {lsl if lsl is not None else 'not applicable'}")
+    print(f"  Upper Spec Limit (USL)  {usl if usl is not None else 'not applicable'}")
+    print()
+    print("Capability Indices")
+    print(f"  Cp     {_fmt(cp)}" + ("" if cp is not None else "  (not applicable -- requires both LSL and USL)"))
+    print(f"  Cpk    {_fmt(cpk)}" + ("" if cpk is not None else "  (not applicable -- requires LSL and/or USL)"))
+    print(f"  Pp     {_fmt(pp)}" + ("" if pp is not None else "  (not applicable -- requires both LSL and USL)"))
+    print(f"  Ppk    {_fmt(ppk)}" + ("" if ppk is not None else "  (not applicable -- requires LSL and/or USL)"))
+    print(f"  % Out of Spec (est.)  {_fmt(pct_out)}")
+    print()
+
+    return {
+        "n": n,
+        "mean": mean,
+        "std": sigma,
+        "lsl": lsl if lsl is not None else float("nan"),
+        "usl": usl if usl is not None else float("nan"),
+        "cp": cp if cp is not None else float("nan"),
+        "cpk": cpk if cpk is not None else float("nan"),
+        "pp": pp if pp is not None else float("nan"),
+        "ppk": ppk if ppk is not None else float("nan"),
+        "pct_out_of_spec": pct_out if pct_out is not None else float("nan"),
+    }
+
+
 def _ttest_stat_line(s: pd.Series) -> tuple:
     """N/Mean/StdDev/StdErr for a numeric Series, SAS-TTEST style."""
     n = len(s)

@@ -1042,6 +1042,40 @@ are no missing-data-pattern diagnostics; the degrees-of-freedom formula
 above is the classic ("old") Rubin's rules formula, not SAS MIANALYZE's
 own default small-sample-adjusted degrees of freedom.
 
+**PROC CAPABILITY** (process capability analysis — a quality-control
+sibling to `UNIVARIATE`, like `SHEWHART` but without subgroup charting):
+`VAR var;` names the single numeric variable to analyze (required), and
+`SPEC LSL=lo USL=hi;` gives its lower/upper specification (tolerance)
+limits — at least one of `LSL=`/`USL=` is required, but a one-sided spec
+(only one of the two) is valid, matching real SAS CAPABILITY. Prints
+"The CAPABILITY Procedure" with a Basic Statistics section (N/Mean/Std
+Dev, sample std with `ddof=1`), a Specification Limits section (whichever
+of LSL/USL were given), and a Capability Indices section reporting the
+classic Normal-distribution capability indices — `Cp = (USL - LSL) / (6 *
+sigma)` (both limits required; printed as `.`/"not applicable" otherwise,
+matching real SAS CAPABILITY's own convention of printing a missing
+value rather than erroring) and `Cpk = min((USL - mean) / (3 * sigma),
+(mean - LSL) / (3 * sigma))` using whichever limit(s) are given — plus an
+estimated Normal-distribution percent-out-of-spec figure (via
+`scipy.stats.norm.cdf`, one-sided when only one limit is given). An
+optional `OUTPUT OUT=` (same statement shape as `UNIVARIATE`'s own)
+gets a one-row dataset with `n`/`mean`/`std`/`lsl`/`usl`/`cp`/`cpk`/`pp`/
+`ppk`/`pct_out_of_spec` columns (this compiler's own column names, not
+an attempt to reproduce real SAS CAPABILITY's own OUTPUT-statement
+keyword=name mapping). Scope cuts: Normal-distribution capability only
+— real SAS CAPABILITY can also fit and report capability against other
+distributions via `HISTOGRAM / WEIBULL(...)` etc., out of scope here;
+**`Pp`/`Ppk` are numerically identical to `Cp`/`Cpk` here** — real SAS
+CAPABILITY reports `Pp`/`Ppk` ("overall" capability, from the overall
+sample std) as numerically distinct from `Cp`/`Cpk` ("potential"
+capability, from a short-term/within-subgroup sigma estimate) when
+subgrouped data is available; this implementation has no subgrouping
+input (unlike `SHEWHART`'s own `XRCHART var*subgroup;`), so both pairs
+are computed from the same overall sample standard deviation — a
+documented, honest scope cut rather than a silently-wrong distinct
+calculation; and no `HISTOGRAM`/`PPPLOT`/`QQPLOT`/`CDFPLOT` output, no
+goodness-of-fit tests.
+
 **Real databases:** `LIBNAME libref "path/to/file.db";` connects a
 libref to an actual SQLite database file, `LIBNAME libref
 "path/to/dir/";` to a directory (where `libref.table` resolves to
@@ -1211,9 +1245,9 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `DISCRIM`/`STEPDISC`/`MIXED`/`TIMESERIES`/`ESM`/`PLS`/`NLIN`/`CANCORR`/
   `QUANTREG`/`HPSPLIT`/`HPFOREST`/`MDS`/`COUNTREG`/`VARCLUS`/`KDE`/
   `SURVEYMEANS`/`CORRESP`/`MULTTEST`/`POWER`/`GLMSELECT`/`SHEWHART`/
-  `RSREG`/`MODECLUS`/`RELIABILITY`/`MIANALYZE`/`FMM` raise a clear
-  `NotImplementedError` naming the missing PROC, rather than silently
-  doing nothing.
+  `RSREG`/`MODECLUS`/`RELIABILITY`/`MIANALYZE`/`FMM`/`CAPABILITY` raise a
+  clear `NotImplementedError` naming the missing PROC, rather than
+  silently doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),
   `CRITERION=` (a numeric fuzzy-equality tolerance), and `TRANSFORM`
   (applies `LOG`/`SQRT`/`EXP`/`ABS` to named variables in both BASE and
