@@ -210,7 +210,29 @@ the Percent Concordant/Discordant/Tied, Gamma, and Tau-a figures real
 PROC LOGISTIC also prints there are not computed), `GLM` (OLS via
 statsmodels like `REG`, plus a `CLASS var1 var2;` statement that
 dummy-encodes categorical predictors — drop-first indicator columns —
-before fitting; same `OUTPUT OUT= P=/R=` support), and `FASTCLUS`
+before fitting; same `OUTPUT OUT= P=/R=` support), `RSREG` (response
+surface regression — like `REG`, `MODEL y = x1 x2 ...;` is required with
+a plain numeric predictor list (no `CLASS`), but the runtime
+automatically expands the predictors into a full quadratic design
+(every `xi` linear term, every `xi*xi` squared term, and every `xi*xj`
+pairwise interaction, `i<j` — real SAS RSREG's own behavior, without
+writing those terms out by hand) before fitting OLS via statsmodels;
+prints a "The RSREG Procedure" header, a coefficient table (estimate,
+std error, p-value per term) and R-Square, then RSREG's classic
+canonical analysis: the symmetric matrix of quadratic-term coefficients
+(diagonal = each `xi*xi` coefficient, off-diagonal = half the `xi*xj`
+coefficient) and linear-term vector are used to solve for the fitted
+surface's stationary point (`numpy.linalg.solve`, not an explicit
+matrix inverse), which is then classified as "Minimum", "Maximum", or
+"Saddle Point" from the sign of that matrix's eigenvalues
+(`numpy.linalg.eigh`); same `OUTPUT OUT= P=/R=` support as `REG`/`GLM`.
+Scope cuts: no `CLASS` statement; no ridge-analysis / eigenvector-
+direction reporting beyond the simple Minimum/Maximum/Saddle Point
+classification — real SAS RSREG's ridge analysis additionally
+distinguishes a "ridge system" when an eigenvalue is near zero, which
+is not implemented here (a singular/near-singular quadratic-term matrix
+raises a clear error instead of a meaningless stationary point); no
+`LACKFIT`/pure-error lack-of-fit test), and `FASTCLUS`
 (k-means clustering via scikit-learn — `VAR var1 var2 ...;` for the
 input columns, `MAXCLUSTERS=n` for k (default 2), and `OUTPUT OUT=`
 for the input rows plus a 1-based `cluster` column, alongside a
@@ -527,9 +549,9 @@ statement has many derivative-/confidence-interval-related keywords out
 of scope here) — `NLIN` is print-only, like `TTEST`/`ANOVA`/`CLUSTER`).
 `MODEL y = x1 x2
 ...;` is the shared syntax for `REG`, `LOGISTIC`, `GLM`, `ANOVA`,
-`GENMOD`, `ROBUSTREG`, `QUANTREG`, `MIXED`, `PLS`, and `HPSPLIT` (`NLIN`
-uses its own `MODEL y = <expr>;` shape, described above, not this shared
-one).
+`GENMOD`, `ROBUSTREG`, `QUANTREG`, `MIXED`, `PLS`, `HPSPLIT`, and
+`RSREG` (`NLIN` uses its own `MODEL y = <expr>;` shape, described above,
+not this shared one).
 
 **Real databases:** `LIBNAME libref "path/to/file.db";` connects a
 libref to an actual SQLite database file, `LIBNAME libref
@@ -697,7 +719,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `CORR`/`REG`/`LOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
-  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT` raise a clear
+  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`RSREG` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),
