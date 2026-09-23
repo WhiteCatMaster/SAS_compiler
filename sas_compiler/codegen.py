@@ -1401,6 +1401,8 @@ class CodeGen:
             self._gen_proc_modeclus(proc)
         elif name == "stepdisc":
             self._gen_proc_stepdisc(proc)
+        elif name == "reliability":
+            self._gen_proc_reliability(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -3454,6 +3456,57 @@ class CodeGen:
         self.w(
             f"_r.proc_lifetest_km(_df, {timevar!r}, {censorvar!r}, {censorvalue!r}, "
             f"strata={strata_var!r})"
+        )
+
+    def _gen_proc_reliability(self, proc: A.ProcStep):
+        """PROC RELIABILITY: parametric lifetime-distribution fitting via
+        right-censored maximum likelihood (see runtime.proc_reliability_fit's
+        docstring for the likelihood construction and full scope cuts).
+
+        `VAR time;` is required and names the single numeric time-to-event
+        column. An optional `CENSOR(censorvalue)=censorvar;` names a
+        censoring-status column and the single value of it meaning
+        "censored" -- the identical one-value convention PROC LIFETEST's
+        `TIME timevar*censorvar(censorvalue);` and PROC PHREG's `MODEL
+        timevar*censorvar(censorvalue) = ...;` already use, just spelled as
+        its own statement (RELIABILITY's VAR statement only ever carries the
+        time variable, unlike LIFETEST/PHREG's combined syntax). Without
+        CENSOR, every observation is treated as an observed failure time.
+
+        DISTRIBUTION= is a PROC-statement option selecting the fitted
+        distribution: WEIBULL (default, matching real SAS RELIABILITY's own
+        default), EXPONENTIAL, or LOGNORMAL -- any other value (real SAS
+        RELIABILITY also has LOGLOGISTIC/GAMMA/NORMAL/etc., out of scope
+        here) is a clear compile-time error rather than a runtime surprise.
+
+        No OUTPUT OUT= dataset: this proc's whole framing is a single fitted
+        distribution's parameters, not a per-observation curve, so
+        (following PROC TTEST/ANOVA/CLUSTER/LIFETEST's own precedent for
+        procs whose result is a report, not a transformed dataset) it is
+        print-only. See README.md for the full list of documented scope
+        cuts (single CENSOR value, three distributions, no PROBPLOT/
+        goodness-of-fit statistics)."""
+        dsname = self._resolve_ds(proc)
+        var_clause = self._clause(proc, "var")
+        if not var_clause:
+            raise CodegenError("PROC RELIABILITY requires a VAR statement naming the time variable")
+        timevar = var_clause[0][0]
+
+        censor_clause = self._clause(proc, "censor")
+        censorvar, censorvalue = (censor_clause if censor_clause else (None, None))
+
+        dist = str(proc.options.get("distribution", "weibull")).lower()
+        if dist not in _rt.RELIABILITY_DIST_NAMES:
+            raise CodegenError(
+                f"PROC RELIABILITY: unsupported DISTRIBUTION={dist.upper()!r}; "
+                "supported distributions are WEIBULL, EXPONENTIAL, LOGNORMAL"
+            )
+
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_r.proc_reliability_fit(_df, {timevar!r}, {censorvar!r}, "
+            f"{censorvalue!r}, dist={dist!r})"
         )
 
     def _gen_proc_arima(self, proc: A.ProcStep):

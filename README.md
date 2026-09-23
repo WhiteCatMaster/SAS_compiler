@@ -609,7 +609,41 @@ section listing each predictor's `exp(coef)`. Scope cuts: only a
 single censor value is supported (real SAS PHREG allows
 `censor(v1, v2, ...)`), there is no `OUTPUT OUT=` for risk
 scores/residuals, no `STRATA` statement, and no time-dependent
-covariates — print-only, like `TTEST`/`ANOVA`/`CLUSTER`), and
+covariates — print-only, like `TTEST`/`ANOVA`/`CLUSTER`),
+`RELIABILITY` (parametric lifetime-distribution fitting by maximum
+likelihood on possibly right-censored data — `VAR time;` names the single
+numeric time-to-event column (required) and an optional
+`CENSOR(censorvalue)=censorvar;` names a censoring-status column and the
+single value of it meaning "censored" (every other observed value means
+the failure time was actually observed) — the identical one-value
+convention `LIFETEST`'s `TIME timevar*censorvar(censorvalue);` and
+`PHREG`'s `MODEL timevar*censorvar(censorvalue) = ...;` already use above,
+just spelled as its own statement since `RELIABILITY`'s `VAR` statement
+only ever carries the time variable; without `CENSOR`, every observation
+is treated as an observed failure time. `DISTRIBUTION=` is a
+PROC-statement option (so it goes on the `PROC RELIABILITY ...;` line
+itself, e.g. `PROC RELIABILITY DATA=ds DISTRIBUTION=WEIBULL;`, not its own
+statement) selecting the fitted distribution: `WEIBULL` (default, matching
+real SAS RELIABILITY's own default) via `scipy.stats.weibull_min`,
+`EXPONENTIAL` via `scipy.stats.expon`, or `LOGNORMAL` via
+`scipy.stats.lognorm` — any other value is a clear compile error naming
+the unsupported distribution. Fitting is done directly via
+`scipy.optimize.minimize` on the right-censored negative log-likelihood
+(log-pdf for each observed failure time, log of the survival function for
+each censored time) — deliberately not `scipy.stats.<dist>.fit`, which has
+no support for censored data. Prints a "The RELIABILITY Procedure" header
+naming the distribution, an observations/events/censored count line, a
+parameter-estimate table (with an approximate standard error derived from
+BFGS's own `hess_inv` via the delta method when available — an
+approximation, not a rigorous asymptotic calculation, and simply omitted
+when unavailable), and the fitted distribution's mean life and median
+life (its 50th percentile). No `OUTPUT OUT=` dataset — this proc's result
+is a single fitted distribution's parameters, not a per-observation
+curve, so like `TTEST`/`ANOVA`/`CLUSTER`/`LIFETEST` it is print-only.
+Scope cuts: only these three distributions (real SAS RELIABILITY also
+offers `LOGLOGISTIC`/`GAMMA`/`NORMAL`/and more), only a single `CENSOR()`
+value (no left- or interval-censoring), and no `PROBPLOT` or
+goodness-of-fit test statistics), and
 `GENMOD` (generalized linear models via statsmodels `GLM` — generalizes
 `REG` (Gaussian/identity) and `LOGISTIC` (Binomial/logit) to other
 exponential-family distributions with a configurable link: `MODEL y =
@@ -1127,7 +1161,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `DISCRIM`/`STEPDISC`/`MIXED`/`TIMESERIES`/`ESM`/`PLS`/`NLIN`/`CANCORR`/
   `QUANTREG`/`HPSPLIT`/`HPFOREST`/`MDS`/`COUNTREG`/`VARCLUS`/`KDE`/
   `SURVEYMEANS`/`CORRESP`/`MULTTEST`/`POWER`/`GLMSELECT`/`SHEWHART`/
-  `RSREG`/`MODECLUS` raise a clear
+  `RSREG`/`MODECLUS`/`RELIABILITY` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),
