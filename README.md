@@ -710,7 +710,33 @@ for stratification and clustering — neither is implemented here;
 `STRATA`/`CLUSTER` both raise a clear compile error rather than being
 silently ignored, and the reported coefficient standard errors/p-values
 are plain WLS model-based standard errors, not real `SURVEYREG`'s own
-design-based variance estimator), and `ARIMA` (ARIMA time series modeling/forecasting via
+design-based variance estimator),
+`PLAN` (randomization-plan generation, scoped to the single most common
+case — a completely randomized design (CRD) with no `DATA=` input at
+all, since it generates a dataset from scratch rather than reading one,
+like `SURVEYSELECT`: `FACTORS unitsname=n trtname=k;` names exactly two
+factors, an experimental-unit factor followed by a treatment factor;
+`unitsname` (the `n` experimental units) is randomly permuted, and
+`trtname` (`k` treatment levels, which must evenly divide `n`) has each
+of `1..k` repeated `n/k` times and randomly shuffled, the two random
+sequences then paired up positionally — the standard textbook CRD
+treatment assignment. `SEED=` (a PROC-statement option, like
+`SURVEYSELECT`'s) makes the randomization reproducible; omitted, a
+random seed is used each run. Prints "The PLAN Procedure", a small
+factor-name/level-count summary, and the resulting randomization table;
+`OUTPUT OUT=ds;` is required (a generated plan otherwise can't be used
+elsewhere in the compiled program) and returns one row per unit, with
+columns named after `unitsname` and `trtname`. An `ORDERED` keyword
+after a factor's level count (real SAS PLAN syntax) is accepted but
+has no effect — both factors are always randomized. Scope cuts: only
+this single-FACTORS-statement CRD case is supported — real SAS PLAN's
+general nested/crossed multi-factor `FACTORS` syntax, and its
+`TREATMENTS`/`BLOCKS` statements and multiple randomization-restriction
+levels (randomized complete block designs, Latin squares, split-plot
+structures), are not attempted; a treatment level count that doesn't
+evenly divide the unit count is a compile error rather than an uneven
+allocation, as is anything other than exactly two `FACTORS`), and
+`ARIMA` (ARIMA time series modeling/forecasting via
 statsmodels — scoped hard to a single batch-mode `IDENTIFY`/`ESTIMATE`/
 `FORECAST` block: `IDENTIFY VAR=var;` names the series, `ESTIMATE
 P=p D=d Q=q;` fits `ARIMA(p, d, q)` (any subset of `P=`/`D=`/`Q=`
@@ -1528,7 +1554,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `QUANTREG`/`HPSPLIT`/`HPFOREST`/`MDS`/`COUNTREG`/`VARCLUS`/`KDE`/
   `SURVEYMEANS`/`CORRESP`/`MULTTEST`/`POWER`/`GLMSELECT`/`SHEWHART`/
   `RSREG`/`MODECLUS`/`RELIABILITY`/`MIANALYZE`/`FMM`/`CAPABILITY`/`LOESS`/
-  `VARCOMP`/`HPNEURAL`/`CUSUM`/`HPBIN`/`FACTEX`/`ANOM`/`MI` raise a clear
+  `VARCOMP`/`HPNEURAL`/`CUSUM`/`HPBIN`/`FACTEX`/`ANOM`/`MI`/`PLAN` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),

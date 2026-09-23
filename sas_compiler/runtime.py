@@ -5838,6 +5838,48 @@ def proc_surveymeans(df: pd.DataFrame, var_list: list[str], weight: str | None =
     return result
 
 
+# ---------------- PROC PLAN ----------------
+def proc_plan_design(units_name: str, units_n: int, trt_name: str, trt_k: int,
+                      seed: int | None = None) -> pd.DataFrame:
+    """PROC PLAN, scoped to a completely randomized design (CRD) with
+    exactly one experimental-unit factor and one treatment factor -- real
+    SAS PLAN's general nested/crossed FACTORS syntax and its TREATMENTS/
+    BLOCKS statements (randomized complete block, Latin square, split-plot,
+    ...) are not attempted. `units_n` experimental units are randomly
+    ordered (a permutation of 1..units_n), `trt_k` treatment levels are
+    each repeated `units_n // trt_k` times (the caller has already checked
+    trt_k evenly divides units_n) and randomly shuffled, and the two
+    random sequences are paired up positionally -- the standard textbook
+    completely-randomized-design assignment. SEED= (None here means a
+    random seed each run, same convention as proc_surveyselect) makes the
+    randomization reproducible.
+
+    Prints "The PLAN Procedure", a small factor/level-count summary, and
+    the resulting randomization table, then returns that same table (one
+    row per unit, columns named after the units/treatment factors) as the
+    OUTPUT OUT= dataset -- real SAS PLAN's own OUTPUT dataset shape for
+    this case."""
+    print("The PLAN Procedure")
+    print()
+    print("Factors:")
+    factor_tbl = pd.DataFrame({
+        "Factor": [units_name, trt_name],
+        "Levels": [units_n, trt_k],
+    })
+    print(factor_tbl.to_string(index=False))
+    print()
+
+    rng = np.random.default_rng(seed)
+    reps = units_n // trt_k
+    trt_values = np.tile(np.arange(1, trt_k + 1), reps)
+    rng.shuffle(trt_values)
+    unit_order = rng.permutation(np.arange(1, units_n + 1))
+
+    result = pd.DataFrame({units_name: unit_order, trt_name: trt_values})
+    print(result.to_string(index=False))
+    return result
+
+
 # ---------------- PROC FACTEX ----------------
 def proc_factex_design(factors: list, design_n: int | None = None) -> pd.DataFrame:
     """PROC FACTEX, scoped to two-level (NLEV=2) factorial designs only.
