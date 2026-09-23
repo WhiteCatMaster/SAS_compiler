@@ -1437,6 +1437,8 @@ class CodeGen:
             self._gen_proc_anom(proc)
         elif name == "surveylogistic":
             self._gen_proc_surveylogistic(proc)
+        elif name == "mi":
+            self._gen_proc_mi(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -3615,6 +3617,67 @@ class CodeGen:
             f"_r.proc_anom_fit(_df, {y!r}, {class_var!r}, alpha={alpha!r}, "
             f"out_path={out_path!r})"
         )
+
+    def _gen_proc_mi(self, proc: A.ProcStep):
+        """PROC MI (multiple imputation of missing values via stochastic
+        linear-regression imputation). The companion generator to PROC
+        MIANALYZE (which instead *combines* already-computed
+        per-imputation results, e.g. from PROC REG fits on each of PROC
+        MI's own output copies -- see `_gen_proc_mianalyze`'s docstring);
+        the two are conceptually a pair but otherwise unrelated in
+        implementation.
+
+        `VAR var1 var2 ...;` (required -- real SAS MI's own statement,
+        parsed via the same generic statement-clause path VAR/BY/CLASS/
+        etc. already use, no parser changes needed) names the numeric
+        columns to impute. `NIMPUTE=` (PROC-statement option, real SAS
+        MI's own option name) is the number of imputed copies to
+        generate, defaulting to `5` -- real SAS MI's own default. `SEED=`
+        seeds the imputation's randomness, the same reproducible-vs-
+        random convention `_gen_proc_surveyselect` already uses (default
+        `None`: a fresh random seed each run).
+
+        `OUT=` (PROC-statement option, real SAS MI's own option name) is
+        required here -- unlike PROC MIANALYZE (a print-only PROC where
+        the printed pooled-estimates table already is the useful output,
+        so OUT= is optional there), PROC MI's entire purpose is producing
+        the imputed dataset, so without OUT= there would be no way to use
+        it; mirrors `_gen_proc_surveyselect`'s own hard OUT= requirement
+        for the same reason (its whole purpose is producing a sampled
+        dataset).
+
+        See runtime.proc_mi_impute's docstring for the imputation-method
+        detail and full list of scope cuts (only simple stochastic
+        linear-regression imputation; no MCMC/FCS/monotone-pattern/
+        propensity-score methods; no categorical/classification VAR
+        columns; no missing-data-pattern diagnostics beyond a simple
+        per-column N-missing/N-observed/percent-missing summary; each
+        column's imputation model is fit independently in one pass, not
+        via iterative chained-equations/Gibbs-sampling refinement)."""
+        dsname = self._resolve_ds(proc)
+        out_raw = proc.options.get("out") if isinstance(proc.options.get("out"), str) else None
+        if not out_raw:
+            raise CodegenError("PROC MI requires OUT=")
+        out = normalize_dsname(out_raw)
+
+        var_clause = self._clause(proc, "var")
+        if not var_clause:
+            raise CodegenError("PROC MI requires a VAR statement")
+        var_list = [n for n, _ in var_clause]
+
+        nimpute_opt = proc.options.get("nimpute")
+        nimpute = int(float(nimpute_opt)) if nimpute_opt is not None else 5
+
+        seed_opt = proc.options.get("seed")
+        seed_val = int(float(seed_opt)) if seed_opt is not None else None
+
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_df = _r.proc_mi_impute(_df, {var_list!r}, nimpute={nimpute!r}, "
+            f"seed={seed_val!r})"
+        )
+        self._store_out(out_raw, out, "_df")
 
     def _gen_proc_hpsplit(self, proc: A.ProcStep):
         """PROC HPSPLIT (decision tree classification via scikit-learn's

@@ -615,7 +615,37 @@ the residual matrix `S` is built from raw counts rather than row/column
 *proportions* the classic literature formulation uses — an overall
 constant-factor (`sqrt(n)`) rescaling of every singular value/coordinate
 relative to that convention, not a difference in the resulting row/column
-configuration or clustering), and `SURVEYSELECT`
+configuration or clustering), `MI` (multiple imputation of missing
+values — the generator counterpart to `MIANALYZE`: `VAR var1 var2 ...;`
+(required) names the numeric columns to impute; for each such column with
+missing values, fits a stochastic linear-regression imputation model —
+an `sklearn.linear_model.LinearRegression` predicting this column from
+the *other* `VAR` columns, trained on rows where this column and every
+predictor are observed (a single-column `VAR` statement, or a column with
+no usable predictor rows, falls back to drawing from that column's own
+observed `Normal(mean, std)`; the same fallback also applies row-by-row
+whenever a missing row's predictor values are themselves incomplete).
+Each of `NIMPUTE=` (default `5`, real SAS MI's own default) imputed
+copies fills every missing value with the fitted model's prediction plus
+independent `Normal(0, residual std)` noise — the noise is what makes the
+`NIMPUTE=` copies genuinely differ from each other, unlike plain
+deterministic regression imputation; already-observed values are left
+unchanged and identical across every copy. `SEED=` seeds the draws (same
+reproducible-vs-random convention as `SURVEYSELECT`'s own `SEED=`,
+omitted for a random seed each run). The `NIMPUTE=` copies are stacked
+into one `OUT=` dataset (required, like `SURVEYSELECT`'s own `OUT=` —
+without it there is no way to use the imputed data) with a leading
+`_Imputation_` column numbered `1..NIMPUTE=`, real SAS MI's own naming
+convention. Prints "The MI Procedure", a simple per-`VAR`-column "Missing
+Data Patterns" summary (N observed/N missing/percent missing), and the
+`NIMPUTE=`/`SEED=` used. Scope cuts: only this simple stochastic
+linear-regression imputation is implemented — real SAS MI's `MCMC`/`FCS`/
+monotone-pattern/propensity-score methods, and its support for imputing
+categorical/classification variables, are all out of scope; no
+missing-data-pattern diagnostics beyond the simple summary above; each
+column's imputation model is fit independently in one pass, not via the
+iterative chained-equations/Gibbs-sampling refinement real SAS MI's own
+`MCMC`/`FCS` methods use), and `SURVEYSELECT`
 (simple random sampling — `METHOD=SRS`, the only supported method and
 real SAS's own default, so `METHOD=` can be omitted entirely; exactly
 one of `N=n` (an exact sample size) or `SAMPRATE=rate` (a proportion,
@@ -1498,7 +1528,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `QUANTREG`/`HPSPLIT`/`HPFOREST`/`MDS`/`COUNTREG`/`VARCLUS`/`KDE`/
   `SURVEYMEANS`/`CORRESP`/`MULTTEST`/`POWER`/`GLMSELECT`/`SHEWHART`/
   `RSREG`/`MODECLUS`/`RELIABILITY`/`MIANALYZE`/`FMM`/`CAPABILITY`/`LOESS`/
-  `VARCOMP`/`HPNEURAL`/`CUSUM`/`HPBIN`/`FACTEX`/`ANOM` raise a clear
+  `VARCOMP`/`HPNEURAL`/`CUSUM`/`HPBIN`/`FACTEX`/`ANOM`/`MI` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),
