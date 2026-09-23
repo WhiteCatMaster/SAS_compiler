@@ -1575,6 +1575,71 @@ def proc_ttest_report(df: pd.DataFrame, var_names: list, class_var: str | None,
     return None
 
 
+def proc_multtest_report(df: pd.DataFrame, var_names: list, methods: list):
+    """Print a PROC MULTTEST-style multiple-testing p-value adjustment
+    report and return the same information as a DataFrame (for OUT=).
+
+    Scope: this only *adjusts* raw p-values already present in the data
+    -- it does not compute raw p-values itself (real SAS MULTTEST's
+    TEST/CLASS-driven permutation/bootstrap machinery -- and its
+    bump-hunting and bio-assay-specific tests -- is far out of scope
+    here). Each name in `var_names` (from a VAR statement) is one
+    independent family of tests: its non-missing values, in row order,
+    are the family's raw p-values, adjusted and reported on their own --
+    real SAS MULTTEST likewise treats each VAR p-value variable
+    separately. Only three of real SAS MULTTEST's adjustment methods are
+    implemented, via statsmodels' `multipletests`: BONFERRONI, HOLM, and
+    FDR (Benjamini-Hochberg); Hochberg, the Sidak variants, and
+    permutation-based adjustment are not.
+
+    Returns a long-format DataFrame -- one row per (variable, test)
+    pair -- with columns `_VAR_` (the VAR column name), `_TEST_`
+    (1-based position of that p-value within its own VAR column),
+    `raw_p`, and one column per requested method (`bonferroni`/`holm`/
+    `fdr`). This is this compiler's own OUT= column layout, not an
+    attempt to reproduce real SAS MULTTEST's own OUT= dataset columns.
+    """
+    from statsmodels.stats.multitest import multipletests
+
+    method_map = {"bonferroni": "bonferroni", "holm": "holm", "fdr": "fdr_bh"}
+    labels = {"bonferroni": "Bonferroni", "holm": "Holm", "fdr": "FDR"}
+
+    print("The MULTTEST Procedure")
+    print()
+
+    rows = []
+    for v in var_names:
+        raw_p = pd.to_numeric(df[v], errors="coerce").dropna().tolist()
+        n = len(raw_p)
+        adjusted = {}
+        for m in methods:
+            if n == 0:
+                adjusted[m] = []
+            else:
+                _, padj, _, _ = multipletests(raw_p, method=method_map[m])
+                adjusted[m] = list(padj)
+
+        print(f"Variable: {v}")
+        print()
+        header = "Test".rjust(6) + "Raw p-value".rjust(16) + "".join(
+            labels[m].rjust(14) for m in methods
+        )
+        print(header)
+        for i in range(n):
+            line = str(i + 1).rjust(6) + f"{raw_p[i]:.4f}".rjust(16)
+            for m in methods:
+                line += f"{adjusted[m][i]:.4f}".rjust(14)
+            print(line)
+            row = {"_VAR_": v, "_TEST_": i + 1, "raw_p": raw_p[i]}
+            for m in methods:
+                row[m] = adjusted[m][i]
+            rows.append(row)
+        print()
+
+    cols = ["_VAR_", "_TEST_", "raw_p"] + list(methods)
+    return pd.DataFrame(rows, columns=cols)
+
+
 def t_crit(df, alpha=0.05):
     """Two-sided critical t value at significance `alpha` with `df` degrees
     of freedom -- used by PROC MEANS' LCLM/UCLM (95% CI for the mean)."""
