@@ -312,7 +312,24 @@ requests contributes all of its rows rather than erroring; `OUT=` is
 required, like real SAS. Scope cuts: only `METHOD=SRS` is implemented
 — systematic, PPS, and SAS's other sampling methods are not — and
 there is no `OUTALL=`/`SELECTALL` or other advanced option support),
-and `ARIMA` (ARIMA time series modeling/forecasting via
+`SURVEYREG` (survey-weighted linear regression via statsmodels
+`WLS` — structurally identical to `REG`, swapping ordinary least
+squares for weighted least squares with an optional `WEIGHT wtvar;`
+statement supplying the survey weight; omitting `WEIGHT` treats every
+row as weight 1, i.e. an unweighted (plain OLS) analysis, the same
+unweighted-fallback convention `SURVEYMEANS`/`SURVEYFREQ` use. Prints
+"The SURVEYREG Procedure" plus the full statsmodels summary (R²,
+F-statistic, and coefficient table with estimate/std error/t-value/
+p-value, exactly like `REG`'s own summary), and supports the same
+`OUTPUT OUT= P=/R=` machinery as `REG`/`ROBUSTREG`/`QUANTREG` for
+predicted values / residuals. Scope cuts: real SAS `SURVEYREG` supports
+complex survey designs via `STRATA`/`CLUSTER` statements and reports
+design-based Taylor-series linearization standard errors that account
+for stratification and clustering — neither is implemented here;
+`STRATA`/`CLUSTER` both raise a clear compile error rather than being
+silently ignored, and the reported coefficient standard errors/p-values
+are plain WLS model-based standard errors, not real `SURVEYREG`'s own
+design-based variance estimator), and `ARIMA` (ARIMA time series modeling/forecasting via
 statsmodels — scoped hard to a single batch-mode `IDENTIFY`/`ESTIMATE`/
 `FORECAST` block: `IDENTIFY VAR=var;` names the series, `ESTIMATE
 P=p D=d Q=q;` fits `ARIMA(p, d, q)` (any subset of `P=`/`D=`/`Q=`
@@ -696,7 +713,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `FORMAT`/`TRANSPOSE`/`IMPORT`/`EXPORT`/`DATASETS`/`UNIVARIATE`/`RANK`/
   `CORR`/`REG`/`LOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
-  `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
+  `SQL`/`SURVEYSELECT`/`SURVEYREG`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
   `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.

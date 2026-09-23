@@ -1364,6 +1364,8 @@ class CodeGen:
             self._gen_proc_nlin(proc)
         elif name == "cancorr":
             self._gen_proc_cancorr(proc)
+        elif name == "surveyreg":
+            self._gen_proc_surveyreg(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -2203,6 +2205,57 @@ class CodeGen:
             f"_scored = _r.proc_reg_fit(_df, {y!r}, {xs!r}, out_stats={out_stats_lit}, "
             f"vif={want_vif!r}, selection={selection!r}, slstay={slstay!r}, "
             f"slentry={slentry!r})"
+        )
+        if out:
+            self._store_out(output_clause.get("out_raw"), out, "_scored")
+
+    def _gen_proc_surveyreg(self, proc: A.ProcStep):
+        """Survey-weighted linear regression via statsmodels WLS --
+        structurally identical to PROC REG, swapping OLS for weighted
+        least squares with an optional WEIGHT statement supplying the
+        survey weight (every row defaults to weight 1, i.e. plain OLS,
+        when WEIGHT is omitted -- the same unweighted-fallback convention
+        SURVEYMEANS/SURVEYFREQ use). Real SAS SURVEYREG's STRATA/CLUSTER
+        design statements and its Taylor-series linearization variance
+        estimator are out of scope: STRATA/CLUSTER both raise a clear
+        compile error rather than being silently ignored, and the
+        reported standard errors are WLS's own model-based standard
+        errors. OUTPUT OUT= P=/R= mirrors PROC REG exactly."""
+        dsname = self._resolve_ds(proc)
+        model_raw = self._clause(proc, "model")
+        if not model_raw:
+            raise CodegenError("PROC SURVEYREG requires a MODEL statement")
+        y, xs = self._parse_model_stmt(model_raw)
+
+        if self._clause(proc, "strata") is not None:
+            raise CodegenError(
+                "PROC SURVEYREG: STRATA is not supported (only a plain "
+                "WEIGHT statement is -- no STRATA/CLUSTER design "
+                "information, no design-based Taylor-series standard errors)"
+            )
+        if self._clause(proc, "cluster") is not None:
+            raise CodegenError(
+                "PROC SURVEYREG: CLUSTER is not supported (only a plain "
+                "WEIGHT statement is -- no STRATA/CLUSTER design "
+                "information, no design-based Taylor-series standard errors)"
+            )
+
+        weight_clause = self._clause(proc, "weight")
+        if weight_clause and len(weight_clause) > 1:
+            raise CodegenError("PROC SURVEYREG supports only a single WEIGHT variable")
+        weight_var = weight_clause[0][0] if weight_clause else None
+
+        output_clause = self._clause(proc, "output")
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        out_stats_lit = "None"
+        out = None
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            out_stats_lit = repr(self._output_stat_dict(output_clause))
+        self.w(
+            f"_scored = _r.proc_surveyreg_fit(_df, {y!r}, {xs!r}, weight={weight_var!r}, "
+            f"out_stats={out_stats_lit})"
         )
         if out:
             self._store_out(output_clause.get("out_raw"), out, "_scored")
