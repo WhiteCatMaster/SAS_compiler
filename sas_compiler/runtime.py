@@ -4083,6 +4083,113 @@ def proc_arima_fit(df: pd.DataFrame, var: str, order: tuple = (0, 0, 0),
     })
 
 
+def proc_esm_fit(df: pd.DataFrame, var: str, lead: int = 1, trend: bool = False) -> pd.DataFrame:
+    """PROC ESM, scoped down hard to forecasting a single already-
+    regularly-spaced series (one row per period, in row order -- the same
+    simplifying assumption proc_timeseries_decomp makes) via statsmodels'
+    `ExponentialSmoothing`.
+
+    This is a deliberate simplification of real SAS ESM's richer
+    `ID timevar INTERVAL=...;` / `FORECAST var / MODEL=...;` syntax (see
+    _gen_proc_esm's docstring): only a single VAR=<name> series and a
+    PROC-statement LEAD=n horizon are supported. Only two of real ESM's
+    ~10 MODEL= types are implemented here:
+      - `trend=False` (the default): plain/simple exponential smoothing
+        (SAS's MODEL=SIMPLE) -- no trend, no seasonality.
+      - `trend=True` (PROC-statement TREND=ADDITIVE): Holt's linear
+        method, additive trend, no seasonality (closest to SAS's
+        MODEL=LINEAR/DOUBLE).
+    Real SAS ESM's other MODEL= types -- DAMPTREND (damped trend),
+    ADDWINTERS/MULTWINTERS (seasonal Holt-Winters), and multiplicative
+    trend variants -- are all out of scope; there is no seasonal support
+    of any kind in this compiler's PROC ESM.
+
+    Guards against degenerate inputs the same way proc_arima_fit and
+    proc_timeseries_decomp do: an unknown VAR=, an all-missing series,
+    and interior missing values raise a clear ValueError (leading/
+    trailing missing values are trimmed automatically). Also requires at
+    least 2 observations for simple smoothing (it estimates one smoothing
+    parameter) or at least 3 for TREND=ADDITIVE (it also estimates a
+    trend parameter).
+
+    Prints "The ESM Procedure" with the fitted smoothing parameter(s)
+    (alpha, and beta when TREND=ADDITIVE) and the in-sample SSE, then a
+    forecast table for the LEAD= future periods. Returns a DataFrame (for
+    OUT=) with columns "_TIMEID_" (sequential integers 1..LEAD, mirroring
+    PROC ARIMA's own "period" forecast-period convention -- no real date
+    extrapolation from an ID= variable) and "Forecast" (the predicted
+    value) -- this compiler's own column names, not real SAS ESM's own
+    ACTUAL/PREDICT/ERROR/LOWER/UPPER OUT= layout."""
+    from statsmodels.tsa.holtwinters import ExponentialSmoothing
+
+    if var not in df.columns:
+        raise ValueError(f"PROC ESM: VAR={var!r} is not a column in the input dataset")
+
+    series = pd.to_numeric(df[var], errors="coerce").reset_index(drop=True)
+    valid_pos = series.notna().to_numpy().nonzero()[0]
+    if valid_pos.size == 0:
+        raise ValueError(f"PROC ESM: VAR={var!r} has no numeric (non-missing) observations")
+    trimmed = series.iloc[valid_pos[0]:valid_pos[-1] + 1]
+    if trimmed.isna().any():
+        raise ValueError(
+            f"PROC ESM: VAR={var!r} has missing values in the middle of the "
+            "series -- exponential smoothing requires a contiguous series "
+            "(leading/trailing missing values are trimmed automatically, but "
+            "interior gaps are not)"
+        )
+
+    min_obs = 3 if trend else 2
+    if len(trimmed) < min_obs:
+        model_desc = "Holt linear (TREND=ADDITIVE)" if trend else "simple"
+        raise ValueError(
+            f"PROC ESM: not enough observations ({len(trimmed)}) to fit "
+            f"{model_desc} exponential smoothing, which needs at least {min_obs}"
+        )
+
+    try:
+        model = ExponentialSmoothing(
+            trimmed.reset_index(drop=True),
+            trend="add" if trend else None,
+            seasonal=None,
+        ).fit()
+    except Exception as exc:
+        raise ValueError(
+            f"PROC ESM: model fit failed for VAR={var!r} "
+            f"(trend={'additive' if trend else 'none'}): {exc}"
+        ) from exc
+
+    print("The ESM Procedure")
+    label = "Holt Linear (additive trend)" if trend else "Simple Exponential Smoothing"
+    print(f"Series: {var}   Model: {label}")
+    print()
+    alpha = model.params.get("smoothing_level")
+    print(f"  {'Smoothing alpha':>20}: {alpha:.4f}")
+    if trend:
+        beta = model.params.get("smoothing_trend")
+        print(f"  {'Smoothing beta':>20}: {beta:.4f}")
+    sse = getattr(model, "sse", None)
+    if sse is not None:
+        print(f"  {'SSE':>20}: {sse:.4f}")
+    print()
+
+    if not lead or lead <= 0:
+        lead = 1
+    forecast = model.forecast(lead)
+    values = forecast.to_numpy()
+    periods = list(range(1, lead + 1))
+
+    print("Forecasts")
+    print(f"  {'Period':>6}  {'Forecast':>12}")
+    for i, per in enumerate(periods):
+        print(f"  {per:>6}  {values[i]:>12.4f}")
+    print()
+
+    return pd.DataFrame({
+        "_TIMEID_": periods,
+        "Forecast": values,
+    })
+
+
 def proc_timeseries_decomp(df: pd.DataFrame, var: str, period: int = 12,
                             model: str = "additive") -> pd.DataFrame:
     """PROC TIMESERIES, scoped down hard to decomposing an already

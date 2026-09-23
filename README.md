@@ -611,6 +611,32 @@ primary purpose) — only an already-regular series is supported; no
 column layout (see above). Decomposition defaults to additive (the
 simpler, more broadly-applicable choice), with a `MODEL=multiplicative`
 PROC-statement option to switch to multiplicative decomposition),
+`ESM` (exponential smoothing forecasting via statsmodels
+`ExponentialSmoothing` — a deliberate simplification of real SAS ESM's
+richer `ID timevar INTERVAL=...;` / `FORECAST var / MODEL=...;` syntax
+down to `VAR var;` naming exactly one already-regularly-spaced series to
+forecast (required, same simplifying assumption `TIMESERIES` makes about
+row-ordered, regularly-spaced input), a PROC-statement `LEAD=n` option
+giving the forecast horizon (defaulting to `1` when omitted, real SAS
+ESM's own default), and a PROC-statement `TREND=ADDITIVE` flag switching
+from plain/simple exponential smoothing (the default — no trend, no
+seasonality) to Holt's linear method (additive trend, still no
+seasonality). Prints "The ESM Procedure" with the fitted smoothing
+parameter(s) (`alpha`, plus `beta` when `TREND=ADDITIVE`) and the
+in-sample SSE, then a Period/Forecast table for the `LEAD=` periods;
+`OUT=` (a PROC-statement option, matching real SAS ESM's own `OUT=` name
+— not a separate `OUTPUT OUT=` statement) gets those forecast rows with
+columns `_TIMEID_` (sequential integers `1..LEAD`, mirroring `ARIMA`'s
+own forecast-period convention — no real date extrapolation from an ID=
+variable) and `Forecast` — this compiler's own column names, not real
+SAS ESM's own `ACTUAL`/`PREDICT`/`ERROR`/`LOWER`/`UPPER` `OUT=` layout.
+Scope cuts: no `ID`/`INTERVAL=` time-index statement, no `FORECAST`
+statement (`VAR`/`LEAD=`/`TREND=` PROC-statement options stand in for
+it, one series per run), and only 2 of real ESM's ~10 `MODEL=` types are
+implemented (`SIMPLE` and, via `TREND=ADDITIVE`, something close to
+`LINEAR`/`DOUBLE`) — no damped trend (`DAMPTREND`), no seasonal Holt-
+Winters methods (`ADDWINTERS`/`MULTWINTERS`), no multiplicative trend,
+and no confidence intervals on the forecast),
 `PLS` (partial least squares regression via scikit-learn's
 `PLSRegression` — structurally a regression method like `REG`, so the
 shared `MODEL y = x1 x2 ...;` syntax is required, but its report/`OUT=`
@@ -836,9 +862,9 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
-  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`HPFOREST`/`MDS`/
-  `COUNTREG`/`VARCLUS`/`KDE`/`SURVEYMEANS` raise a clear `NotImplementedError`
-  naming the missing PROC, rather than silently
+  `TIMESERIES`/`ESM`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`HPFOREST`/
+  `MDS`/`COUNTREG`/`VARCLUS`/`KDE`/`SURVEYMEANS` raise a clear
+  `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),
   `CRITERION=` (a numeric fuzzy-equality tolerance), and `TRANSFORM`
