@@ -336,7 +336,42 @@ SAS `VARCLUS` defaults to an iterative, principal-component-based
 via an eigenvalue-greater-than-1 stopping rule when `MAXCLUSTERS=` is
 omitted — that automatic stopping rule is out of scope here; this is a
 fixed-`k` agglomerative approximation using correlation distance, not
-real SAS `VARCLUS`'s own divisive/eigenvalue algorithm), and `TTEST` (via
+real SAS `VARCLUS`'s own divisive/eigenvalue algorithm), `MODECLUS`
+(nonparametric density-based clustering — `VAR var1 var2 ...;` for the
+input columns (one or more; unlike `CLUSTER`, a single variable is
+still meaningful here since it's density-based, not a pairwise-distance
+method), optional `R=` and `MIN_SAMPLES=` PROC-statement options, and
+`OUTPUT OUT=`/`OUT=` (same dual-form handling as `FASTCLUS`) for the
+input rows plus a `Cluster` column, alongside a printed cluster-
+frequency summary. Scope cut — the core simplification for this PROC:
+real SAS MODECLUS estimates clusters from a nonparametric kernel
+density estimate of the data and seeks clusters around local density
+modes, a fairly involved algorithm with its own tuning parameters
+(`R=`, `METHOD=`, `K=`, ...); rather than reimplementing that, this
+compiler substitutes scikit-learn's well-established `DBSCAN`
+algorithm — same practical effect (density-based clustering that finds
+arbitrarily-shaped clusters and flags low-density points as noise/
+unclustered, unlike `FASTCLUS`'s k-means or `CLUSTER`'s hierarchical
+linkage, which force every point into some cluster), different
+underlying algorithm, so exact cluster assignments/counts will not
+match real SAS MODECLUS bit-for-bit on the same data. `R=` (mapped
+onto `DBSCAN`'s `eps=` neighborhood radius, default `0.5` on
+standardized data — this compiler's own arbitrary default, not an
+attempt to reproduce SAS's own default radius calculation) and
+`MIN_SAMPLES=` (mapped onto `DBSCAN`'s `min_samples=`, default `5`,
+scikit-learn's own default — an option name of this compiler's own
+choosing, since real SAS MODECLUS has no option with exactly this
+name/meaning) are this compiler's own tuning-option names, not literal
+reproductions of SAS MODECLUS's own `R=`/`METHOD=`/`K=` options or
+their exact statistical meaning. `VAR` columns are standardized (zero
+mean, sample `ddof=1` unit variance, the same convention `PRINCOMP`/
+`FACTOR`/`PLS`/`CANCORR`/`GLMSELECT` use) before fitting, since a
+fixed-radius distance method is scale-sensitive. `DBSCAN`'s own noise
+label (`-1`) is remapped to `0`, matching real SAS MODECLUS's
+"Cluster 0" convention for unclustered points; real clusters are
+numbered `1, 2, 3, ...` (1-based, like `FASTCLUS`'s `cluster` column).
+No significance testing of cluster validity — real MODECLUS has some —
+is performed here), and `TTEST` (via
 scipy — one-sample against `H0=` (default 0, `VAR var1 var2 ...;`
 alone), two-sample independent groups (`CLASS groupvar; VAR var1
 var2 ...;`, reporting both pooled-variance and Satterthwaite/Welch
@@ -1062,7 +1097,8 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`SURVEYREG`/`ARIMA`/`LIFETEST`/`PHREG`/
   `DISCRIM`/`MIXED`/`TIMESERIES`/`ESM`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/
   `HPSPLIT`/`HPFOREST`/`MDS`/`COUNTREG`/`VARCLUS`/`KDE`/`SURVEYMEANS`/
-  `CORRESP`/`MULTTEST`/`POWER`/`GLMSELECT`/`SHEWHART`/`RSREG` raise a clear
+  `CORRESP`/`MULTTEST`/`POWER`/`GLMSELECT`/`SHEWHART`/`RSREG`/`MODECLUS`
+  raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),

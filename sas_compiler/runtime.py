@@ -3151,6 +3151,86 @@ def proc_fastclus_fit(df: pd.DataFrame, cols: list, k: int = 2):
     return result
 
 
+def proc_modeclus_fit(df: pd.DataFrame, cols: list, eps: float = 0.5,
+                       min_samples: int = 5) -> pd.DataFrame:
+    """PROC MODECLUS: nonparametric density-based clustering.
+
+    Scope cut (the core simplification for this PROC): real SAS
+    MODECLUS estimates cluster structure from a nonparametric kernel
+    density estimate of the data and seeks clusters around local density
+    modes -- a fairly involved algorithm with many tuning parameters
+    (R=, METHOD=, K=, ...). Rather than reimplementing that, this
+    compiler substitutes scikit-learn's well-established DBSCAN
+    algorithm. The practical effect is the same -- density-based
+    clustering that can find arbitrarily-shaped clusters and flags
+    low-density points as noise/unclustered, unlike FASTCLUS's k-means
+    or CLUSTER's hierarchical linkage, which force every point into some
+    cluster -- but the underlying algorithm is different, so exact
+    cluster assignments/counts will not match real SAS MODECLUS
+    bit-for-bit on the same data, and no significance testing of cluster
+    validity (real MODECLUS has some) is performed here.
+
+    `R=` and `MIN_SAMPLES=` are this compiler's own PROC-statement
+    option names, mapped onto DBSCAN's own tuning knobs -- they are not
+    literal reproductions of real SAS MODECLUS's own R=/METHOD=/K=
+    options or their exact statistical meaning:
+      - `eps` (from R=) is DBSCAN's neighborhood radius, standing in for
+        SAS MODECLUS's own kernel radius R=. Default 0.5 -- this
+        compiler's own arbitrary default for standardized data, not an
+        attempt to reproduce SAS's own default radius calculation.
+      - `min_samples` (from MIN_SAMPLES=, an option name of this
+        compiler's own choosing -- real SAS MODECLUS has no option with
+        exactly this name/meaning) is DBSCAN's minimum-neighbors-to-seed
+        a dense region, standing in for SAS MODECLUS's own fixed-
+        nearest-neighbor density option (METHOD=/K=). Default 5,
+        scikit-learn's own DBSCAN default.
+
+    VAR columns are standardized (zero mean, sample (ddof=1) unit
+    variance -- the same convention PRINCOMP/FACTOR/PLS/CANCORR/
+    GLMSELECT use in this codebase) before fitting DBSCAN, since a
+    fixed-radius, distance-based algorithm is scale-sensitive.
+
+    DBSCAN's own noise label (-1) is remapped to 0, matching real SAS
+    MODECLUS's "Cluster 0" convention for points it cannot assign to any
+    density-based cluster; real clusters are numbered 1, 2, 3, ...
+    (1-based, like FASTCLUS's `cluster` column). Prints a cluster-
+    frequency summary (one row per cluster label, including cluster 0)
+    and returns the input rows (missing VAR values dropped) augmented
+    with a `Cluster` column using that same 0/1/2/... convention."""
+    from sklearn.cluster import DBSCAN
+
+    sub = df[cols].apply(pd.to_numeric, errors="coerce")
+    mask = sub.notna().all(axis=1)
+    clean = sub[mask]
+
+    stds = clean.std(ddof=1).replace(0, 1)  # guard: a constant VAR column
+    scaled = (clean - clean.mean()) / stds
+
+    db = DBSCAN(eps=eps, min_samples=min_samples)
+    raw_labels = db.fit_predict(scaled.to_numpy())
+
+    # DBSCAN: -1 = noise, 0..k-1 = clusters. Remap to SAS-style: 0 =
+    # unclustered/noise ("Cluster 0"), 1..k = clusters (1-based).
+    labels = np.where(raw_labels == -1, 0, raw_labels + 1)
+
+    print("The MODECLUS Procedure")
+    print(f"Radius (R): {eps}")
+    print(f"Minimum Neighbors (MIN_SAMPLES): {min_samples}")
+    print()
+    label_series = pd.Series(labels, index=clean.index, name="Cluster")
+    sizes = label_series.value_counts().sort_index()
+    summary = pd.DataFrame({"Frequency": sizes})
+    print("Cluster Summary")
+    print(summary.to_string())
+    n_noise = int((labels == 0).sum())
+    print(f"Cluster 0 (unclustered / noise) observations: {n_noise}")
+    print()
+
+    result = df.loc[mask].copy()
+    result["Cluster"] = labels
+    return result
+
+
 def proc_princomp_fit(df: pd.DataFrame, cols: list, n: int | None = None,
                        use_cov: bool = False, std_scores: bool = False) -> pd.DataFrame:
     """Principal component analysis (scikit-learn). By default (matching
