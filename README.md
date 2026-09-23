@@ -358,7 +358,40 @@ handling as `PRINCOMP`/`FACTOR`/`CANCORR`) gets the fit-subset rows
 embedding-coordinate columns, real SAS MDS's own naming convention for
 these. Scope cuts: Euclidean-distance-from-raw-coordinates only, no
 pre-supplied dissimilarity matrix input; no `INDIVIDUAL`/`MATRIX` output
-beyond the coordinate table), and `SURVEYSELECT`
+beyond the coordinate table), `CORRESP` (simple correspondence
+analysis via SVD — `TABLES rowvar, colvar;` (required) names exactly the
+two categorical variables to cross into an observed-count contingency
+table via `pandas.crosstab`, the same crosstab-construction approach PROC
+FREQ's own two-way `TABLES a*b;` uses; naming anything other than exactly
+two variables is a compile error, since multiple correspondence analysis
+(MCA across 3+ variables/`VAR`/`SUPPLEMENTARY` sets) is out of scope here.
+Standard textbook simple-CA algorithm: expected counts under independence
+`E = outer(row_totals, col_totals) / n`, standardized residuals `S = (O -
+E) / sqrt(E)`, a plain `numpy.linalg.svd` of `S`, and row/column masses
+rescaling the singular vectors into coordinates — a "symmetric"/
+"principal" normalization where both row and column coordinates carry the
+singular-value scaling, the only row/column coordinate normalization
+convention implemented (real SAS CORRESP's `PROFILE=`/`NORMALIZE=` tuning
+options between row-principal/column-principal/symmetric normalizations
+are not exposed). `DIMENSION=k` (PROC-statement option, default 2,
+matching this compiler's other `DIMENSION=`-shaped PROCs) picks how many
+dimensions to retain, clamped to the table's actual rank
+(`min(nrows, ncols) - 1`). Prints "The CORRESP Procedure", an "Inertia and
+Chi-Square Decomposition" table (Singular Value/Inertia/Percent/Cumulative
+Percent per retained dimension, reusing `PRINCOMP`'s Eigenvalues table
+print styling), then "Row Coordinates" and "Column Coordinates" tables
+(one row per category, one column per retained dimension `Dim1..DimK`).
+`OUT=` (PROC-statement option only, no `OUTPUT OUT=` form) gets a stacked
+dataset with `_TYPE_` (`ROW`/`COLUMN`), `_NAME_` (the category label), and
+`Dim1..DimK` coordinate columns — a documented column-naming choice of
+ours, not literal SAS CORRESP's own `OUT=` dataset shape. Scope cuts: only
+simple (two-variable) correspondence analysis, no MCA; no inertia/
+chi-square significance testing beyond the plain decomposition table; and
+the residual matrix `S` is built from raw counts rather than row/column
+*proportions* the classic literature formulation uses — an overall
+constant-factor (`sqrt(n)`) rescaling of every singular value/coordinate
+relative to that convention, not a difference in the resulting row/column
+configuration or clustering), and `SURVEYSELECT`
 (simple random sampling — `METHOD=SRS`, the only supported method and
 real SAS's own default, so `METHOD=` can be omitted entirely; exactly
 one of `N=n` (an exact sample size) or `SAMPRATE=rate` (a proportion,
@@ -863,7 +896,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
   `TIMESERIES`/`ESM`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`HPFOREST`/
-  `MDS`/`COUNTREG`/`VARCLUS`/`KDE`/`SURVEYMEANS` raise a clear
+  `MDS`/`COUNTREG`/`VARCLUS`/`KDE`/`SURVEYMEANS`/`CORRESP` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),

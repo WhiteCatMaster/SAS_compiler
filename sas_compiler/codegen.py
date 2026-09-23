@@ -1380,6 +1380,8 @@ class CodeGen:
             self._gen_proc_surveymeans(proc)
         elif name == "esm":
             self._gen_proc_esm(proc)
+        elif name == "corresp":
+            self._gen_proc_corresp(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -2852,6 +2854,48 @@ class CodeGen:
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         self.w(f"_scored = _r.proc_mds_fit(_df, {var_list!r}, k={k!r})")
+        if out:
+            self._store_out(out_raw, out, "_scored")
+
+    def _gen_proc_corresp(self, proc: A.ProcStep):
+        """PROC CORRESP (simple correspondence analysis via SVD). `TABLES
+        rowvar, colvar;` (required, comma-separated -- reuses the same
+        generic raw-text `tables` clause PROC FREQ's own `TABLES` statement
+        parses, just split on ',' here instead of FREQ's '*'-separated
+        request list) names exactly the two categorical variables to cross;
+        naming anything other than exactly two is a compile error, since
+        multiple correspondence analysis (MCA, 3+ variables) is out of
+        scope -- see runtime.proc_corresp_fit's docstring for the rest of
+        the scope cuts.
+
+        `DIMENSION=k` (PROC-statement option, default 2, matching how PROC
+        MDS-shaped `DIMENSION=` options in this compiler default) picks how
+        many dimensions to retain. `OUT=` (PROC-statement option only, no
+        `OUTPUT OUT=` form -- real SAS CORRESP's own `OUT=` is a
+        PROC-statement option too) gets the stacked row/column coordinate
+        dataset `proc_corresp_fit` returns."""
+        dsname = self._resolve_ds(proc)
+        tables_raw = self._clause(proc, "tables")
+        if not tables_raw:
+            raise CodegenError("PROC CORRESP requires a TABLES statement")
+        table_vars = [v.strip() for v in tables_raw.split(",") if v.strip()]
+        if len(table_vars) != 2:
+            raise CodegenError(
+                "PROC CORRESP requires a TABLES statement naming exactly "
+                "two variables (rowvar, colvar); multiple correspondence "
+                f"analysis (3+ variables) is not supported, got {table_vars!r}"
+            )
+        row_var, col_var = table_vars
+        dim_raw = proc.options.get("dimension")
+        dimension = int(dim_raw) if isinstance(dim_raw, str) else 2
+        out = normalize_dsname(proc.options["out"]) if isinstance(proc.options.get("out"), str) else None
+        out_raw = proc.options.get("out") if isinstance(proc.options.get("out"), str) else None
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_scored = _r.proc_corresp_fit(_df, {row_var!r}, {col_var!r}, "
+            f"dimension={dimension!r})"
+        )
         if out:
             self._store_out(out_raw, out, "_scored")
 
