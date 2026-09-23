@@ -1364,6 +1364,8 @@ class CodeGen:
             self._gen_proc_nlin(proc)
         elif name == "cancorr":
             self._gen_proc_cancorr(proc)
+        elif name == "hpneural":
+            self._gen_proc_hpneural(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -2755,6 +2757,84 @@ class CodeGen:
         self.w(
             f"_classified = _r.proc_hpsplit_fit(_df, {class_var!r}, {xs!r}, "
             f"max_depth={max_depth!r})"
+        )
+        if out:
+            self._store_out(out_raw, out, "_classified")
+
+    def _gen_proc_hpneural(self, proc: A.ProcStep):
+        """PROC HPNEURAL (feedforward neural network classification via
+        scikit-learn's MLPClassifier). Structurally close to
+        _gen_proc_hpsplit: CLASS names the single required categorical
+        response variable (required, mirroring PROC DISCRIM's own
+        "requires a CLASS statement" scope cut) and the shared
+        MODEL target = x1 x2 ...; syntax (parsed via _parse_model_stmt
+        like REG/GLM/HPSPLIT) names the response again on its left-hand
+        side -- it must match the CLASS variable, same check HPSPLIT
+        already does -- and the numeric predictors on its right-hand
+        side.
+
+        HIDDEN=n (PROC-statement option) sets the single hidden layer's
+        unit count (hidden_layer_sizes=(n,)); omitted, it defaults to 10
+        -- this compiler's own default, not a reproduction of any real
+        SAS HPNEURAL default (real SAS HPNEURAL's own HIDDEN statement
+        supports several layers with per-layer options; this compiler
+        only supports one layer sized by a single PROC-statement option).
+
+        OUTPUT OUT=/OUT= (dual-form, same handling as PROC DISCRIM/
+        HPSPLIT) gets the fit-subset rows augmented with a predicted-
+        class column named `_INTO_` (mirroring PROC DISCRIM/HPSPLIT's
+        own naming choice for the same kind of column).
+
+        Like PROC DISCRIM/HPSPLIT, the classification summary
+        (resubstitution confusion matrix + accuracy) plus a network
+        architecture summary are always printed, whether or not OUT= was
+        given.
+
+        Scope cuts (see runtime.proc_hpneural_fit's docstring for the
+        runtime-side detail): classification only (a CLASS statement is
+        required, matching HPSPLIT's own scope cut -- real SAS HPNEURAL
+        also supports regression, out of scope here); only a single
+        hidden layer via HIDDEN=n is supported (real SAS HPNEURAL's own
+        multi-layer HIDDEN statement and its rich per-layer ACT=/COMBINE=
+        options are out of scope); no TRAIN/SCORE-statement-driven
+        separate train/score datasets -- like DISCRIM/HPSPLIT, this PROC
+        fits and reports resubstitution performance on the same DATA=
+        dataset; activation function and solver are scikit-learn's own
+        MLPClassifier defaults (relu activation, adam solver), not
+        exposed as tunable options; no early stopping / validation-set-
+        based training control."""
+        dsname = self._resolve_ds(proc)
+        class_clause = self._clause(proc, "class")
+        if not class_clause or len(class_clause) != 1:
+            raise CodegenError(
+                "PROC HPNEURAL requires a CLASS statement with exactly one variable"
+            )
+        class_var = class_clause[0][0]
+        model_raw = self._clause(proc, "model")
+        if not model_raw:
+            raise CodegenError("PROC HPNEURAL requires a MODEL statement")
+        y, xs = self._parse_model_stmt(model_raw)
+        if y != class_var:
+            raise CodegenError(
+                f"PROC HPNEURAL: MODEL response {y!r} must match the CLASS "
+                f"variable {class_var!r}"
+            )
+        hidden_raw = proc.options.get("hidden")
+        hidden = int(hidden_raw) if isinstance(hidden_raw, str) else 10
+        output_clause = self._clause(proc, "output")
+        out = None
+        out_raw = None
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            out_raw = output_clause.get("out_raw")
+        elif isinstance(proc.options.get("out"), str):
+            out = normalize_dsname(proc.options["out"])
+            out_raw = proc.options["out"]
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_classified = _r.proc_hpneural_fit(_df, {class_var!r}, {xs!r}, "
+            f"hidden={hidden!r})"
         )
         if out:
             self._store_out(out_raw, out, "_classified")

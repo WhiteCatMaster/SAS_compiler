@@ -3223,6 +3223,116 @@ def proc_hpsplit_fit(df: pd.DataFrame, class_var: str, var_names: list,
     return result
 
 
+def proc_hpneural_fit(df: pd.DataFrame, class_var: str, var_names: list,
+                       hidden: int = 10) -> pd.DataFrame:
+    """PROC HPNEURAL (feedforward neural network classification via
+    scikit-learn's MLPClassifier). Structurally close to
+    proc_hpsplit_fit: `class_var` is the single required categorical
+    response (coerced to a string, like PROC DISCRIM/HPSPLIT's CLASS
+    variable); `var_names` are the numeric predictors, coerced with
+    `pd.to_numeric`. Rows with any missing value among `var_names` or
+    `class_var` are dropped before fitting, same masking pattern as
+    proc_discrim_fit/proc_hpsplit_fit.
+
+    The predictor columns are standardized with the sample (`ddof=1`)
+    std before fitting, the same convention PRINCOMP/FACTOR/PLS/CANCORR/
+    GLMSELECT/MODECLUS/FMM/DISTANCE already use in this module -- neural
+    network training is scale-sensitive, so this matters more here than
+    for the tree-based PROCs (HPSPLIT/HPFOREST) that don't standardize.
+
+    `hidden`: the single hidden layer's unit count
+    (`hidden_layer_sizes=(hidden,)`), defaulting to 10 -- this compiler's
+    own default (HIDDEN= PROC-statement option), not a reproduction of
+    any real SAS HPNEURAL default.
+
+    Fit with a fixed `random_state` (like PROC FASTCLUS/MDS/FMM's own
+    documented rationale for fixing theirs) since neural network weight
+    initialization -- and therefore training -- is otherwise nondeter-
+    ministic across runs, and a generous `max_iter=2000` so training
+    reliably converges on the small datasets this compiler's test suite
+    (and typical SAS-snippet inputs) use.
+
+    Prints "The HPNEURAL Procedure", a network architecture summary
+    (number of predictors, hidden layer size, number of output classes),
+    and the same resubstitution classification summary shape as
+    proc_discrim_fit/proc_hpsplit_fit (a confusion matrix via
+    `pd.crosstab(actual, predicted)` plus overall resubstitution
+    accuracy/error rate).
+
+    Returns the fit-subset rows augmented with a predicted-class column
+    (`_INTO_`, mirroring PROC DISCRIM/HPSPLIT's own naming choice for
+    the same kind of column -- not necessarily real SAS HPNEURAL's own
+    output variable naming).
+
+    Scope cuts: classification only (a CLASS statement is required,
+    matching HPSPLIT's own scope cut); only a single hidden layer via
+    HIDDEN=n is supported -- real SAS HPNEURAL's own multi-layer HIDDEN
+    statement and its rich per-layer ACT=/COMBINE= options are out of
+    scope; no TRAIN/SCORE-statement-driven separate train/score datasets
+    -- like DISCRIM/HPSPLIT, this PROC fits and reports resubstitution
+    performance on the same DATA= dataset; activation function and
+    solver are scikit-learn's own MLPClassifier defaults (relu
+    activation, adam solver), not exposed as tunable options; no early
+    stopping / validation-set-based training control."""
+    from sklearn.neural_network import MLPClassifier
+
+    sub = df[var_names].apply(pd.to_numeric, errors="coerce")
+    sub[class_var] = df[class_var].astype(str)
+    mask = sub.notna().all(axis=1) & df[class_var].notna()
+    clean = sub[mask]
+
+    X_raw = clean[var_names]
+    y = clean[class_var]
+
+    levels = sorted(y.unique())
+    if len(levels) < 2:
+        raise RuntimeError(
+            "PROC HPNEURAL: the CLASS variable has fewer than 2 non-missing "
+            f"levels ({len(levels)}) -- classification requires at least "
+            "2 classes"
+        )
+    if len(clean) == 0:
+        raise RuntimeError(
+            "PROC HPNEURAL: no complete observations to fit a model"
+        )
+
+    # Standardize with the sample (ddof=1) std, matching PRINCOMP/FACTOR/
+    # PLS/CANCORR/GLMSELECT/MODECLUS/FMM/DISTANCE's same convention --
+    # neural network training is scale-sensitive.
+    X = (X_raw - X_raw.mean()) / X_raw.std(ddof=1)
+
+    mlp = MLPClassifier(hidden_layer_sizes=(hidden,), random_state=0, max_iter=2000)
+    mlp.fit(X, y)
+    pred = mlp.predict(X)
+
+    print("The HPNEURAL Procedure")
+    print()
+    print("Model Architecture")
+    arch = pd.DataFrame({
+        "Description": [
+            "Number of Input Variables",
+            "Hidden Layer Size",
+            "Number of Output Classes",
+        ],
+        "Value": [len(var_names), hidden, len(levels)],
+    })
+    print(arch.to_string(index=False))
+    print()
+    print("Classification Summary (Resubstitution)")
+    ct = pd.crosstab(pd.Series(y.to_numpy(), name="Actual Class"),
+                      pd.Series(pred, name="Predicted Class"))
+    print(ct.to_string())
+    print()
+    accuracy = float((pred == y.to_numpy()).mean())
+    print(f"Resubstitution Accuracy: {accuracy:.4f}")
+    print(f"Resubstitution Error Rate: {1.0 - accuracy:.4f}")
+    print()
+
+    result = df.loc[mask].copy()
+    result["_INTO_"] = pred
+    return result
+
+
 # SAS METHOD= name (lowercased) -> scipy.cluster.hierarchy.linkage method=
 # name. WARD and WARDS are both accepted spellings for scipy's "ward".
 _CLUSTER_METHODS = {
