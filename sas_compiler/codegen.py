@@ -169,6 +169,7 @@ class CodeGen:
         self.hidden_vars: set = set()
         self.db_libs: dict = {}  # libref -> conn string, in program order
         self.sgplot_counter = 0  # for default OUT= filenames (sgplot_1.png, ...)
+        self.shewhart_counter = 0  # for default OUT= filenames (shewhart_1.png, ...)
         self.loop_stack: list = []
         self.fcmp_functions: set = set()  # PROC FCMP function names, callable by name
         self.fcmp_char_functions: set = set()  # ...and which of those return character
@@ -1364,6 +1365,8 @@ class CodeGen:
             self._gen_proc_nlin(proc)
         elif name == "cancorr":
             self._gen_proc_cancorr(proc)
+        elif name == "shewhart":
+            self._gen_proc_shewhart(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -3270,6 +3273,46 @@ class CodeGen:
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         self.w(f"_r.proc_sgplot_render(_df, {plots!r}, {out_path!r}, title={title!r})")
+
+    # ---- PROC SHEWHART ----
+    # Real SAS SHEWHART supports many chart-type statements (XRCHART,
+    # SCHART, PCHART, UCHART, CCHART, IRCHART, ...). This compiler only
+    # implements XRCHART (paired X-bar/R charts for variables data with
+    # rational subgroups) -- see README.md for the full scope-cut writeup.
+    # Any of the other statement names is named explicitly in the error
+    # below rather than silently ignored.
+    _SHEWHART_UNSUPPORTED_CHARTS = ("schart", "pchart", "uchart", "cchart", "irchart")
+
+    def _gen_proc_shewhart(self, proc: A.ProcStep):
+        dsname = self._resolve_ds(proc)
+        unsupported = [ckw for ckw, _ in proc.clauses if ckw in self._SHEWHART_UNSUPPORTED_CHARTS]
+        if unsupported:
+            raise CodegenError(
+                f"PROC SHEWHART {unsupported[0].upper()} is not supported by this compiler "
+                "(only XRCHART -- paired X-bar and R charts -- is implemented)"
+            )
+        xrchart_clauses = [raw for ckw, raw in proc.clauses if ckw == "xrchart"]
+        if not xrchart_clauses:
+            raise CodegenError(
+                "PROC SHEWHART requires an XRCHART statement (e.g. XRCHART measurementvar*subgroupvar;)"
+            )
+        if len(xrchart_clauses) > 1:
+            raise CodegenError("PROC SHEWHART supports only a single XRCHART statement")
+        m = re.search(r"xrchart\s+([A-Za-z_]\w*)\s*\*\s*([A-Za-z_]\w*)", xrchart_clauses[0], re.I)
+        if not m:
+            raise CodegenError(
+                "PROC SHEWHART XRCHART requires 'measurementvar*subgroupvar' "
+                "(e.g. XRCHART weight*lot;)"
+            )
+        var, subgroup = m.group(1).lower(), m.group(2).lower()
+
+        self.shewhart_counter += 1
+        out_path = proc.options.get("out")
+        if not isinstance(out_path, str):
+            out_path = f"shewhart_{self.shewhart_counter}.png"
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(f"_r.proc_shewhart_xrchart(_df, {var!r}, {subgroup!r}, {out_path!r})")
 
     def _gen_proc_rank(self, proc: A.ProcStep):
         dsname = self._resolve_ds(proc)

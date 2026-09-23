@@ -166,7 +166,24 @@ percentile statistics), `SGPLOT` (`SCATTER`,
 group), `REFLINE` — multiple
 plot statements overlay onto one figure; saved to a PNG via
 `OUT="path.png"`, or a default `sgplot_N.png` if omitted, since there's
-no interactive display here), `COMPARE` (`BASE=`/`COMPARE=`, `ID`/`VAR`
+no interactive display here), `SHEWHART` (statistical process control
+charts -- `XRCHART measurementvar*subgroupvar;` only: rows are grouped by
+`subgroupvar` in first-appearance order into rational subgroups, each
+subgroup's mean and range are plotted as paired X-bar/R charts with
+classic Shewhart 3-sigma control limits computed from the data itself
+(`UCL/LCL = Xbar-bar +/- A2*Rbar` and `D4*Rbar`/`D3*Rbar`, using the
+standard textbook A2/D3/D4 constants table for subgroup sizes 2-10);
+points beyond the control limits are marked in red on the chart and
+listed in the printed report -- real SAS SHEWHART's many additional
+Western Electric/Nelson zone-test rules (runs, trends, etc.) are not
+checked, only this basic beyond-the-limits rule. All subgroups must be
+the same size -- real SAS SHEWHART's more general varying-limits
+calculation for unequal subgroup sizes is out of scope, and unequal
+sizes raise a clear runtime error instead. `SCHART`/`PCHART`/`UCHART`/
+`CCHART`/`IRCHART` (real SAS SHEWHART's other chart-type statements) are
+not implemented and raise a clear compile error naming the unsupported
+statement. Saved to a PNG via `OUT="path.png"`, or a default
+`shewhart_N.png` if omitted, the same convention as `SGPLOT`), `COMPARE` (`BASE=`/`COMPARE=`, `ID`/`VAR`
 statements — rows aligned by `ID` value or, without one, by position;
 prints a per-variable mismatch summary and a capped differences table,
 plus a `NOTE: No unequal values were found` message when the datasets
@@ -697,7 +714,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `CORR`/`REG`/`LOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
-  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT` raise a clear
+  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`SHEWHART` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),
