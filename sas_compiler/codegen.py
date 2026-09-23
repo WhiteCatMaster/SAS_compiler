@@ -1364,6 +1364,8 @@ class CodeGen:
             self._gen_proc_nlin(proc)
         elif name == "cancorr":
             self._gen_proc_cancorr(proc)
+        elif name == "hpbin":
+            self._gen_proc_hpbin(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -3321,6 +3323,35 @@ class CodeGen:
         self.w(f"_df = ({self._proc_src(proc, dsname)}).copy()")
         self._gen_proc_filters(proc)
         self.w(f"_df = _r.proc_standardize(_df, {var_list!r}, {target_mean!r}, {target_std!r}, {replace!r})")
+        self._store_out(
+            proc.options.get("out") if isinstance(proc.options.get("out"), str) else None,
+            out, "_df",
+        )
+
+    def _gen_proc_hpbin(self, proc: A.ProcStep):
+        dsname = self._resolve_ds(proc)
+        out = normalize_dsname(proc.options["out"]) if isinstance(proc.options.get("out"), str) else dsname
+        var_clause = self._clause(proc, "var")
+        if not var_clause:
+            raise CodegenError("PROC HPBIN requires a VAR statement")
+        var_list = [n for n, _ in var_clause]
+
+        numbin_opt = proc.options.get("numbin")
+        if isinstance(numbin_opt, (int, float)) or (isinstance(numbin_opt, str) and str(numbin_opt).isdigit()):
+            numbin = int(numbin_opt)
+        else:
+            numbin = 10
+
+        method_opt = proc.options.get("method")
+        method = str(method_opt).lower() if method_opt is not None and method_opt is not True else "bucket"
+        if method not in ("bucket", "quantile"):
+            raise CodegenError(
+                f"PROC HPBIN METHOD={method.upper()} is not supported (only METHOD=BUCKET and METHOD=QUANTILE)"
+            )
+
+        self.w(f"_df = ({self._proc_src(proc, dsname)}).copy()")
+        self._gen_proc_filters(proc)
+        self.w(f"_df = _r.proc_hpbin_fit(_df, {var_list!r}, {numbin!r}, {method!r})")
         self._store_out(
             proc.options.get("out") if isinstance(proc.options.get("out"), str) else None,
             out, "_df",

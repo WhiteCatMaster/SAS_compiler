@@ -146,6 +146,28 @@ target `MEAN=`/`STD=` — a z-score transform by default, `MEAN=0 STD=1` —
 mean before rescaling, and a zero-variance/constant column comes back
 entirely missing instead of dividing by zero; `OUT=` defaults to
 overwriting `DATA=` in place, like `RANK`),
+`HPBIN` (`VAR var1 var2 ...;` required; discretizes each VAR column into
+`NUMBIN=` bins, default `NUMBIN=10` (real SAS HPBIN's own default);
+`METHOD=BUCKET` — the default, matching real SAS HPBIN's own default —
+computes `NUMBIN=` equal-width bins spanning each variable's own observed
+min..max range, via `pandas.cut`; `METHOD=QUANTILE` computes equal-frequency
+bins via `pandas.qcut` with `duplicates="drop"`, so a column with enough
+tied values can legitimately collapse some quantile edges together and
+come back with fewer than `NUMBIN=` distinct bins instead of raising; any
+other `METHOD=` value real SAS HPBIN supports (`WINSORIZED`, `PSEUDO-Q`,
+...) raises a clear compile error naming the unsupported method; prints a
+"The HPBIN Procedure" header followed by a per-variable binning summary
+(bin number, lower/upper edge, observation count); the transformed
+dataset gets one 1-based bin-index column per VAR variable, named
+`<var>_bin` — this compiler's own output-naming convention, since real
+SAS HPBIN writes its bin-coded variables to a separate scored dataset,
+typically reusing the original variable's own name rather than
+suffixing it; a missing VAR value gets a missing (`pd.NA`) bin index, not
+silently dropped or assigned to a bin; `OUT=` defaults to overwriting
+`DATA=` in place, like `RANK`/`STANDARD`; real SAS HPBIN's `WINSORIZED`/
+pseudo-quantile binning methods and its supervised WOE (Weight of
+Evidence) / IV (Information Value) binning against a target variable are
+out of scope),
 `TABULATE` (`CLASS`/`VAR`/`TABLE row, col*var*stat` two-way pivots via `FORMAT` (see below), `GLM`, `FASTCLUS`
 (see below), `REPORT` (`COLUMN`/`DEFINE ... / GROUP|ANALYSIS stat|DISPLAY|COMPUTED`
 — grouped-and-summarized when a `GROUP` and an `ANALYSIS` variable are
@@ -697,7 +719,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `CORR`/`REG`/`LOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
-  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT` raise a clear
+  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`HPBIN` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),

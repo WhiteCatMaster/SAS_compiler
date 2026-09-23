@@ -3449,6 +3449,71 @@ def _surveyselect_sample(group: pd.DataFrame, n: int | None, samprate: float | N
     return group.sample(frac=samprate, random_state=seed)
 
 
+def proc_hpbin_fit(df: pd.DataFrame, var_names: list, numbin: int = 10,
+                    method: str = "bucket") -> pd.DataFrame:
+    """PROC HPBIN: discretizes each VAR column into NUMBIN= bins, adding a
+    1-based `<var>_bin` bin-index column per variable to the returned
+    dataset (this compiler's own output-naming convention -- real SAS
+    HPBIN writes its bin-coded variables to a separate scored dataset,
+    typically reusing the original variable's own name, rather than
+    suffixing it).
+
+    METHOD=BUCKET (the default, matching real SAS HPBIN's own default) computes
+    NUMBIN equal-width bins spanning the variable's own observed min..max
+    range, via pandas.cut with explicit bin edges (np.linspace over
+    min..max) so the range is exactly the data's own min/max rather than
+    pandas.cut's default int-bins behavior of padding the range by 0.1%
+    on each side. METHOD=QUANTILE computes NUMBIN equal-frequency bins via
+    pandas.qcut(..., duplicates="drop"): a column with enough tied values
+    can legitimately collapse some quantile edges together, in which case
+    fewer than NUMBIN distinct bins are produced instead of raising.
+
+    Missing (NaN) VAR values get a missing (pd.NA) bin index -- they are
+    not silently dropped from the output and not assigned to a bin.
+
+    Prints a "The HPBIN Procedure" header followed by, for each VAR
+    variable, a small binning summary (bin number, lower/upper edge,
+    observation count in that bin)."""
+    result = df.copy()
+    print("The HPBIN Procedure")
+    for name in var_names:
+        col = pd.to_numeric(df[name], errors="coerce")
+        non_missing = col.dropna()
+        if method == "bucket":
+            lo, hi = non_missing.min(), non_missing.max()
+            if lo == hi:
+                # Degenerate (constant, or single-observation) column: use a
+                # tiny padded range so pd.cut gets strictly increasing edges.
+                edges = np.array([lo - 0.5, hi + 0.5])
+            else:
+                edges = np.linspace(lo, hi, numbin + 1)
+            codes, bin_edges = pd.cut(
+                col, bins=edges, labels=False, retbins=True, include_lowest=True
+            )
+        else:  # quantile
+            codes, bin_edges = pd.qcut(
+                col, q=numbin, labels=False, retbins=True, duplicates="drop"
+            )
+        codes = pd.Series(codes, index=df.index)
+        result[f"{name}_bin"] = (codes + 1).astype("Int64")
+
+        nbins_actual = len(bin_edges) - 1
+        rows = []
+        for b in range(nbins_actual):
+            count = int((codes == b).sum())
+            rows.append({
+                "Bin": b + 1,
+                "Lower": round(float(bin_edges[b]), 4),
+                "Upper": round(float(bin_edges[b + 1]), 4),
+                "Count": count,
+            })
+        summary = pd.DataFrame(rows)
+        print(f"Variable: {name}  (Method: {method.upper()}, Bins: {nbins_actual})")
+        print(summary.to_string(index=False))
+        print()
+    return result
+
+
 # ---------------- PROC SURVEYSELECT ----------------
 def proc_surveyselect(df: pd.DataFrame, n: int | None = None, samprate: float | None = None,
                        seed: int | None = None, strata: list | None = None) -> pd.DataFrame:
