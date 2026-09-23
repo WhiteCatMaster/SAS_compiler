@@ -3057,6 +3057,94 @@ def proc_cancorr_fit(df: pd.DataFrame, var_list: list, with_list: list) -> pd.Da
     return result
 
 
+def proc_fmm_fit(df: pd.DataFrame, cols: list, k: int = 2) -> pd.DataFrame:
+    """PROC FMM: finite mixture models.
+
+    Scope cut (the core simplification for this PROC): real SAS FMM is a
+    general finite-mixture-of-regression-models procedure -- a
+    `MODEL response = predictors / K=n DIST=...;` statement fits a
+    mixture of regression models, each with its own coefficients and a
+    choice of response distribution family (normal, Poisson, binary,
+    ...). None of that regression-mixture generality is implemented
+    here. Instead, this compiler fits a plain Gaussian mixture *density*
+    model on `cols` directly via scikit-learn's `mixture.GaussianMixture`
+    -- conceptually closer to PROC FASTCLUS's k-means clustering with
+    soft (probabilistic) rather than hard cluster assignments than to
+    real SAS FMM's own regression-mixture modeling. `k` (from `K=`, real
+    SAS FMM's own component-count option name) sets the number of
+    mixture components; the default of 2 used when `K=` is omitted is
+    this compiler's own choice -- real SAS FMM has no single universal
+    default the way FASTCLUS's MAXCLUSTERS=2 does. Only a fixed
+    component count is supported: no automatic component-count selection
+    via information criteria (AIC/BIC), which real SAS FMM can do.
+    Component covariance structure uses scikit-learn's own default
+    (`covariance_type='full'`), not exposed as a tunable option here.
+
+    `cols` are coerced numeric and standardized with the sample (ddof=1)
+    std -- the same standardize-then-fit convention PRINCOMP/FACTOR/PLS/
+    CANCORR/GLMSELECT/MODECLUS already use in this codebase, since EM
+    fitting of a Gaussian mixture is scale-sensitive. Fit uses a fixed
+    `random_state` for determinism, the same rationale MDS/FASTCLUS
+    already document for fixing their own `random_state`, since EM-based
+    mixture fitting is otherwise sensitive to random initialization.
+
+    Prints "The FMM Procedure" and a per-component summary table
+    (1-based component index, mixing weight/proportion, and the fitted
+    mean of each VAR column -- un-standardized back to the original
+    units so it's interpretable), plus the model's converged
+    log-likelihood.
+
+    Returns the fit-subset rows (missing VAR values dropped) augmented
+    with a 1-based hard `Cluster` column (`GaussianMixture.predict`, the
+    most likely component per row -- the same discrete-assignment
+    convention FASTCLUS/MODECLUS already use) and per-component
+    posterior probability columns `Prob1..ProbK`
+    (`GaussianMixture.predict_proba`) -- this soft-clustering
+    information is this compiler's own added value/column-naming choice,
+    not a literal SAS FMM `OUTPUT OUT=` convention."""
+    from sklearn.mixture import GaussianMixture
+
+    if k < 1:
+        raise RuntimeError("PROC FMM: K= must be a positive integer")
+
+    sub = df[cols].apply(pd.to_numeric, errors="coerce")
+    mask = sub.notna().all(axis=1)
+    clean = sub[mask]
+
+    mean = clean.mean()
+    std = clean.std(ddof=1).replace(0, 1)  # guard: a constant VAR column
+    scaled = (clean - mean) / std
+    X = scaled.to_numpy()
+
+    gm = GaussianMixture(n_components=k, random_state=0)
+    gm.fit(X)
+    labels = gm.predict(X) + 1  # 1-based, like FASTCLUS/MODECLUS
+    probs = gm.predict_proba(X)
+
+    # Un-standardize the fitted component means back to the original
+    # VAR-column units for the printed summary.
+    means_orig = gm.means_ * std.to_numpy() + mean.to_numpy()
+    loglik = float(gm.score(X)) * len(X)  # score() is the mean per-sample log-likelihood
+
+    print("The FMM Procedure")
+    print(f"Number of Components: {k}")
+    print()
+    summary = pd.DataFrame(means_orig, columns=cols, index=[f"{i + 1}" for i in range(k)])
+    summary.insert(0, "Proportion", gm.weights_)
+    summary.index.name = "Component"
+    print("Mixture Component Summary")
+    print(summary.to_string())
+    print()
+    print(f"Log Likelihood: {loglik:.4f}")
+    print()
+
+    result = df.loc[mask].copy()
+    result["Cluster"] = labels
+    for i in range(k):
+        result[f"Prob{i + 1}"] = probs[:, i]
+    return result
+
+
 def proc_discrim_fit(df: pd.DataFrame, class_var: str, var_names: list) -> pd.DataFrame:
     """Linear discriminant analysis / classification (scikit-learn's
     LinearDiscriminantAnalysis). `class_var` is the single grouping/

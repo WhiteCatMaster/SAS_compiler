@@ -214,7 +214,32 @@ before fitting; same `OUTPUT OUT= P=/R=` support), and `FASTCLUS`
 (k-means clustering via scikit-learn — `VAR var1 var2 ...;` for the
 input columns, `MAXCLUSTERS=n` for k (default 2), and `OUTPUT OUT=`
 for the input rows plus a 1-based `cluster` column, alongside a
-printed cluster-frequency/cluster-means summary), `CLUSTER`
+printed cluster-frequency/cluster-means summary), `FMM` (finite mixture
+models — `VAR var1 var2 ...;` for the input columns (at least one
+required) and `K=n` for the number of mixture components (default 2,
+this compiler's own choice, since real SAS FMM has no single universal
+default); fits a Gaussian mixture via scikit-learn's
+`mixture.GaussianMixture` on the standardized (sample, `ddof=1`, std)
+`VAR` columns with a fixed `random_state` for determinism, printing a
+per-component mixing-weight/mean summary (means un-standardized back to
+original units) and the converged log-likelihood; `OUTPUT OUT=`/`OUT=`
+(same dual-form handling as `FASTCLUS`/`PRINCOMP`) gets the input rows
+plus a 1-based hard `Cluster` column (the most likely component, the
+same discrete-assignment convention `FASTCLUS` uses) and per-component
+posterior probability columns `Prob1..ProbK` — soft-clustering
+information this compiler adds of its own accord, not a literal SAS FMM
+`OUTPUT` convention. Scope cut, and a large one: real SAS FMM is a
+general finite-mixture-of-*regression*-models procedure — a
+`MODEL response = predictors / K=n DIST=...;` statement fitting a
+mixture of regression models, each with its own coefficients and choice
+of response distribution family — none of which is implemented here;
+this PROC only fits a Gaussian mixture *density* model directly on
+`VAR` columns, closer in spirit to `FASTCLUS` with soft assignments
+than to real PROC FMM. Also scope-cut: no automatic component-count
+selection via information criteria (real SAS FMM can compare models by
+AIC/BIC), and component covariance structure uses scikit-learn's own
+default (`covariance_type='full'`), not exposed as a tunable option),
+`CLUSTER`
 (agglomerative/hierarchical clustering via scipy —
 `VAR var1 var2 ...;` for the input columns, `METHOD=` for the linkage
 method — `AVERAGE` (default), `WARD`/`WARDS`, `SINGLE`, `COMPLETE`, or
@@ -694,7 +719,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   time).
 - PROC steps beyond `PRINT`/`CONTENTS`/`SORT`/`MEANS`/`SUMMARY`/`FREQ`/`APPEND`/
   `FORMAT`/`TRANSPOSE`/`IMPORT`/`EXPORT`/`DATASETS`/`UNIVARIATE`/`RANK`/
-  `CORR`/`REG`/`LOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
+  `CORR`/`REG`/`LOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`FMM`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
   `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT` raise a clear
