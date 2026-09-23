@@ -166,7 +166,24 @@ percentile statistics), `SGPLOT` (`SCATTER`,
 group), `REFLINE` — multiple
 plot statements overlay onto one figure; saved to a PNG via
 `OUT="path.png"`, or a default `sgplot_N.png` if omitted, since there's
-no interactive display here), `COMPARE` (`BASE=`/`COMPARE=`, `ID`/`VAR`
+no interactive display here), `CUSUM` (`VAR var;` required, a single
+numeric measurement column of individual — not subgrouped — observations;
+computes the classic two-sided tabular CUSUM — `K=` reference value in
+sigma units (default `0.5`) and `H=` decision interval (default `5`),
+both real SAS CUSUM's own option names — iterating
+`C+ = max(0, C+ + (x - Mu0)/Sigma0 - K)` and
+`C- = max(0, C- - (x - Mu0)/Sigma0 - K)` from 0, flagging a point
+out-of-control when `C+` or `C-` exceeds `H`; the target `MU0=`/`SIGMA0=`
+default to the data's own sample mean/std (ddof=1) when not given — a
+documented default of this compiler, since real SAS CUSUM more often
+expects/encourages a known historical target; prints a short report
+(N, target mean/sigma, K=/H=, and which observation indices are
+out-of-control) and renders a `C+`/`C-` chart with `+-H` decision-interval
+reference lines and out-of-control points marked, saved via `OUT="path.png"`
+or a default `cusum_N.png`; scope cuts: only the classic two-sided
+tabular chart is implemented — real SAS CUSUM's V-mask display,
+standardized/non-standardized chart variants, subgrouped-data support,
+and the FIR (fast initial response) head-start option are not), `COMPARE` (`BASE=`/`COMPARE=`, `ID`/`VAR`
 statements — rows aligned by `ID` value or, without one, by position;
 prints a per-variable mismatch summary and a capped differences table,
 plus a `NOTE: No unequal values were found` message when the datasets
@@ -697,7 +714,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `CORR`/`REG`/`LOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
-  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT` raise a clear
+  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`CUSUM` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),
