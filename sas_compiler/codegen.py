@@ -1364,6 +1364,8 @@ class CodeGen:
             self._gen_proc_nlin(proc)
         elif name == "cancorr":
             self._gen_proc_cancorr(proc)
+        elif name == "probit":
+            self._gen_proc_probit(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -2440,6 +2442,41 @@ class CodeGen:
         self.w(
             f"_scored = _r.proc_logistic_fit(_df, {y!r}, {xs!r}, out_stats={out_stats_lit}, "
             f"class_vars={class_vars!r})"
+        )
+        if out:
+            self._store_out(output_clause.get("out_raw"), out, "_scored")
+
+    def _gen_proc_probit(self, proc: A.ProcStep):
+        """Binary probit regression via
+        statsmodels.discrete.discrete_model.Probit -- structurally
+        identical to PROC REG/ROBUSTREG/QUANTREG/COUNTREG (plain-numeric
+        `MODEL y = x1 x2 ...;` predictors only, no CLASS support), but for
+        a binary (0/1) response fit with the normal (probit) link instead
+        of a continuous response fit with OLS. Real SAS PROC PROBIT's
+        LINK= option (LOGISTIC/CLOGLOG/CLOGLOG-alternatives) is a
+        deliberate scope cut -- only the default normal/probit link is
+        supported, so LINK= is not even parsed.
+
+        OUTPUT OUT= P= reuses the same generic _output_stat_dict/
+        _store_out machinery PROC REG/QUANTREG/COUNTREG use for their
+        OUTPUT OUT= statistics, with P= (matching PROC LOGISTIC's own
+        OUTPUT keyword for a fitted probability) as the recognized
+        statistic for the fitted probability Phi(X @ beta)."""
+        dsname = self._resolve_ds(proc)
+        model_raw = self._clause(proc, "model")
+        if not model_raw:
+            raise CodegenError("PROC PROBIT requires a MODEL statement")
+        y, xs = self._parse_model_stmt(model_raw)
+        output_clause = self._clause(proc, "output")
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        out_stats_lit = "None"
+        out = None
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            out_stats_lit = repr(self._output_stat_dict(output_clause))
+        self.w(
+            f"_scored = _r.proc_probit_fit(_df, {y!r}, {xs!r}, out_stats={out_stats_lit})"
         )
         if out:
             self._store_out(output_clause.get("out_raw"), out, "_scored")

@@ -207,7 +207,22 @@ Somers' D, `OUTPUT OUT= P=` for predicted probabilities, and a
 `CLASS var1 var2;` statement that dummy-encodes categorical predictors
 — drop-first indicator columns — before fitting; scope cut:
 the Percent Concordant/Discordant/Tied, Gamma, and Tau-a figures real
-PROC LOGISTIC also prints there are not computed), `GLM` (OLS via
+PROC LOGISTIC also prints there are not computed), `PROBIT` (binary
+probit regression via statsmodels
+`discrete.discrete_model.Probit` — structurally identical to
+`REG`/`ROBUSTREG`/`QUANTREG`/`COUNTREG` (plain-numeric `MODEL y = x1
+x2 ...;` predictors only, no `CLASS`), for a binary (0/1) response fit
+with the normal/probit link instead of a continuous response fit with
+OLS. Prints "The PROBIT Procedure", the statsmodels summary
+(coefficient/std err/z/p-value table, like `REG`/`LOGISTIC`/
+`COUNTREG`), and the log-likelihood. `OUTPUT OUT= P=` (matching real
+SAS PROBIT's own OUTPUT keyword, and PROC LOGISTIC's) mirrors
+`REG`/`QUANTREG`/`COUNTREG`'s `OUTPUT OUT=` handling exactly, with P=
+giving the fitted probability Phi(X @ beta). Scope cuts: no `CLASS`
+statement; only the default normal/probit link is supported — real SAS
+PROBIT's `LINK=` option (`LOGISTIC`, `CLOGLOG` and its variants) is not
+implemented, so a probit model is always fit regardless of any `LINK=`
+given), `GLM` (OLS via
 statsmodels like `REG`, plus a `CLASS var1 var2;` statement that
 dummy-encodes categorical predictors — drop-first indicator columns —
 before fitting; same `OUTPUT OUT= P=/R=` support), and `FASTCLUS`
@@ -694,7 +709,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   time).
 - PROC steps beyond `PRINT`/`CONTENTS`/`SORT`/`MEANS`/`SUMMARY`/`FREQ`/`APPEND`/
   `FORMAT`/`TRANSPOSE`/`IMPORT`/`EXPORT`/`DATASETS`/`UNIVARIATE`/`RANK`/
-  `CORR`/`REG`/`LOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
+  `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
   `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT` raise a clear
