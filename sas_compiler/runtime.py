@@ -10,6 +10,7 @@ from __future__ import annotations
 import atexit
 import csv
 import html as _html
+import itertools
 import math
 import re
 import sys
@@ -3478,6 +3479,61 @@ def proc_surveyselect(df: pd.DataFrame, n: int | None = None, samprate: float | 
         result = _surveyselect_sample(df, n, samprate, seed)
         print(f"NOTE: {len(result)} of {len(df)} observations selected.")
     return result
+
+
+# ---------------- PROC FACTEX ----------------
+def proc_factex_design(factors: list, design_n: int | None = None) -> pd.DataFrame:
+    """PROC FACTEX, scoped to two-level (NLEV=2) factorial designs only.
+    Has no DATA= input -- unlike every other PROC in this module, it
+    generates a dataset from scratch rather than transforming one -- so,
+    like proc_surveyselect, it prints its own report header itself.
+
+    `factors` is the list of factor names (>=2, already validated by
+    _gen_proc_factex, which also validates NLEV=2 and DESIGN= before this
+    is ever called -- both checks are purely syntactic / data-independent,
+    so they're raised as compile errors there rather than here).
+
+    `design_n` is either None/2**k (full factorial: every +-1 combination
+    of all k factors, via itertools.product, 2**k runs) or 2**(k-1) (the
+    single fractional design supported here: a half-fraction built by the
+    standard textbook method -- write the full factorial in the first k-1
+    factors, then set the last factor's levels to the elementwise product
+    of all the others, e.g. for A/B/C: full 2**2 design in A, B, with
+    C = A*B). Scope cuts (see README): no quarter-fractions or other
+    fractional catalog, no BLOCKS=/CONFOUND=, no aliasing-structure
+    analysis -- a half-fraction is reported only as "Half-fraction
+    (generator: last factor = product of all others)", not a specific
+    Resolution number, since computing/claiming one would require the
+    full aliasing analysis this scope cut deliberately skips.
+
+    Prints "The FACTEX Procedure" plus a short summary and the design
+    matrix itself, and returns the design as a DataFrame (one row per
+    run, one +-1 coded column per factor) for OUTPUT OUT=."""
+    k = len(factors)
+    full_n = 2 ** k
+    half_n = 2 ** (k - 1)
+
+    is_half = design_n is not None and design_n == half_n and design_n != full_n
+    if is_half:
+        base_rows = list(itertools.product([-1, 1], repeat=k - 1))
+        rows = []
+        for base in base_rows:
+            last = 1
+            for v in base:
+                last *= v
+            rows.append(list(base) + [last])
+    else:
+        rows = [list(combo) for combo in itertools.product([-1, 1], repeat=k)]
+
+    design = pd.DataFrame(rows, columns=list(factors))
+
+    print("The FACTEX Procedure")
+    print(f"Number of Factors: {k}")
+    print(f"Design Points: {len(design)}")
+    if is_half:
+        print("Design Resolution: Half-fraction (generator: last factor = product of all others)")
+    print(design.to_string(index=False))
+    return design
 
 
 # ---------------- PROC ARIMA ----------------

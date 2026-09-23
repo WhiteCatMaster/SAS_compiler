@@ -1364,6 +1364,8 @@ class CodeGen:
             self._gen_proc_nlin(proc)
         elif name == "cancorr":
             self._gen_proc_cancorr(proc)
+        elif name == "factex":
+            self._gen_proc_factex(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -3360,6 +3362,81 @@ class CodeGen:
             f"seed={seed_val!r}, strata={strata_list!r})"
         )
         self._store_out(out_raw, out, "_df")
+
+    def _gen_proc_factex(self, proc: A.ProcStep):
+        """PROC FACTEX: two-level factorial experimental design generation.
+        Unlike every other PROC here, FACTEX has no DATA= input at all --
+        it *generates* a dataset from scratch (the closest kinship in this
+        codebase is PROC SURVEYSELECT's OUT=-producing shape, minus the
+        DATA=/_resolve_ds/_gen_proc_filters machinery, since there's no
+        source dataset to read or filter).
+
+        `FACTORS f1 f2 ... / NLEV=2;` (required) names >=2 factor
+        variables; NLEV=2 (two-level designs) is the only level count
+        supported -- NLEV= may be omitted since 2 is also its default, but
+        any other value raises a clear compile error naming it (real SAS
+        FACTEX's NLEV= supports arbitrary level counts; out of scope here).
+
+        `SIZE DESIGN=n;` is optional; omitted (or n == 2**k for k factors)
+        requests the full factorial (every +-1 combination across all
+        factors, 2**k runs). The only supported fractional design is the
+        classic half-fraction (n == 2**(k-1)): the full factorial in the
+        first k-1 factors, with the last factor's levels set to the
+        elementwise product of all the others (the standard textbook
+        Resolution-max half-fraction generator). Any other requested n is
+        a compile error naming both the requested size and what's
+        supported, since it's a purely syntactic (data-independent)
+        mismatch that can be caught before generating any code.
+
+        `OUTPUT OUT=ds;` is optional -- without it FACTEX just prints its
+        report, the same "print-only" convention PROC TTEST/ANOVA/NLIN
+        follow when OUT=/OUTPUT is omitted -- but it's required in
+        practice since a generated design with no OUT= can't be used
+        anywhere else in the compiled program."""
+        factors_raw = self._clause(proc, "factors")
+        if not factors_raw:
+            raise CodegenError("PROC FACTEX requires a FACTORS statement")
+        if "/" in factors_raw:
+            names_part, opts_part = factors_raw.split("/", 1)
+        else:
+            names_part, opts_part = factors_raw, ""
+        factors = [n.lower() for n in names_part.split()]
+        if len(factors) < 2:
+            raise CodegenError(
+                "PROC FACTEX requires at least 2 factors in the FACTORS "
+                f"statement, got {len(factors)}"
+            )
+        nlev_m = re.search(r"(?i)\bnlev\s*=\s*(\d+)", opts_part)
+        nlev = int(nlev_m.group(1)) if nlev_m else 2
+        if nlev != 2:
+            raise CodegenError(
+                f"PROC FACTEX: NLEV={nlev} is not supported; only "
+                "two-level (NLEV=2) designs are supported"
+            )
+
+        size_raw = self._clause(proc, "size")
+        design_n = None
+        if size_raw:
+            design_m = re.search(r"(?i)\bdesign\s*=\s*(\d+)", size_raw)
+            if design_m:
+                design_n = int(design_m.group(1))
+
+        k = len(factors)
+        full_n = 2 ** k
+        half_n = 2 ** (k - 1)
+        if design_n is not None and design_n not in (full_n, half_n):
+            raise CodegenError(
+                f"PROC FACTEX: SIZE DESIGN={design_n} is not supported for "
+                f"{k} factors; only the full factorial (DESIGN={full_n}) or "
+                f"the half-fraction (DESIGN={half_n}) is supported"
+            )
+
+        output_clause = self._clause(proc, "output")
+
+        self.w(f"_df = _r.proc_factex_design({factors!r}, design_n={design_n!r})")
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            self._store_out(output_clause.get("out_raw"), out, "_df")
 
     def _opt_src(self, raw: str | None, flat: str) -> str:
         """Like _proc_src but for BASE=/DATA= style options carrying a raw

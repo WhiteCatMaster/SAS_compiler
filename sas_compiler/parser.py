@@ -1779,6 +1779,18 @@ class Parser:
                 if raw.endswith(";"):
                     raw = raw[:-1]
                 clauses.append(("model", raw.strip()))
+            elif name == "factex" and ckw in ("factors", "size"):
+                # FACTORS f1 f2 ... / NLEV=2; and SIZE DESIGN=n; -- captured
+                # as raw text (like MODEL above) and parsed at codegen time
+                # in _gen_proc_factex.
+                self.advance()
+                start = self.peek().pos
+                self.skip_to_semi()
+                end_tok_pos = self.peek().pos
+                raw = self.source[start:end_tok_pos].strip()
+                if raw.endswith(";"):
+                    raw = raw[:-1]
+                clauses.append((ckw, raw.strip()))
             elif name == "report" and ckw == "compute":
                 self.advance()
                 start = self.peek().pos
