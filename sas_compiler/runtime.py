@@ -3987,6 +3987,124 @@ def proc_discrim_fit(df: pd.DataFrame, class_var: str, var_names: list) -> pd.Da
     return result
 
 
+def proc_stepdisc_fit(df: pd.DataFrame, class_var: str, var_names: list,
+                       improvement_threshold: float = 0.0001) -> list:
+    """PROC STEPDISC (stepwise discriminant variable selection via
+    Wilks' Lambda). `class_var` is the single grouping variable
+    (coerced to a string, mirroring proc_discrim_fit's CLASS handling);
+    `var_names` are the candidate numeric predictors (coerced with
+    `pd.to_numeric`, same masking pattern as proc_discrim_fit). Rows
+    with any missing value among `var_names` or `class_var` are dropped
+    before selection begins.
+
+    At each step, for every not-yet-selected candidate variable,
+    computes Wilks' Lambda = det(W) / det(T) for the variable set
+    {already-selected variables + this candidate}, where `W` is the
+    pooled within-group scatter matrix (sum over groups of
+    group-mean-centered X'X, via `clean.groupby(class_var)`) and `T` is
+    the total scatter matrix (overall-mean-centered X'X) -- both
+    computed directly from the data with numpy/pandas, with no
+    hypothesis-testing p-value/F conversion (real SAS STEPDISC's own
+    SLENTRY=/SLSTAY= significance-level-based stopping tests are a
+    documented scope cut, replaced here by a simple fixed absolute
+    Lambda-improvement threshold). The candidate that *minimizes* the
+    resulting Lambda is entered at each step; selection stops once the
+    best remaining candidate would not decrease Lambda by more than
+    `improvement_threshold` (0.0001 by default) versus the previous
+    step's Lambda (1.0 -- the no-variables-selected baseline -- for the
+    first step), or once there are no candidates left. This is a
+    simplified stopping rule, not real SAS STEPDISC's own
+    F-test-against-a-significance-level rule.
+
+    Prints "The STEPDISC Procedure", a step-by-step entry log (step
+    number, variable entered, resulting Wilks' Lambda for the variable
+    set at that point), and a final "Selected Variables" summary.
+
+    Returns the ordered list of selected variable names. There is no
+    OUT= dataset: real SAS STEPDISC has no canonical "scored dataset"
+    the way DISCRIM does -- STEPDISC's job is variable *selection*, not
+    classification -- so this is a documented scope cut rather than an
+    oversight; callers get the selection from the returned list and/or
+    the printed report.
+
+    Scope cuts: forward selection only -- codegen rejects
+    METHOD=BACKWARD/STEPWISE with a compile error before this function
+    is ever called, since real SAS STEPDISC's METHOD=STEPWISE (the
+    default) also considers removing already-entered variables, and
+    METHOD=BACKWARD starts full and removes, neither of which is
+    implemented; no SLENTRY=/SLSTAY= significance-level stopping rule
+    (a fixed absolute Lambda-improvement threshold is used instead); no
+    partial/pooled/average R-square statistics; no PRIORS=."""
+    sub = df[var_names].apply(pd.to_numeric, errors="coerce")
+    sub[class_var] = df[class_var].astype(str)
+    mask = sub.notna().all(axis=1) & df[class_var].notna()
+    clean = sub[mask]
+
+    levels = sorted(clean[class_var].unique())
+    if len(levels) < 2:
+        raise RuntimeError(
+            "PROC STEPDISC: the CLASS variable has fewer than 2 non-missing "
+            f"levels ({len(levels)}) -- discriminant variable selection "
+            "requires at least 2 classes"
+        )
+    if len(clean) <= len(var_names) + 1:
+        raise RuntimeError(
+            f"PROC STEPDISC: too few complete observations ({len(clean)}) "
+            f"to consider {len(var_names)} candidate variable(s)"
+        )
+
+    def wilks_lambda(vars_: list) -> float:
+        X = clean[vars_].to_numpy(dtype=float)
+        Xc = X - X.mean(axis=0)
+        total = Xc.T @ Xc
+        within = np.zeros((len(vars_), len(vars_)))
+        for _, group in clean.groupby(class_var):
+            Xg = group[vars_].to_numpy(dtype=float)
+            Xgc = Xg - Xg.mean(axis=0)
+            within += Xgc.T @ Xgc
+        det_total = np.linalg.det(total)
+        if det_total == 0:
+            return 1.0
+        return float(np.linalg.det(within) / det_total)
+
+    print("The STEPDISC Procedure")
+    print()
+
+    selected: list = []
+    candidates = list(var_names)
+    current_lambda = 1.0
+    steps = []
+    step_no = 1
+    while candidates:
+        best_var = None
+        best_lambda = None
+        for v in candidates:
+            lam = wilks_lambda(selected + [v])
+            if best_lambda is None or lam < best_lambda:
+                best_lambda = lam
+                best_var = v
+        if current_lambda - best_lambda <= improvement_threshold:
+            break
+        selected.append(best_var)
+        candidates.remove(best_var)
+        steps.append((step_no, best_var, best_lambda))
+        current_lambda = best_lambda
+        step_no += 1
+
+    print("Stepwise Selection: Forward")
+    if steps:
+        print(f"{'Step':>4}  {'Variable Entered':<20}{'Wilks Lambda':>14}")
+        for step_num, var_entered, lam in steps:
+            print(f"{step_num:>4}  {var_entered:<20}{lam:>14.6f}")
+    else:
+        print("No variables met the criterion for entry.")
+    print()
+    print("Selected Variables:", ", ".join(selected) if selected else "(none)")
+    print()
+
+    return selected
+
+
 def proc_hpsplit_fit(df: pd.DataFrame, class_var: str, var_names: list,
                       max_depth: int | None = None) -> pd.DataFrame:
     """PROC HPSPLIT (decision tree classification via scikit-learn's
