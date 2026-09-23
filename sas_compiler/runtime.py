@@ -2942,6 +2942,82 @@ def proc_probit_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None =
     return result
 
 
+def proc_surveylogistic_fit(df: pd.DataFrame, y: str, xs: list, weight_var: str | None = None,
+                             out_stats: dict | None = None):
+    """Fit a survey-weighted binary logistic regression and print a
+    PROC LOGISTIC-style report ("The SURVEYLOGISTIC Procedure" header,
+    coefficient table, Odds Ratio Estimates, and a log-likelihood/
+    deviance summary line). `y` must be a binary (0/1) response.
+
+    Weighting convention: the optional WEIGHT column is passed to
+    statsmodels' `sm.GLM(..., family=sm.families.Binomial())` as
+    `var_weights`, deliberately *not* `freq_weights`. Those two mean
+    different things statistically: `freq_weights` tells statsmodels
+    each row stands in for that many *replicated* observations, which
+    inflates the effective sample size and shrinks standard errors
+    accordingly; `var_weights` instead keeps one observation per row
+    but scales each row's contribution to the variance by 1/weight.
+    The latter is the right interpretation for survey sampling weights
+    -- a row's weight reflects how much of the population it
+    represents, not how many times it was physically sampled -- so
+    `var_weights` is what's used here. When `weight_var` is omitted,
+    every row gets weight 1, which makes this identical to a plain
+    unweighted logistic fit (GLM-Binomial with all `var_weights`=1
+    reproduces `sm.Logit`'s coefficients and standard errors).
+
+    Scope cut (mirrors PROC SURVEYREG's own documented cut in this
+    compiler): real PROC SURVEYLOGISTIC's defining feature is a full
+    complex survey design -- STRATA/CLUSTER statements and Taylor-series
+    linearization standard errors that account for that design. None of
+    that is implemented here. The standard errors/p-values printed below
+    are the weighted-GLM model's own model-based standard errors, not a
+    design-based variance estimate; codegen rejects STRATA/CLUSTER with
+    a compile error rather than silently ignoring them."""
+    import statsmodels.api as sm
+
+    cols = [y] + xs + ([weight_var] if weight_var else [])
+    sub = df[cols].apply(pd.to_numeric, errors="coerce").dropna()
+
+    levels = set(sub[y].unique().tolist())
+    if levels != {0, 1}:
+        raise RuntimeError(
+            f"PROC SURVEYLOGISTIC: response {y!r} must be binary (0/1); "
+            f"got values {sorted(levels)!r}"
+        )
+
+    X = sm.add_constant(sub[xs])
+    if weight_var:
+        w = sub[weight_var].astype(float)
+    else:
+        w = pd.Series(1.0, index=sub.index)
+    model = sm.GLM(sub[y], X, family=sm.families.Binomial(), var_weights=w).fit()
+
+    print("The SURVEYLOGISTIC Procedure")
+    print()
+    if weight_var:
+        print(f"Weight Variable: {weight_var}")
+    else:
+        print("Weight Variable: (none -- every observation weighted 1)")
+    print()
+    print(model.summary())
+    print()
+    print("Odds Ratio Estimates")
+    for name, coef in model.params.items():
+        if name == "const":
+            continue
+        print(f"  {name}: {math.exp(coef):.4f}")
+    print()
+    print(f"Log Likelihood: {model.llf:.4f}    Deviance: {model.deviance:.4f}")
+    print()
+    if not out_stats:
+        return None
+    result = df.loc[sub.index].copy()
+    predicted_probs = model.predict(X)
+    for name in out_stats.get("p", []):
+        result[name] = predicted_probs
+    return result
+
+
 def proc_phreg_fit(df: pd.DataFrame, time_var: str, censor_var: str,
                     censor_value: float, xs: list):
     """Fit a Cox proportional hazards regression (statsmodels' PHReg),

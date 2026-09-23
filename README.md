@@ -310,7 +310,31 @@ giving the fitted probability Phi(X @ beta). Scope cuts: no `CLASS`
 statement; only the default normal/probit link is supported — real SAS
 PROBIT's `LINK=` option (`LOGISTIC`, `CLOGLOG` and its variants) is not
 implemented, so a probit model is always fit regardless of any `LINK=`
-given), `GLM` (OLS via
+given), `SURVEYLOGISTIC`
+(survey-weighted binary logistic regression -- same `MODEL y = x1 x2
+...;` parsing as `LOGISTIC`/`REG` (plain numeric predictors, no
+`CLASS` support) plus an optional `WEIGHT wtvar;` statement; fit via
+`statsmodels`' `GLM(..., family=sm.families.Binomial(), var_weights=...)`
+rather than `sm.Logit`, so the `WEIGHT` column scales each row's
+contribution to the variance (the right interpretation for a survey
+sampling weight) instead of being treated as a replicated-observation
+count (`freq_weights`, a different and wrong convention here); when
+`WEIGHT` is omitted every row gets weight 1, equivalent to plain
+unweighted logistic regression (matching the `SURVEYMEANS`/
+`SURVEYFREQ`/`SURVEYSELECT`-style "weight omitted means weight 1"
+convention elsewhere in this compiler). Prints a "The SURVEYLOGISTIC
+Procedure" header, the fitted model's summary table, an "Odds Ratio
+Estimates" section, and a Log Likelihood/Deviance line; supports
+`OUTPUT OUT= P=` for predicted probabilities via the same machinery
+`REG`/`LOGISTIC`/`GLM` use. Scope cut, documented explicitly because
+it's a real statistical simplification: real PROC SURVEYLOGISTIC's
+whole point is a complex survey design -- `STRATA`/`CLUSTER`
+statements and Taylor-series linearization standard errors that
+account for stratification/clustering -- none of which is implemented;
+`STRATA`/`CLUSTER` raise a clear compile error rather than being
+silently ignored, and the standard errors/p-values reported are the
+weighted-GLM model's own model-based standard errors, not a
+design-based variance estimate), `GLM` (OLS via
 statsmodels like `REG`, plus a `CLASS var1 var2;` statement that
 dummy-encodes categorical predictors — drop-first indicator columns —
 before fitting; same `OUTPUT OUT= P=/R=` support), `RSREG` (response
@@ -1467,7 +1491,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   time).
 - PROC steps beyond `PRINT`/`CONTENTS`/`SORT`/`MEANS`/`SUMMARY`/`FREQ`/`APPEND`/
   `FORMAT`/`TRANSPOSE`/`IMPORT`/`EXPORT`/`DATASETS`/`UNIVARIATE`/`RANK`/
-  `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/
+  `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`SURVEYLOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`SURVEYREG`/`ARIMA`/`LIFETEST`/`PHREG`/
   `DISCRIM`/`STEPDISC`/`MIXED`/`TIMESERIES`/`ESM`/`PLS`/`NLIN`/`CANCORR`/

@@ -1435,6 +1435,8 @@ class CodeGen:
             self._gen_proc_factex(proc)
         elif name == "anom":
             self._gen_proc_anom(proc)
+        elif name == "surveylogistic":
+            self._gen_proc_surveylogistic(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -2888,6 +2890,69 @@ class CodeGen:
             out_stats_lit = repr(self._output_stat_dict(output_clause))
         self.w(
             f"_scored = _r.proc_probit_fit(_df, {y!r}, {xs!r}, out_stats={out_stats_lit})"
+        )
+        if out:
+            self._store_out(output_clause.get("out_raw"), out, "_scored")
+
+    def _gen_proc_surveylogistic(self, proc: A.ProcStep):
+        """PROC SURVEYLOGISTIC, scoped down to a WEIGHT-only survey design:
+
+            MODEL y = x1 x2 ...;
+            WEIGHT wtvar;
+
+        MODEL is required and parsed via _parse_model_stmt exactly like
+        PROC LOGISTIC/REG (plain numeric predictors, no CLASS support).
+        `y` must be a binary (0/1) response -- checked at runtime, same
+        as PROC LOGISTIC. An optional WEIGHT statement names a numeric
+        weight column; when omitted every row is weighted 1, which is
+        equivalent to plain unweighted PROC LOGISTIC -- the same
+        "WEIGHT omitted means weight 1" convention SURVEYMEANS/
+        SURVEYFREQ/SURVEYREG use elsewhere in this compiler.
+
+        Real PROC SURVEYLOGISTIC's defining feature versus plain LOGISTIC
+        is a full complex survey design: STRATA/CLUSTER statements and
+        Taylor-series linearization standard errors that account for
+        stratification/clustering. None of that is implemented here --
+        only WEIGHT is supported, and STRATA/CLUSTER raise a clear
+        compile error rather than being silently ignored (mirroring how
+        PROC SURVEYREG documents this same scope cut in this codebase).
+        The standard errors/p-values SURVEYLOGISTIC reports are therefore
+        the weighted-GLM model's own model-based standard errors, not a
+        design-based (Taylor-series) variance estimate -- see
+        runtime.proc_surveylogistic_fit's docstring for the weighting
+        convention itself (var_weights, not freq_weights)."""
+        dsname = self._resolve_ds(proc)
+        model_raw = self._clause(proc, "model")
+        if not model_raw:
+            raise CodegenError("PROC SURVEYLOGISTIC requires a MODEL statement")
+        y, xs = self._parse_model_stmt(model_raw)
+        if self._clause(proc, "strata") is not None:
+            raise CodegenError(
+                "PROC SURVEYLOGISTIC: STRATA is not supported by this compiler "
+                "(no design-based/Taylor-series variance estimation is "
+                "implemented -- only a WEIGHT statement is supported)"
+            )
+        if self._clause(proc, "cluster") is not None:
+            raise CodegenError(
+                "PROC SURVEYLOGISTIC: CLUSTER is not supported by this compiler "
+                "(no design-based/Taylor-series variance estimation is "
+                "implemented -- only a WEIGHT statement is supported)"
+            )
+        weight_clause = self._clause(proc, "weight")
+        if weight_clause and len(weight_clause) > 1:
+            raise CodegenError("PROC SURVEYLOGISTIC supports only a single WEIGHT variable")
+        weight_var = weight_clause[0][0] if weight_clause else None
+        output_clause = self._clause(proc, "output")
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        out_stats_lit = "None"
+        out = None
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            out_stats_lit = repr(self._output_stat_dict(output_clause))
+        self.w(
+            f"_scored = _r.proc_surveylogistic_fit(_df, {y!r}, {xs!r}, "
+            f"weight_var={weight_var!r}, out_stats={out_stats_lit})"
         )
         if out:
             self._store_out(output_clause.get("out_raw"), out, "_scored")
