@@ -3611,6 +3611,108 @@ def proc_corresp_fit(df: pd.DataFrame, row_var: str, col_var: str,
     return pd.concat([row_out, col_out], ignore_index=True)
 
 
+def proc_glmselect_fit(df: pd.DataFrame, y: str, xs: list, selection: str = "lasso",
+                        out_stats: dict | None = None) -> pd.DataFrame | None:
+    """Regularized linear model selection (scikit-learn's LassoCV /
+    ElasticNetCV) -- structurally the closest precedent is
+    proc_reg_fit's SELECTION=BACKWARD/FORWARD branches (fit a linear
+    model via a selection procedure, log what got selected, report a
+    final summary), but the actual selection mechanism here is
+    completely different: instead of a greedy p-value-threshold search,
+    an L1 penalty shrinks weak predictors' coefficients to exactly zero,
+    and the penalty strength (`alpha`) is picked by cross-validation
+    rather than a SLSTAY=/SLENTRY= threshold.
+
+    `y`/`xs` columns are coerced numeric and rows with any missing value
+    among them are dropped, like proc_reg_fit. Predictors (`xs`) are then
+    standardized with the sample (ddof=1) std -- the same standardization
+    convention PRINCOMP/FACTOR/PLS/CANCORR use in this codebase -- since
+    LASSO/Elastic Net coefficient shrinkage is scale-sensitive (an
+    unstandardized predictor with a larger numeric range would be
+    penalized less per unit of predictive power). `y` itself is left on
+    its original scale, so fitted values/residuals come out directly in
+    `y`'s own units.
+
+    `selection="lasso"` (the default, matching real SAS GLMSELECT's own
+    default) fits `sklearn.linear_model.LassoCV`; `selection="elasticnet"`
+    fits `sklearn.linear_model.ElasticNetCV` with a fixed `l1_ratio=0.5`
+    (an even mix of L1/L2 penalty) rather than sweeping sklearn's default
+    `l1_ratio` grid -- a documented simplification, not an attempt to
+    reproduce SAS GLMSELECT's own model-averaging behavior. Both leave
+    `cv` at the estimator's own default, which is 5-fold cross-validation
+    (`sklearn.model_selection.KFold(n_splits=5)`) -- this is not exposed
+    as a tunable option here, unlike real SAS GLMSELECT's `CVMETHOD=`/
+    `CVDETAILS=` options.
+
+    Prints "The GLMSELECT Procedure", the selection method and chosen
+    `alpha` (plus `l1_ratio` for ELASTICNET), a parameter table (one row
+    per predictor, its standardized-space coefficient, and a Selected/
+    Eliminated status -- Eliminated meaning the coefficient was shrunk to
+    exactly 0.0), and a training-data R-Square line
+    (`sklearn.metrics.r2_score`), in the spirit of how PROC PLS reports
+    its own R-Square. Scope cut: no significance testing -- real SAS
+    GLMSELECT's own CHOOSE=/SELECT= criteria and stepwise-style
+    per-predictor test statistics don't apply to a regularized/CV-based
+    selection procedure like this one, so no p-values are printed on the
+    surviving coefficients (unlike PROC REG).
+
+    Returns the fit-subset rows augmented with predicted/residual columns
+    per `out_stats` (e.g. {'p': ['pred'], 'r': ['resid']}), mirroring
+    proc_reg_fit's OUTPUT OUT= P=/R= support exactly."""
+    from sklearn.linear_model import ElasticNetCV, LassoCV
+    from sklearn.metrics import r2_score
+
+    sub = df[[y] + xs].apply(pd.to_numeric, errors="coerce").dropna()
+    if len(sub) < 2:
+        raise RuntimeError(
+            f"PROC GLMSELECT: too few complete observations ({len(sub)}) to "
+            "fit a model"
+        )
+
+    x_mean, x_std = sub[xs].mean(), sub[xs].std(ddof=1)
+    X = ((sub[xs] - x_mean) / x_std).to_numpy()
+    yv = sub[y].to_numpy()
+
+    l1_ratio = None
+    if selection == "elasticnet":
+        l1_ratio = 0.5
+        model = ElasticNetCV(l1_ratio=l1_ratio).fit(X, yv)
+    else:
+        model = LassoCV().fit(X, yv)
+
+    pred = model.predict(X)
+    r2 = r2_score(yv, pred)
+
+    print("The GLMSELECT Procedure")
+    print(f"Selection Method: {selection.upper()}")
+    print(f"Alpha: {model.alpha_:.6f}")
+    if l1_ratio is not None:
+        print(f"L1 Ratio: {l1_ratio}")
+    print()
+    param_table = pd.DataFrame(
+        {
+            "Parameter": xs,
+            "Estimate": model.coef_,
+            "Status": [
+                "Eliminated" if c == 0 else "Selected" for c in model.coef_
+            ],
+        }
+    )
+    print(param_table.to_string(index=False))
+    print()
+    print(f"R-Square: {r2:.4f}")
+    print()
+
+    if not out_stats:
+        return None
+    result = df.loc[sub.index].copy()
+    for name in out_stats.get("p", []):
+        result[name] = pred
+    for name in out_stats.get("r", []):
+        result[name] = yv - pred
+    return result
+
+
 def proc_discrim_fit(df: pd.DataFrame, class_var: str, var_names: list) -> pd.DataFrame:
     """Linear discriminant analysis / classification (scikit-learn's
     LinearDiscriminantAnalysis). `class_var` is the single grouping/

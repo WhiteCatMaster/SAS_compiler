@@ -199,7 +199,38 @@ candidate gives the lowest entry p-value while it is below `SLENTRY=`
 final selected model is reported through the same summary/VIF/
 `OUTPUT OUT=` machinery as the no-`SELECTION=` path; `SELECTION=STEPWISE`
 (SAS's combined backward+forward algorithm) is a deliberate scope cut
-and raises a compile error rather than being approximated), `LOGISTIC`
+and raises a compile error rather than being approximated), `GLMSELECT`
+(regularized linear model selection via scikit-learn's `LassoCV`/
+`ElasticNetCV` — a natural sibling of `REG`'s own `SELECTION=` machinery,
+but swapping REG's greedy p-value-threshold stepwise search for
+regularization-based selection: an L1 penalty shrinks weak predictors'
+coefficients to exactly zero, with the penalty strength (`alpha`) chosen
+by cross-validation instead of a `SLSTAY=`/`SLENTRY=` threshold. Same
+plain-numeric `MODEL y = x1 x2 ...;` baseline as `REG` (no `CLASS`).
+Predictors are standardized with the sample (`ddof=1`) std — the same
+convention `PRINCOMP`/`FACTOR`/`PLS`/`CANCORR` use — before fitting,
+since LASSO/Elastic Net shrinkage is scale-sensitive; `y` is left on its
+original scale. `MODEL ... / SELECTION=LASSO;` (the default, matching
+real SAS GLMSELECT's own default) fits `LassoCV`;
+`MODEL ... / SELECTION=ELASTICNET;` fits `ElasticNetCV` with a fixed
+`l1_ratio=0.5` rather than sweeping scikit-learn's default `l1_ratio`
+grid — a documented simplification. Both leave cross-validation at the
+estimator's own default of 5-fold (`sklearn.model_selection.KFold(n_splits=5)`),
+which is not exposed as a tunable option, unlike real SAS GLMSELECT's
+`CVMETHOD=`/`CVDETAILS=`. Prints "The GLMSELECT Procedure", the
+selection method and chosen `alpha` (plus `l1_ratio` for `ELASTICNET`),
+a parameter table (one row per predictor with its standardized-space
+coefficient and a Selected/Eliminated status — Eliminated meaning the
+coefficient was shrunk to exactly `0.0`), and a training-data R-Square
+(`sklearn.metrics.r2_score`), in the spirit of how `PLS` reports its own
+R-Square. Same `OUTPUT OUT= P=/R=` support as `REG`. Scope cuts: only
+`SELECTION=LASSO`/`ELASTICNET` are implemented — real SAS GLMSELECT also
+supports `FORWARD`/`BACKWARD`/`STEPWISE`/`LAR`/`RIDGE`/etc., and any
+other `SELECTION=` value raises a compile error rather than being
+approximated, mirroring `REG`'s own `SELECTION=STEPWISE` scope cut; no
+`CLASS` statement; no significance testing (no p-values on the surviving
+coefficients, unlike `REG` — not how a regularized/CV-based selection
+procedure like this naturally reports results)), `LOGISTIC`
 (binary logistic regression via statsmodels — summary, odds ratios, an
 "Association of Predicted Probabilities and Observed Responses" section
 with the `c` statistic (concordance / ROC AUC, via scikit-learn) and
@@ -802,7 +833,8 @@ be given at once to produce a power-curve table, only single scalar
 values per option are supported here).
 `MODEL y = x1 x2
 ...;` is the shared syntax for `REG`, `LOGISTIC`, `GLM`, `ANOVA`,
-`GENMOD`, `ROBUSTREG`, `QUANTREG`, `COUNTREG`, `MIXED`, `PLS`, and `HPSPLIT` (`NLIN`
+`GENMOD`, `ROBUSTREG`, `QUANTREG`, `COUNTREG`, `MIXED`, `PLS`,
+`GLMSELECT`, and `HPSPLIT` (`NLIN`
 uses its own `MODEL y = <expr>;` shape, described above, not this shared
 one), and
 `KDE` (univariate kernel density estimation via scipy's `gaussian_kde` —
@@ -991,8 +1023,8 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`SURVEYREG`/`ARIMA`/`LIFETEST`/`PHREG`/
   `DISCRIM`/`MIXED`/`TIMESERIES`/`ESM`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/
   `HPSPLIT`/`HPFOREST`/`MDS`/`COUNTREG`/`VARCLUS`/`KDE`/`SURVEYMEANS`/
-  `CORRESP`/`MULTTEST`/`POWER` raise a clear `NotImplementedError` naming
-  the missing PROC, rather than silently
+  `CORRESP`/`MULTTEST`/`POWER`/`GLMSELECT` raise a clear `NotImplementedError`
+  naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),
   `CRITERION=` (a numeric fuzzy-equality tolerance), and `TRANSFORM`

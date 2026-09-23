@@ -1390,6 +1390,8 @@ class CodeGen:
             self._gen_proc_power(proc)
         elif name == "surveyreg":
             self._gen_proc_surveyreg(proc)
+        elif name == "glmselect":
+            self._gen_proc_glmselect(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -3003,6 +3005,59 @@ class CodeGen:
         )
         if out:
             self._store_out(out_raw, out, "_scored")
+
+    def _gen_proc_glmselect(self, proc: A.ProcStep):
+        """PROC GLMSELECT (regularized linear model selection via
+        scikit-learn's LassoCV/ElasticNetCV) -- a natural sibling of PROC
+        REG's own `SELECTION=` machinery, swapping REG's greedy p-value-
+        threshold stepwise search (BACKWARD/FORWARD) for regularization-
+        based selection: predictors are driven to an exactly-zero
+        coefficient by an L1 penalty whose strength is chosen via cross-
+        validation, rather than being added/dropped one at a time by a
+        significance test. Same plain-numeric `MODEL y = x1 x2 ...;`
+        baseline as REG (no CLASS statement).
+
+        `SELECTION=` is detected from the MODEL clause's raw `/`-suffix
+        text exactly like REG's own VIF/SELECTION= options.
+        `SELECTION=LASSO` (the default, omitted == real SAS GLMSELECT's
+        own default) fits LassoCV; `SELECTION=ELASTICNET` fits
+        ElasticNetCV instead. Every other SELECTION= value real SAS
+        GLMSELECT supports (FORWARD/BACKWARD/STEPWISE/LAR/RIDGE/...) is a
+        deliberate scope cut and raises a compile error, mirroring REG's
+        own SELECTION=STEPWISE scope-cut error, rather than being
+        approximated.
+
+        OUTPUT OUT= P=/R= mirrors REG exactly, via the same generic
+        _output_stat_dict/_store_out machinery."""
+        dsname = self._resolve_ds(proc)
+        model_raw = self._clause(proc, "model")
+        if not model_raw:
+            raise CodegenError("PROC GLMSELECT requires a MODEL statement")
+        y, xs = self._parse_model_stmt(model_raw)
+        model_opts = model_raw.split("/", 1)[1] if "/" in model_raw else ""
+        selection_m = re.search(r"(?i)\bselection\s*=\s*(\w+)", model_opts)
+        selection = selection_m.group(1).lower() if selection_m else "lasso"
+        if selection not in ("lasso", "elasticnet"):
+            raise CodegenError(
+                f"PROC GLMSELECT: unsupported SELECTION={selection.upper()}; "
+                "only SELECTION=LASSO (the default) and SELECTION=ELASTICNET "
+                "are supported -- FORWARD/BACKWARD/STEPWISE/LAR/RIDGE/etc. "
+                "are not implemented"
+            )
+        output_clause = self._clause(proc, "output")
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        out_stats_lit = "None"
+        out = None
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            out_stats_lit = repr(self._output_stat_dict(output_clause))
+        self.w(
+            f"_scored = _r.proc_glmselect_fit(_df, {y!r}, {xs!r}, "
+            f"selection={selection!r}, out_stats={out_stats_lit})"
+        )
+        if out:
+            self._store_out(output_clause.get("out_raw"), out, "_scored")
 
     def _gen_proc_hpsplit(self, proc: A.ProcStep):
         """PROC HPSPLIT (decision tree classification via scikit-learn's
