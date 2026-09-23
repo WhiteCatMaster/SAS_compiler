@@ -1732,7 +1732,8 @@ class Parser:
                         self.advance()
                 clauses.append(("parms", pairs))
                 self.skip_to_semi()
-            elif ckw in ("var", "by", "class", "id", "freq", "with", "strata", "weight"):
+            elif ckw in ("var", "by", "class", "id", "freq", "with", "strata", "weight",
+                         "modeleffects", "stderr"):
                 self.advance()
                 names = []
                 while self.peek().type == TokType.IDENT:

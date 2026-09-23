@@ -1403,6 +1403,8 @@ class CodeGen:
             self._gen_proc_stepdisc(proc)
         elif name == "reliability":
             self._gen_proc_reliability(proc)
+        elif name == "mianalyze":
+            self._gen_proc_mianalyze(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -3197,6 +3199,52 @@ class CodeGen:
         )
         if out:
             self._store_out(output_clause.get("out_raw"), out, "_scored")
+
+    def _gen_proc_mianalyze(self, proc: A.ProcStep):
+        """PROC MIANALYZE (combining multiple-imputation analysis results
+        via Rubin's rules). Unlike every other PROC here, `DATA=` does not
+        hold individual observations to fit a model on -- each row is one
+        imputation's already-fit point estimate/standard-error pair for
+        every named parameter, wide-format: `MODELEFFECTS var1 var2 ...;`
+        names the point-estimate columns and a parallel `STDERR se1 se2
+        ...;` names the corresponding standard-error columns, in the same
+        order (validated to have equal counts here; the runtime side pools
+        each column pair across the DATA= dataset's rows -- one row per
+        imputation). Both statements are parsed via the same generic
+        statement-clause path VAR/WITH/CLASS/etc. already use (`parser.py`
+        now recognizes `modeleffects`/`stderr` there too).
+
+        Scope cuts (see runtime.proc_mianalyze_report's docstring for the
+        runtime-side detail): only this wide-format MODELEFFECTS/STDERR
+        column-pair input form is supported -- real SAS MIANALYZE's `COVB`
+        (covariance-matrix) input and direct combination of raw multiply-
+        imputed datasets are out of scope, as are missing-data-pattern
+        diagnostics; the classic ("old") Rubin's-rules degrees-of-freedom
+        formula is used, not SAS's own default small-sample adjustment."""
+        dsname = self._resolve_ds(proc)
+        effects_clause = self._clause(proc, "modeleffects")
+        if not effects_clause:
+            raise CodegenError("PROC MIANALYZE requires a MODELEFFECTS statement")
+        stderr_clause = self._clause(proc, "stderr")
+        if not stderr_clause:
+            raise CodegenError("PROC MIANALYZE requires a STDERR statement")
+        effect_cols = [n for n, _ in effects_clause]
+        stderr_cols = [n for n, _ in stderr_clause]
+        if len(effect_cols) != len(stderr_cols):
+            raise CodegenError(
+                "PROC MIANALYZE: MODELEFFECTS and STDERR must name the same "
+                f"number of columns ({len(effect_cols)} vs {len(stderr_cols)})"
+            )
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_mianalyze = _r.proc_mianalyze_report(_df, {effect_cols!r}, "
+            f"{stderr_cols!r})"
+        )
+        out_raw = proc.options.get("out")
+        if isinstance(out_raw, str):
+            out = normalize_dsname(out_raw)
+            self._store_out(out_raw, out, "_mianalyze")
 
     def _gen_proc_hpsplit(self, proc: A.ProcStep):
         """PROC HPSPLIT (decision tree classification via scikit-learn's

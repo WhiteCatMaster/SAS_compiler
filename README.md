@@ -990,7 +990,32 @@ rows to the console; the full `Value`/`Density` grid (this compiler's own
 column names) is available via a PROC-statement `OUT=result` option,
 real SAS KDE's own `OUT=` option shape — unlike `PRINCOMP`/`PLS`, real
 KDE has no `OUTPUT OUT=` statement, so there's no dual form to support
-here).
+here). `MIANALYZE` (combining multiple-imputation analysis results via
+Rubin's rules) is a genuinely different shape of PROC from everything
+above: `DATA=` does not hold individual observations to fit a model on
+-- each row is one imputation's already-fit results (e.g. one row per
+`PROC REG` fit on each of `m` multiply-imputed copies of a dataset),
+wide-format: `MODELEFFECTS var1 var2 ...;` names the point-estimate
+columns and a parallel `STDERR se1 se2 ...;` names the corresponding
+standard-error columns, in the same order (an unequal count between the
+two statements is a compile error). For each named parameter, the `m`
+rows are pooled via Rubin's rules -- pooled estimate `Q-bar =
+mean(estimates)`, within-imputation variance `U-bar = mean(stderr **
+2)`, between-imputation variance `B = var(estimates, ddof=1)`, total
+variance `T = U-bar + (1 + 1/m) * B`, pooled standard error `sqrt(T)`,
+degrees of freedom `(m - 1) * (1 + U-bar / ((1 + 1/m) * B)) ** 2`, a
+t-based 95% confidence interval (via this codebase's own `t_crit`
+helper, the same one `MEANS`'/`SURVEYMEANS`'s `LCLM`/`UCLM` use), and
+the Fraction of Missing Information `(1 + 1/m) * B / T` -- and prints
+"The MIANALYZE Procedure" with a "Parameter Estimates" table (one row
+per parameter: Estimate, Std Error, DF, 95% LCLMean/UCLMean, FMI).
+`OUT=` gets that same per-parameter table. Scope cuts: only this
+wide-format `MODELEFFECTS`/`STDERR` column-pair input form is supported
+-- real SAS MIANALYZE's `COVB` (covariance-matrix) input and direct
+combination of raw multiply-imputed datasets are out of scope, and there
+are no missing-data-pattern diagnostics; the degrees-of-freedom formula
+above is the classic ("old") Rubin's rules formula, not SAS MIANALYZE's
+own default small-sample-adjusted degrees of freedom.
 
 **Real databases:** `LIBNAME libref "path/to/file.db";` connects a
 libref to an actual SQLite database file, `LIBNAME libref
@@ -1161,7 +1186,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `DISCRIM`/`STEPDISC`/`MIXED`/`TIMESERIES`/`ESM`/`PLS`/`NLIN`/`CANCORR`/
   `QUANTREG`/`HPSPLIT`/`HPFOREST`/`MDS`/`COUNTREG`/`VARCLUS`/`KDE`/
   `SURVEYMEANS`/`CORRESP`/`MULTTEST`/`POWER`/`GLMSELECT`/`SHEWHART`/
-  `RSREG`/`MODECLUS`/`RELIABILITY` raise a clear
+  `RSREG`/`MODECLUS`/`RELIABILITY`/`MIANALYZE` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),
