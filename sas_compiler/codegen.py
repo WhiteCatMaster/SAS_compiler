@@ -27,6 +27,14 @@ _CLUSTER_METHODS = {
     "centroid": "centroid",
 }
 
+# PROC DISTANCE METHOD= (SAS name, lowercased) -> supported set. Kept in
+# sync with the mapping validated again in runtime.proc_distance_fit
+# (which may be called directly).
+_DISTANCE_METHODS = {"euclid", "cityblock", "corr"}
+# PROC DISTANCE STD= (SAS name, lowercased) -> supported set. Only STD=STD
+# is implemented; STD= omitted means no standardization at all.
+_DISTANCE_STD_METHODS = {"std"}
+
 
 CHAR_FUNCS = {
     "upcase", "lowcase", "propcase", "substr", "scan", "put", "strip", "trim",
@@ -1418,6 +1426,8 @@ class CodeGen:
             self._gen_proc_hpneural(proc)
         elif name == "cusum":
             self._gen_proc_cusum(proc)
+        elif name == "distance":
+            self._gen_proc_distance(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -3798,6 +3808,87 @@ class CodeGen:
         self.w(f"_clustered = _r.proc_varclus_fit(_df, {var_list!r}, {k})")
         if out:
             self._store_out(out_raw, out, "_clustered")
+
+    def _gen_proc_distance(self, proc: A.ProcStep):
+        """PROC DISTANCE: pairwise row-to-row distance/dissimilarity matrix
+        (scipy.spatial.distance.pdist/squareform) over VAR columns. Its
+        closest sibling is PROC CLUSTER (_gen_proc_cluster above), which
+        already computes a distance matrix internally as part of its
+        hierarchical-clustering pipeline -- PROC DISTANCE exposes that
+        matrix-computation step directly as its own output instead of
+        feeding it straight into a clustering algorithm.
+
+        VAR var1 var2 ...; is required and must name at least 2 numeric
+        columns (with only 1, there is no meaningful pairwise distance to
+        compute between variables -- distances are still row-to-row over
+        however many VAR columns are given, but real SAS DISTANCE, like
+        this compiler, needs at least 2 to make the computation worthwhile).
+
+        METHOD= (PROC-statement option) selects the distance metric --
+        EUCLID (default, matching real SAS DISTANCE's own default),
+        CITYBLOCK (Manhattan/L1, real SAS DISTANCE's own option name), or
+        CORR (1 - Pearson correlation between each pair of rows, treated as
+        vectors across the VAR columns). Scope cut: real SAS DISTANCE's
+        much richer similarity-coefficient framework for nominal/ordinal/
+        mixed data (GOWER, DGOWER, L(p), SIZE, SHAPE, HAMMING, DICE,
+        JACCARD, ...) is not implemented -- any other METHOD= raises a
+        clear compile error naming it.
+
+        STD= (PROC-statement option) optionally standardizes each VAR
+        column to zero mean / unit sample (ddof=1) variance before
+        computing distances -- only STD=STD is implemented (the same
+        standardization convention PRINCOMP/FACTOR/PLS/CANCORR already use
+        in this compiler); omitted, no standardization is applied, matching
+        real SAS DISTANCE's own default. Any other STD= value real SAS
+        DISTANCE supports (RANGE, MAXABS, MEAN, L(p), ...) raises a clear
+        compile error naming it.
+
+        ID idvar; (optional, same convention as PROC CLUSTER's own ID
+        statement) labels rows by that variable's values instead of plain
+        1-based observation numbers in the printed matrix.
+
+        OUT= (PROC-statement option) gets the full NxN distance matrix as
+        a dataset, one row per observation, with columns
+        Distance1..DistanceN -- this compiler's own OUT= column-naming
+        choice, not necessarily identical to real SAS DISTANCE's own
+        _NAME_/column-per-observation convention."""
+        dsname = self._resolve_ds(proc)
+        var_clause = self._clause(proc, "var")
+        if not var_clause or len(var_clause) < 2:
+            raise CodegenError(
+                "PROC DISTANCE requires a VAR statement naming at least 2 variables"
+            )
+        var_list = [n for n, _ in var_clause]
+
+        method = str(proc.options.get("method", "euclid")).lower()
+        if method not in _DISTANCE_METHODS:
+            raise CodegenError(
+                f"PROC DISTANCE: unrecognized METHOD= {method!r}; supported "
+                f"methods are {sorted(_DISTANCE_METHODS)!r}"
+            )
+
+        std_raw = proc.options.get("std")
+        std_name = str(std_raw).lower() if isinstance(std_raw, str) else None
+        if std_name is not None and std_name not in _DISTANCE_STD_METHODS:
+            raise CodegenError(
+                f"PROC DISTANCE: unrecognized STD= {std_raw!r}; supported "
+                f"methods are {sorted(_DISTANCE_STD_METHODS)!r}"
+            )
+        want_std = std_name == "std"
+
+        id_clause = self._clause(proc, "id")
+        id_var = id_clause[0][0] if id_clause else None
+
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_dist = _r.proc_distance_fit(_df, {var_list!r}, method={method!r}, "
+            f"std={want_std!r}, id_var={id_var!r})"
+        )
+        out_raw = proc.options.get("out")
+        if isinstance(out_raw, str):
+            out = normalize_dsname(out_raw)
+            self._store_out(out_raw, out, "_dist")
 
     def _gen_proc_lifetest(self, proc: A.ProcStep):
         """Kaplan-Meier survival curve estimation (statsmodels SurvfuncRight).

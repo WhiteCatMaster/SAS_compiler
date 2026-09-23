@@ -414,7 +414,37 @@ label (`-1`) is remapped to `0`, matching real SAS MODECLUS's
 "Cluster 0" convention for unclustered points; real clusters are
 numbered `1, 2, 3, ...` (1-based, like `FASTCLUS`'s `cluster` column).
 No significance testing of cluster validity — real MODECLUS has some —
-is performed here), and `TTEST` (via
+is performed here), `DISTANCE`
+(pairwise row-to-row distance/dissimilarity matrix via
+`scipy.spatial.distance.pdist`/`squareform` — `VAR var1 var2 ...;` names
+2+ numeric columns (required) to compute distances between; `METHOD=`
+selects the metric: `EUCLID` (default, matching real SAS DISTANCE's own
+default), `CITYBLOCK` (Manhattan/L1 distance, real SAS DISTANCE's own
+option name for it), or `CORR` (1 - Pearson correlation between each
+pair of rows, treated as vectors across the `VAR` columns — exactly
+scipy's `correlation` pdist metric); an optional `STD=STD` standardizes
+each `VAR` column to zero mean / unit sample (ddof=1) variance before
+computing distances — the same standardization convention
+`PRINCOMP`/`FACTOR`/`PLS`/`CANCORR` already use in this compiler —
+omitted, no standardization is applied, matching real SAS DISTANCE's
+own default; an optional `ID idvar;` (same convention as `CLUSTER`'s
+own `ID` statement) labels rows by that variable's values instead of
+plain 1-based observation numbers in the printed matrix. Prints "The
+DISTANCE Procedure" and the full NxN matrix, and an optional `OUT=`
+gets it as a dataset, one row per observation, with columns
+`Distance1..DistanceN` — this compiler's own `OUT=` column-naming
+choice, not necessarily identical to real SAS DISTANCE's own
+`_NAME_`/column-per-observation convention. Scope cuts: only
+`METHOD=EUCLID`/`CITYBLOCK`/`CORR` are implemented — real SAS
+DISTANCE's much richer set of similarity/dissimilarity measures for
+nominal/ordinal/mixed data (`GOWER`, `DGOWER`, `L(p)`, `SIZE`, `SHAPE`,
+`HAMMING`, `DICE`, `JACCARD`, ...) is out of scope, and any other
+`METHOD=` raises a clear compile error naming it; only `STD=STD`
+standardization is implemented (or none, when `STD=` is omitted) —
+`RANGE`/`MAXABS`/`MEAN`/other standardization methods are out of scope
+and any other `STD=` value raises a clear compile error naming it; no
+configurable missing-value treatment beyond simple row-wise deletion of
+incomplete `VAR` rows), and `TTEST` (via
 scipy — one-sample against `H0=` (default 0, `VAR var1 var2 ...;`
 alone), two-sample independent groups (`CLASS groupvar; VAR var1
 var2 ...;`, reporting both pooled-variance and Satterthwaite/Welch
@@ -1347,7 +1377,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   time).
 - PROC steps beyond `PRINT`/`CONTENTS`/`SORT`/`MEANS`/`SUMMARY`/`FREQ`/`APPEND`/
   `FORMAT`/`TRANSPOSE`/`IMPORT`/`EXPORT`/`DATASETS`/`UNIVARIATE`/`RANK`/
-  `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
+  `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`SURVEYREG`/`ARIMA`/`LIFETEST`/`PHREG`/
   `DISCRIM`/`STEPDISC`/`MIXED`/`TIMESERIES`/`ESM`/`PLS`/`NLIN`/`CANCORR`/
