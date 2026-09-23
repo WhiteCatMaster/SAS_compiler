@@ -1370,6 +1370,8 @@ class CodeGen:
             self._gen_proc_mds(proc)
         elif name == "countreg":
             self._gen_proc_countreg(proc)
+        elif name == "varclus":
+            self._gen_proc_varclus(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -2970,6 +2972,48 @@ class CodeGen:
         self.w(
             f"_r.proc_cluster_report(_df, {var_list!r}, {method!r}, id_var={id_var!r})"
         )
+
+    def _gen_proc_varclus(self, proc: A.ProcStep):
+        """PROC VARCLUS (variable clustering via hierarchical clustering on
+        correlation distance -- see runtime.proc_varclus_fit's docstring
+        for the full algorithmic detail and documented scope cut versus
+        real SAS VARCLUS's own divisive/eigenvalue algorithm). `VAR`
+        names the numeric variables to cluster (required, same "requires
+        a VAR statement" pattern as CLUSTER/FASTCLUS/PRINCOMP) -- at
+        least 2 variables, since clustering variables needs at least a
+        pair to compute a correlation between.
+
+        `MAXCLUSTERS=n` (PROC-statement option, same name/handling as
+        FASTCLUS's own) sets the number of variable clusters to cut the
+        dendrogram into; defaults to 2 when omitted, matching FASTCLUS's
+        own MAXCLUSTERS default.
+
+        `OUTPUT OUT=`/`OUT=` (PROC option or OUTPUT statement, same
+        dual-form handling as FASTCLUS/PRINCOMP) gets a small dataset
+        with one row per VAR variable: the variable name and its
+        assigned 1-based cluster number."""
+        dsname = self._resolve_ds(proc)
+        var_clause = self._clause(proc, "var")
+        if not var_clause:
+            raise CodegenError("PROC VARCLUS requires a VAR statement")
+        var_list = [n for n, _ in var_clause]
+        if len(var_list) < 2:
+            raise CodegenError("PROC VARCLUS requires at least 2 VAR variables")
+        k = int(proc.options.get("maxclusters", 2))
+        output_clause = self._clause(proc, "output")
+        out = None
+        out_raw = None
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            out_raw = output_clause.get("out_raw")
+        elif isinstance(proc.options.get("out"), str):
+            out = normalize_dsname(proc.options["out"])
+            out_raw = proc.options["out"]
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(f"_clustered = _r.proc_varclus_fit(_df, {var_list!r}, {k})")
+        if out:
+            self._store_out(out_raw, out, "_clustered")
 
     def _gen_proc_lifetest(self, proc: A.ProcStep):
         """Kaplan-Meier survival curve estimation (statsmodels SurvfuncRight).

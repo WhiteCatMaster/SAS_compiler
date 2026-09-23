@@ -3565,6 +3565,103 @@ def proc_cluster_report(df: pd.DataFrame, cols: list, method: str = "average",
     return None
 
 
+def proc_varclus_fit(df: pd.DataFrame, cols: list, k: int = 2) -> pd.DataFrame:
+    """PROC VARCLUS: variable clustering. Real SAS VARCLUS clusters
+    *variables* rather than observations -- it groups the `VAR` columns
+    into clusters of mutually-correlated variables, the opposite axis
+    from PROC CLUSTER (which clusters observations/rows). We reuse
+    exactly the same scipy hierarchical-clustering machinery
+    proc_cluster_report already uses for rows, just transposed to run on
+    the VAR-by-VAR correlation-distance matrix instead of a row-by-row
+    distance matrix.
+
+    `cols` (SAS's `VAR` list) must name at least 2 variables -- with
+    fewer than 2 there is no pairwise correlation to cluster on; that
+    check happens at compile time in codegen (a clear CodegenError), not
+    here. Columns are coerced numeric and rows with any missing VAR
+    value are dropped before computing the pairwise Pearson correlation
+    matrix (`DataFrame.corr()`); distance is `1 - abs(correlation)`, so
+    perfectly (anti)correlated variables have distance 0 and uncorrelated
+    variables have distance 1 -- the sign of the correlation doesn't
+    matter for how "similar" two variables are taken to be, only its
+    magnitude. `scipy.cluster.hierarchy.linkage` (average linkage) is
+    run on that variable-by-variable distance matrix, then
+    `fcluster(..., t=k, criterion="maxclust")` cuts the dendrogram into
+    exactly `k` clusters, numbered 1-based like every other clustering
+    PROC here (FASTCLUS's `cluster` column, CLUSTER's `CL1`/`CL2`/...).
+
+    Scope cut (documented simplification): real SAS VARCLUS defaults to
+    an iterative, principal-component-based *divisive* algorithm that
+    automatically decides how many clusters to form via an
+    eigenvalue-greater-than-1 stopping rule when `MAXCLUSTERS=` is
+    omitted. That automatic stopping rule is not implemented here --
+    this is a fixed-`k` agglomerative approximation using correlation
+    distance, not real SAS VARCLUS's own divisive/eigenvalue algorithm.
+    `MAXCLUSTERS=` (`k`) defaults to 2 when omitted, matching
+    proc_fastclus_fit's own MAXCLUSTERS default, rather than attempting
+    to reproduce SAS's automatic cluster count.
+
+    Prints "The VARCLUS Procedure" and a cluster-assignment summary table
+    (one row per VAR variable, its assigned 1-based cluster number).
+    Returns a small DataFrame with one row per VAR variable and columns
+    `Variable`/`Cluster` -- our own naming choice for `OUTPUT OUT=`, not
+    an attempt to reproduce real SAS VARCLUS's own OUTSTAT=/OUTTREE=
+    dataset shapes, which are out of scope here."""
+    from scipy.cluster.hierarchy import linkage, fcluster
+    from scipy.spatial.distance import squareform
+
+    if len(cols) < 2:
+        raise RuntimeError("PROC VARCLUS: VAR must name at least 2 variables")
+
+    sub = df[cols].apply(pd.to_numeric, errors="coerce")
+    mask = sub.notna().all(axis=1)
+    clean = sub[mask]
+
+    if len(clean) < 2:
+        raise RuntimeError(
+            "PROC VARCLUS: at least 2 non-missing observations are "
+            f"required, found {len(clean)}"
+        )
+
+    if k > len(cols):
+        raise RuntimeError(
+            f"PROC VARCLUS: MAXCLUSTERS={k} exceeds the number of VAR "
+            f"variables ({len(cols)})"
+        )
+
+    corr = clean.corr().to_numpy()
+    dist = 1 - abs(corr)
+    # Guard against floating-point asymmetry/nonzero diagonal before
+    # squareform (which requires an exactly symmetric, zero-diagonal
+    # matrix) -- corr()'s diagonal is 1.0 exactly and it's already
+    # symmetric in practice, but this keeps squareform from raising on
+    # tiny floating-point noise.
+    dist = (dist + dist.T) / 2
+    for i in range(len(cols)):
+        dist[i, i] = 0.0
+
+    if len(cols) == 2:
+        # squareform needs at least 3 points for a nontrivial condensed
+        # form; with exactly 2 variables there's only one pairwise
+        # distance and only one possible 2-cluster split, so build the
+        # linkage matrix directly instead.
+        Z = np.array([[0.0, 1.0, dist[0, 1], 2.0]])
+    else:
+        Z = linkage(squareform(dist), method="average")
+
+    labels = fcluster(Z, t=k, criterion="maxclust")
+
+    print("The VARCLUS Procedure")
+    print(f"Number of Clusters: {k}")
+    print()
+    summary = pd.DataFrame({"Variable": cols, "Cluster": labels})
+    print("Cluster Summary")
+    print(summary.to_string(index=False))
+    print()
+
+    return summary
+
+
 def _lifetest_median_survival(summary: pd.DataFrame) -> str:
     """Median survival time from a SurvfuncRight `.summary()` table: the
     first Time at which the KM curve's survival probability drops to <=
