@@ -179,6 +179,7 @@ class CodeGen:
         self.sgplot_counter = 0  # for default OUT= filenames (sgplot_1.png, ...)
         self.shewhart_counter = 0  # for default OUT= filenames (shewhart_1.png, ...)
         self.cusum_counter = 0  # for default OUT= filenames (cusum_1.png, ...)
+        self.anom_counter = 0  # for default OUT= filenames (anom_1.png, ...)
         self.loop_stack: list = []
         self.fcmp_functions: set = set()  # PROC FCMP function names, callable by name
         self.fcmp_char_functions: set = set()  # ...and which of those return character
@@ -1432,6 +1433,8 @@ class CodeGen:
             self._gen_proc_hpbin(proc)
         elif name == "factex":
             self._gen_proc_factex(proc)
+        elif name == "anom":
+            self._gen_proc_anom(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -3499,6 +3502,54 @@ class CodeGen:
         self.w(f"_fmm_out = _r.proc_fmm_fit(_df, {var_list!r}, {k!r})")
         if out:
             self._store_out(out_raw, out, "_fmm_out")
+
+    def _gen_proc_anom(self, proc: A.ProcStep):
+        """PROC ANOM (Analysis of Means): a one-way `CLASS groupvar; VAR
+        var;` comparison -- both statements required, exactly one variable
+        each -- of each group's mean of VAR against the grand mean, using
+        Bonferroni-corrected t-based decision limits computed by
+        runtime.proc_anom_fit (see its docstring for the full rationale;
+        this is a documented conservative approximation to real SAS
+        ANOM's exact studentized-maximum-modulus-based decision limits).
+
+        An `ALPHA=` PROC-statement option sets the overall significance
+        level (default 0.05, matching real SAS ANOM's own default);
+        `alpha_adj = ALPHA / (2*k)` (the Bonferroni correction across the
+        k simultaneous group-mean comparisons) is computed at runtime,
+        inside proc_anom_fit, once k is known.
+
+        `OUT="path.png"` PROC-statement option (same convention PROC
+        SGPLOT already uses) names the output chart file; omitted, it
+        defaults to an auto-numbered `anom_N.png`, mirroring SGPLOT's own
+        `sgplot_N.png` default-filename convention.
+
+        Only this single CLASS/single VAR one-way means comparison is
+        supported -- real SAS ANOM's other chart types (e.g. for
+        proportions/counts) are out of scope."""
+        dsname = self._resolve_ds(proc)
+        class_clause = self._clause(proc, "class")
+        if not class_clause or len(class_clause) != 1:
+            raise CodegenError(
+                "PROC ANOM requires a CLASS statement with exactly one variable"
+            )
+        class_var = class_clause[0][0]
+        var_clause = self._clause(proc, "var")
+        if not var_clause or len(var_clause) != 1:
+            raise CodegenError(
+                "PROC ANOM requires a VAR statement with exactly one variable"
+            )
+        y = var_clause[0][0]
+        alpha = float(proc.options.get("alpha", 0.05))
+        self.anom_counter += 1
+        out_path = proc.options.get("out")
+        if not isinstance(out_path, str):
+            out_path = f"anom_{self.anom_counter}.png"
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_r.proc_anom_fit(_df, {y!r}, {class_var!r}, alpha={alpha!r}, "
+            f"out_path={out_path!r})"
+        )
 
     def _gen_proc_hpsplit(self, proc: A.ProcStep):
         """PROC HPSPLIT (decision tree classification via scikit-learn's
