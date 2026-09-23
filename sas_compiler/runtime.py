@@ -1756,6 +1756,84 @@ def proc_freq_chisq_oneway(df: pd.DataFrame, var: str):
     return None
 
 
+def _survey_ratio_stderr(weights, indicator) -> tuple:
+    """Weighted ratio estimate Rhat = sum(w*indicator)/sum(w) and its
+    standard error, under the same simplified simple-random-sample-with-
+    replacement (SRSWR) Taylor-linearization approximation used elsewhere
+    in this compiler for a WEIGHT-statement standard error: every row is
+    treated as one independent SRSWR draw carrying its own weight, and
+    the usual ratio-estimator variance formula is applied (Cochran's
+    linearization of a ratio of two sample totals). This ignores the
+    finite-population correction and any stratification/clustering --
+    real PROC SURVEYFREQ instead uses a design-based Taylor-series
+    linearization driven by STRATA/CLUSTER/VARMETHOD=, none of which is
+    implemented here."""
+    n = len(weights)
+    total_w = float(weights.sum())
+    if n == 0 or total_w == 0:
+        return (float("nan"), float("nan"))
+    r = float((weights * indicator).sum()) / total_w
+    if n < 2:
+        return (r, float("nan"))
+    wbar = total_w / n
+    z = weights * (indicator - r)
+    s2 = float((z ** 2).sum()) / (n - 1)
+    var = s2 / (n * wbar ** 2) if wbar != 0 else float("nan")
+    return (r, var ** 0.5 if var >= 0 else float("nan"))
+
+
+# ---------------- PROC SURVEYFREQ ----------------
+def proc_surveyfreq_report(df: pd.DataFrame, var: str, weight_var: str | None = None) -> pd.DataFrame:
+    """Print a PROC SURVEYFREQ-style one-way weighted frequency table and
+    return a DataFrame (one row per category: var, Frequency, Percent,
+    StdErr) for OUTPUT OUT= to store.
+
+    Scope: only a plain WEIGHT statement is supported (no STRATA/CLUSTER
+    design information, no VARMETHOD=); WEIGHT omitted is treated as
+    weight 1 for every row (an unweighted analysis, the same convention
+    used elsewhere in this compiler for an optional WEIGHT statement).
+    For each category of `var`, the weighted frequency is the sum of
+    weights among rows in that category, Percent is that weighted
+    frequency divided by the total weight (times 100), and the standard
+    error of Percent is computed via `_survey_ratio_stderr` -- a
+    simplified SRS-with-replacement linearization approximation, not
+    real SURVEYFREQ's own Taylor-series variance estimator. Rows with a
+    missing `var` or missing/non-numeric weight are excluded, matching
+    real SURVEYFREQ's default handling of missing values."""
+    sub = df[[var]].copy()
+    if weight_var:
+        sub["_weight_"] = pd.to_numeric(df[weight_var], errors="coerce")
+    else:
+        sub["_weight_"] = 1.0
+    sub = sub.dropna(subset=[var, "_weight_"])
+
+    weights = sub["_weight_"].to_numpy(dtype=float)
+    n = len(sub)
+
+    print("The SURVEYFREQ Procedure")
+    print()
+    header = f"{str(var):<20}{'Frequency':>15}{'Percent':>12}{'Std Err':>12}"
+    print(header)
+    print("-" * len(header))
+
+    rows = []
+    if n == 0:
+        print("WARNING: no non-missing observations; frequency table cannot be computed.")
+        print()
+        return pd.DataFrame(columns=[var, "Frequency", "Percent", "StdErr"])
+
+    for cat in sorted(sub[var].unique().tolist(), key=lambda v: (str(type(v)), v)):
+        indicator = (sub[var] == cat).to_numpy(dtype=float)
+        r, se_r = _survey_ratio_stderr(weights, indicator)
+        freq = r * float(weights.sum())
+        percent = r * 100.0
+        se_percent = se_r * 100.0 if se_r == se_r else float("nan")
+        print(f"{str(cat):<20}{freq:>15.4f}{percent:>12.4f}{se_percent:>12.4f}")
+        rows.append({var: cat, "Frequency": freq, "Percent": percent, "StdErr": se_percent})
+    print()
+    return pd.DataFrame(rows)
+
+
 def proc_anova_oneway_report(df: pd.DataFrame, y: str, group_var: str):
     """Print a PROC ANOVA-style one-way ANOVA report (Class Level
     Information, the classic Source/DF/SS/MS/F/Pr>F table, R-Square, Coeff
