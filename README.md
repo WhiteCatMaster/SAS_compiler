@@ -1151,14 +1151,50 @@ fraction — no automatic AICC-/GCV-based smoothing-parameter selection; no
 confidence bands / `CLM`/`CLI` interval output; and no `DEGREE=`
 local-polynomial-degree option — `lowess` always fits a local linear
 (degree 1) regression, matching real SAS LOESS's own default `DEGREE=1`
-but not exposing the `DEGREE=2` local-quadratic alternative).
+but not exposing the `DEGREE=2` local-quadratic alternative), and
+`FACTEX` (two-level factorial experimental design generation — like
+`SURVEYSELECT`, it has no `DATA=` input at all; it *generates* a dataset
+from scratch rather than reading one. `FACTORS f1 f2 ...;` (required)
+names two or more factor variables; `NLEV=2` — the only level count
+supported, real SAS FACTEX's arbitrary-level-count `NLEV=` is out of
+scope — may be given after a `/` on the `FACTORS` statement, or omitted
+entirely since 2 is also its default; any other `NLEV=` value is a
+compile error naming it. `SIZE DESIGN=n;` is optional; omitted (or `n`
+equal to `2**k` for `k` factors) requests the full factorial — every
+`+1`/`-1` combination across all factors, via
+`itertools.product([-1, 1], repeat=k)`, `2**k` runs. The only supported
+fractional design is the classic half-fraction (`n == 2**(k-1)`): the
+full factorial written in the first `k-1` factors, with the last
+factor's levels set to the elementwise product of all the others (e.g.
+for three factors A/B/C, the full `2**2` design in A and B with
+`C = A*B`) — the standard textbook Resolution-max half-fraction
+generator, not something specific to SAS. Any other requested `SIZE
+DESIGN=n` is a compile error naming both the requested size and what's
+supported, since it's a purely syntactic, data-independent mismatch.
+Prints "The FACTEX Procedure", the factor count, the number of design
+points, and the `+1`/`-1` coded design matrix itself; a half-fraction
+also prints "Half-fraction (generator: last factor = product of all
+others)" in place of a computed Resolution number — an explicit scope
+cut, since claiming a specific Resolution would require the full
+generalized aliasing-structure analysis real SAS FACTEX does, which
+isn't implemented. `OUTPUT OUT=ds;` returns the design as a dataset (one
+row per run, one `+1`/`-1` coded column per factor); like `NLIN`/`TTEST`/
+`ANOVA`, it's optional and `FACTEX` is print-only without it, though in
+practice it's needed for the generated design to be usable anywhere else
+in the compiled program. Scope cuts: only two-level (`NLEV=2`) designs;
+only the full factorial or the single half-fraction are supported — real
+SAS FACTEX's much richer fractional-factorial catalog (quarter-fractions,
+arbitrary confounding schemes, Plackett-Burman designs, `BLOCKS=`,
+`CONFOUND=`, `ALIASING`/`EXAMINE` statements for design diagnostics) is
+out of scope; and coded `+1`/`-1` levels only — no `EXAMINE` statement to
+map coded levels back to actual factor values).
 `MODEL y = x1 x2
 ...;` is the shared syntax for `REG`, `LOGISTIC`, `GLM`, `ANOVA`,
 `GENMOD`, `ROBUSTREG`, `QUANTREG`, `COUNTREG`, `MIXED`, `PLS`,
 `GLMSELECT`, `RSREG`, `HPSPLIT`, `HPNEURAL`, and `LOESS` (scoped to a
 single predictor for `LOESS` only; `NLIN`
 uses its own `MODEL y = <expr>;` shape, described above, not this shared
-one), and
+one; `FACTEX` uses neither, described above), and
 `KDE` (univariate kernel density estimation via scipy's `gaussian_kde` —
 `VAR var;` names exactly one numeric variable; real SAS KDE's `BIVAR`
 statement for two-variable joint density estimation is out of scope
@@ -1406,7 +1442,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `QUANTREG`/`HPSPLIT`/`HPFOREST`/`MDS`/`COUNTREG`/`VARCLUS`/`KDE`/
   `SURVEYMEANS`/`CORRESP`/`MULTTEST`/`POWER`/`GLMSELECT`/`SHEWHART`/
   `RSREG`/`MODECLUS`/`RELIABILITY`/`MIANALYZE`/`FMM`/`CAPABILITY`/`LOESS`/
-  `VARCOMP`/`HPNEURAL`/`CUSUM`/`HPBIN` raise a clear
+  `VARCOMP`/`HPNEURAL`/`CUSUM`/`HPBIN`/`FACTEX` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),
