@@ -1386,6 +1386,8 @@ class CodeGen:
             self._gen_proc_surveyfreq(proc)
         elif name == "multtest":
             self._gen_proc_multtest(proc)
+        elif name == "power":
+            self._gen_proc_power(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -3416,6 +3418,127 @@ class CodeGen:
             f"_r.proc_nlin_fit(_df, {y_name!r}, {parm_names!r}, {start_values!r}, "
             f"{x_names!r}, _nlin_model)"
         )
+
+    # ---- PROC POWER ----
+    _POWER_KV_RE = re.compile(r'([A-Za-z_]\w*)\s*=\s*([^\s;]+)')
+    _POWER_ALLOWED_OPTS = {
+        "twosamplemeans": {"meandiff", "stddev", "npergroup", "power", "alpha", "sides"},
+        "onesamplemeans": {"meandiff", "stddev", "ntotal", "power", "alpha", "sides"},
+    }
+
+    def _gen_proc_power(self, proc: A.ProcStep):
+        """PROC POWER: statistical power / sample-size analysis. Unlike
+        every other PROC here, POWER has no DATA= input at all -- it
+        takes a single analysis statement whose options are literal
+        numbers, with exactly one of them given as SAS's missing-value
+        `.` marking the quantity to solve for. Only `TWOSAMPLEMEANS`
+        (two-sample t-test, via runtime's proc_power_twosamplemeans/
+        statsmodels TTestIndPower) and `ONESAMPLEMEANS` (one-sample
+        t-test, via proc_power_onesamplemeans/TTestPower) are
+        implemented -- real SAS POWER's `ONESAMPLEFREQ`/`TWOSAMPLEFREQ`/
+        `PAIREDMEANS`/`ONEWAYANOVA`/`MULTREG`/`LOGISTIC`/survival-
+        analysis statements and its `PLOT` statement (power curves) are
+        all out of scope and raise a clear CodegenError naming the
+        unsupported statement. Only single scalar option values are
+        supported -- no parenthesized/multi-value option lists (real
+        SAS's mechanism for generating a power-curve grid).
+
+        The analysis statement (e.g. `TWOSAMPLEMEANS meandiff=5
+        stddev=10 npergroup=. power=0.8;`) isn't a keyword this parser's
+        PROC-statement clause loop recognizes, so it falls through to
+        the generic fallback in Parser.parse_proc_step and arrives here
+        as a single `(name, raw_text)` clause tuple, `raw_text` being
+        the untouched source text from the statement keyword through
+        (but not past) its terminating `;`. `OUT=` is read as a PROC
+        POWER *statement*-level option (`proc.options`), a deliberate
+        simplification vs. real SAS, which allows OUT= on the analysis
+        statement itself."""
+        if not proc.clauses:
+            raise CodegenError(
+                "PROC POWER requires an analysis statement -- TWOSAMPLEMEANS or "
+                "ONESAMPLEMEANS (the only ones supported here)"
+            )
+        analysis, raw = proc.clauses[0]
+        if analysis not in self._POWER_ALLOWED_OPTS:
+            raise CodegenError(
+                f"PROC POWER: {analysis.upper()} is not supported by this compiler "
+                f"-- only TWOSAMPLEMEANS and ONESAMPLEMEANS are implemented"
+            )
+        if "(" in raw or ")" in raw:
+            raise CodegenError(
+                f"PROC POWER {analysis.upper()}: parenthesized/list-valued options "
+                f"(e.g. GROUPMEANS=(10 12), or several values for one option to "
+                f"produce a power-curve table) are not supported here -- only a "
+                f"single scalar value per option is"
+            )
+        kv = {k.lower(): v.rstrip(";") for k, v in self._POWER_KV_RE.findall(raw)}
+
+        allowed = self._POWER_ALLOWED_OPTS[analysis]
+        unknown = sorted(set(kv) - allowed)
+        if unknown:
+            raise CodegenError(
+                f"PROC POWER {analysis.upper()}: unsupported option(s) "
+                f"{', '.join(u.upper() + '=' for u in unknown)} -- supported "
+                f"options are {', '.join(sorted(a.upper() + '=' for a in allowed))}"
+            )
+
+        def _num(key: str, required: bool = True, default: float | None = None) -> float | None:
+            if key not in kv:
+                if required:
+                    raise CodegenError(f"PROC POWER {analysis.upper()} requires {key.upper()}=")
+                return default
+            raw_v = kv[key]
+            if raw_v == ".":
+                raise CodegenError(
+                    f"PROC POWER {analysis.upper()}: {key.upper()}= cannot be given "
+                    f"as '.' (missing) -- only the solved-for quantity may be '.'"
+                )
+            try:
+                return float(raw_v)
+            except ValueError:
+                raise CodegenError(
+                    f"PROC POWER {analysis.upper()}: {key.upper()}={raw_v!r} is not numeric"
+                )
+
+        meandiff = _num("meandiff")
+        stddev = _num("stddev")
+        alpha = _num("alpha", required=False, default=0.05)
+        sides_f = _num("sides", required=False, default=2.0)
+        sides = int(sides_f)
+        if sides not in (1, 2):
+            raise CodegenError(
+                f"PROC POWER {analysis.upper()}: SIDES= must be 1 or 2, got {sides_f!r}"
+            )
+
+        solve_key = "npergroup" if analysis == "twosamplemeans" else "ntotal"
+        if solve_key not in kv or "power" not in kv:
+            raise CodegenError(
+                f"PROC POWER {analysis.upper()} requires both {solve_key.upper()}= "
+                f"and POWER=, with exactly one of them given as '.' to solve for"
+            )
+        n_raw = kv[solve_key]
+        power_raw = kv["power"]
+        n_missing = n_raw == "."
+        power_missing = power_raw == "."
+        if n_missing == power_missing:
+            raise CodegenError(
+                f"PROC POWER {analysis.upper()}: exactly one of {solve_key.upper()}= "
+                f"or POWER= must be '.' (the quantity to solve for) and the other a "
+                f"number -- got {'both' if n_missing else 'neither'} as '.'"
+            )
+        n_val = None if n_missing else float(n_raw)
+        power_val = None if power_missing else float(power_raw)
+
+        fn = "proc_power_twosamplemeans" if analysis == "twosamplemeans" else "proc_power_onesamplemeans"
+        self.w(
+            f"_power_result = _r.{fn}(meandiff={meandiff!r}, stddev={stddev!r}, "
+            f"alpha={alpha!r}, sides={sides!r}, {solve_key}={n_val!r}, power={power_val!r})"
+        )
+        out_raw = proc.options.get("out")
+        if isinstance(out_raw, str):
+            out = normalize_dsname(out_raw)
+            self.w("_power_df = pd.DataFrame([_power_result])")
+            self._store_out(out_raw, out, "_power_df")
 
     # ---- PROC REPORT ----
     _REPORT_STAT_WORDS = {"sum", "mean", "n", "min", "max", "std", "median"}

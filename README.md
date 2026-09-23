@@ -755,7 +755,34 @@ per (variable, test) pair, with columns `_VAR_`, `_TEST_` (1-based
 position within its own `VAR` column), `raw_p`, and one column per
 requested method (`bonferroni`/`holm`/`fdr`) — this compiler's own OUT=
 column layout, not an attempt to reproduce real SAS MULTTEST's own OUT=
-dataset columns).
+dataset columns), and `POWER` (statistical power / sample-size analysis, with no `DATA=`
+input at all -- it takes a single analysis statement whose options are
+literal numbers, exactly one of which is given as SAS's own missing-value
+`.` marking the quantity to solve for. Only two of real SAS POWER's
+dozen-plus analysis statements are implemented: `TWOSAMPLEMEANS` (two-
+sample t-test power/sample-size via `statsmodels.stats.power.TTestIndPower`
+-- `MEANDIFF=`, `STDDEV=`, `NPERGROUP=`, `POWER=`, optional `ALPHA=`
+(default 0.05) and `SIDES=` (1 or 2, default 2), with exactly one of
+`NPERGROUP=`/`POWER=` given as `.`) and `ONESAMPLEMEANS` (one-sample
+t-test power/sample-size via `statsmodels.stats.power.TTestPower`, same
+option shape with `NTOTAL=` in place of `NPERGROUP=`; `MEANDIFF=` here is
+the difference between the hypothesized mean and the null value -- real
+SAS's own ONESAMPLEMEANS instead accepts a `MEAN=`/`NULLMEAN=` pair, not
+supported here). `SIDES=1`/`SIDES=2` map to a one-sided
+(`alternative='larger'`) vs. two-sided t-test. Solving for a sample size
+rounds up to the next whole subject, matching real SAS's own rounding.
+Prints "The POWER Procedure" naming which analysis ran and a small table
+of every given input plus the solved value; `OUT=` (read as a PROC POWER
+*statement*-level option here, unlike real SAS which allows it on the
+analysis statement itself) writes a one-row dataset with the same inputs
+and solved value as columns. Scope cuts: only `TWOSAMPLEMEANS`/
+`ONESAMPLEMEANS` are implemented -- real SAS POWER's `ONESAMPLEFREQ`/
+`TWOSAMPLEFREQ`/`PAIREDMEANS`/`ONEWAYANOVA`/`MULTREG`/`LOGISTIC`/survival-
+analysis statements all raise a clear compile error naming the
+unsupported statement; no `PLOT` statement (power curves); no
+multiple-scenario grids -- real POWER lets several of an option's values
+be given at once to produce a power-curve table, only single scalar
+values per option are supported here).
 `MODEL y = x1 x2
 ...;` is the shared syntax for `REG`, `LOGISTIC`, `GLM`, `ANOVA`,
 `GENMOD`, `ROBUSTREG`, `QUANTREG`, `COUNTREG`, `MIXED`, `PLS`, and `HPSPLIT` (`NLIN`
@@ -946,8 +973,8 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
   `TIMESERIES`/`ESM`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`HPFOREST`/
-  `MDS`/`COUNTREG`/`VARCLUS`/`KDE`/`SURVEYMEANS`/`CORRESP`/`MULTTEST` raise a clear
-  `NotImplementedError` naming the missing PROC, rather than silently
+  `MDS`/`COUNTREG`/`VARCLUS`/`KDE`/`SURVEYMEANS`/`CORRESP`/`MULTTEST`/`POWER`
+  raise a clear `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),
   `CRITERION=` (a numeric fuzzy-equality tolerance), and `TRANSFORM`

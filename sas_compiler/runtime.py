@@ -4621,6 +4621,122 @@ def proc_nlin_fit(df: pd.DataFrame, y_name: str, parm_names: list, start_values:
     return None
 
 
+# ---------------- PROC POWER ----------------
+def proc_power_twosamplemeans(meandiff: float, stddev: float, alpha: float = 0.05,
+                                sides: int = 2, npergroup: float | None = None,
+                                power: float | None = None) -> dict:
+    """PROC POWER TWOSAMPLEMEANS: two-sample (independent groups, equal N
+    per group) t-test power/sample-size analysis, via
+    statsmodels.stats.power.TTestIndPower. Effect size is Cohen's d =
+    |MEANDIFF| / STDDEV. Exactly one of `npergroup`/`power` is None
+    (CodeGen._gen_proc_power translates SAS's `.` missing-value marker
+    to None) marking the quantity to solve for; the other supplies it.
+    `sides` (1 or 2, real SAS's own default) maps to a one-sided
+    (`alternative='larger'`) or two-sided t-test. Solving for N rounds
+    up to the next whole subject per group (`math.ceil`), matching real
+    SAS's own sample-size rounding convention. Prints "The POWER
+    Procedure" report and returns a one-row dict of every input plus
+    the solved value (used by CodeGen to build an OUT= dataset when
+    requested)."""
+    if (npergroup is None) == (power is None):
+        raise ValueError(
+            "proc_power_twosamplemeans: exactly one of npergroup/power must be None "
+            "(the quantity to solve for)"
+        )
+    import math
+    from statsmodels.stats.power import TTestIndPower
+
+    alternative = "larger" if sides == 1 else "two-sided"
+    effect_size = abs(meandiff) / stddev
+    engine = TTestIndPower()
+    if power is None:
+        power = float(engine.power(
+            effect_size=effect_size, nobs1=npergroup, alpha=alpha,
+            ratio=1.0, alternative=alternative,
+        ))
+        solved_for = "Power"
+        npergroup = int(round(npergroup))
+    else:
+        raw_n = engine.solve_power(
+            effect_size=effect_size, power=power, alpha=alpha,
+            ratio=1.0, alternative=alternative,
+        )
+        npergroup = int(math.ceil(raw_n))
+        solved_for = "N per Group"
+
+    print("The POWER Procedure")
+    print()
+    print("Two-Sample t-Test for Mean Difference")
+    print(f"(Solving for {solved_for})")
+    print()
+    print(f"{'Alpha':<20}{alpha:>12}")
+    print(f"{'Mean Difference':<20}{meandiff:>12}")
+    print(f"{'Std Deviation':<20}{stddev:>12}")
+    print(f"{'Sides':<20}{sides:>12}")
+    print(f"{'N per Group':<20}{npergroup:>12}")
+    print(f"{'Power':<20}{power:>12.4f}")
+    print()
+    return {
+        "Alpha": alpha, "MeanDiff": meandiff, "StdDev": stddev,
+        "Sides": sides, "NPerGroup": npergroup, "Power": power,
+    }
+
+
+def proc_power_onesamplemeans(meandiff: float, stddev: float, alpha: float = 0.05,
+                                sides: int = 2, ntotal: float | None = None,
+                                power: float | None = None) -> dict:
+    """PROC POWER ONESAMPLEMEANS: one-sample t-test power/sample-size
+    analysis, via statsmodels.stats.power.TTestPower. `meandiff` here is
+    the difference between the hypothesized mean and the null value
+    (real SAS's own ONESAMPLEMEANS instead accepts a MEAN=/NULLMEAN=
+    pair; only the single combined MEANDIFF= effect is supported here,
+    a documented scope cut). Otherwise mirrors
+    proc_power_twosamplemeans (see there for the SIDES=/rounding
+    conventions) using nobs= (total N, no groups) in place of nobs1=."""
+    if (ntotal is None) == (power is None):
+        raise ValueError(
+            "proc_power_onesamplemeans: exactly one of ntotal/power must be None "
+            "(the quantity to solve for)"
+        )
+    import math
+    from statsmodels.stats.power import TTestPower
+
+    alternative = "larger" if sides == 1 else "two-sided"
+    effect_size = abs(meandiff) / stddev
+    engine = TTestPower()
+    if power is None:
+        power = float(engine.power(
+            effect_size=effect_size, nobs=ntotal, alpha=alpha,
+            alternative=alternative,
+        ))
+        solved_for = "Power"
+        ntotal = int(round(ntotal))
+    else:
+        raw_n = engine.solve_power(
+            effect_size=effect_size, power=power, alpha=alpha,
+            alternative=alternative,
+        )
+        ntotal = int(math.ceil(raw_n))
+        solved_for = "N Total"
+
+    print("The POWER Procedure")
+    print()
+    print("One-Sample t-Test for Mean")
+    print(f"(Solving for {solved_for})")
+    print()
+    print(f"{'Alpha':<20}{alpha:>12}")
+    print(f"{'Mean Difference':<20}{meandiff:>12}")
+    print(f"{'Std Deviation':<20}{stddev:>12}")
+    print(f"{'Sides':<20}{sides:>12}")
+    print(f"{'N Total':<20}{ntotal:>12}")
+    print(f"{'Power':<20}{power:>12.4f}")
+    print()
+    return {
+        "Alpha": alpha, "MeanDiff": meandiff, "StdDev": stddev,
+        "Sides": sides, "NTotal": ntotal, "Power": power,
+    }
+
+
 # ---------------- PROC SGPLOT ----------------
 def proc_sgplot_render(df: pd.DataFrame, plots: list, out_path: str, title: str | None = None):
     """Render one or more overlaid SGPLOT-style plot statements onto a
