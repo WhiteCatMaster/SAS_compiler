@@ -524,7 +524,37 @@ expression is treated as an x-variable pulled from the data. Fits via
 (estimate + approximate standard error) plus a residual-sum-of-squares/
 R-square summary line. Scope cut: no `OUTPUT OUT=` (real NLIN's OUTPUT
 statement has many derivative-/confidence-interval-related keywords out
-of scope here) — `NLIN` is print-only, like `TTEST`/`ANOVA`/`CLUSTER`).
+of scope here) — `NLIN` is print-only, like `TTEST`/`ANOVA`/`CLUSTER`),
+and `MULTTEST` (multiple-testing p-value adjustment via statsmodels
+`multipletests` — a large scope cut from real SAS MULTTEST, whose
+primary design *computes* raw p-values itself from a `TEST`/`CLASS`
+design via permutation/bootstrap resampling, bump-hunting, bio-assay-
+specific tests, and the like; none of that is implemented. Instead this
+implements MULTTEST's own other common practical use in real SAS:
+adjusting raw p-values that were already computed elsewhere. `PDATA=`
+(real SAS MULTTEST's own option name for a p-value input dataset) and
+this compiler's usual `DATA=` are accepted as synonyms — whichever is
+given resolves the input dataset the normal `DATA=`/last-dataset way.
+`VAR var1 var2 ...;` is required and names one or more numeric columns
+of raw p-values; each named column is treated as its own independent
+family of tests (its non-missing values, in row order, are that
+family's raw p-values), adjusted and reported in its own "Variable:"
+section — real SAS MULTTEST likewise treats each `VAR` p-value variable
+separately. Bare PROC-statement option keywords `BONFERRONI`, `HOLM`,
+and `FDR` (matching real SAS MULTTEST's own option names, where `FDR`
+is Benjamini-Hochberg) select which adjustment method(s) — via
+statsmodels' `multipletests` with `method="bonferroni"`/`"holm"`/
+`"fdr_bh"` respectively — to compute and print; giving none reports all
+three. Scope cut: Hochberg, the Sidak variants, and permutation-based
+adjustment (real SAS MULTTEST's other methods) are not implemented.
+Prints "The MULTTEST Procedure" with a Raw p-value column plus one
+column per requested method for each `VAR` variable's section; an
+optional `OUT=` dataset holds the same information long-form — one row
+per (variable, test) pair, with columns `_VAR_`, `_TEST_` (1-based
+position within its own `VAR` column), `raw_p`, and one column per
+requested method (`bonferroni`/`holm`/`fdr`) — this compiler's own OUT=
+column layout, not an attempt to reproduce real SAS MULTTEST's own OUT=
+dataset columns).
 `MODEL y = x1 x2
 ...;` is the shared syntax for `REG`, `LOGISTIC`, `GLM`, `ANOVA`,
 `GENMOD`, `ROBUSTREG`, `QUANTREG`, `MIXED`, `PLS`, and `HPSPLIT` (`NLIN`
@@ -697,7 +727,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `CORR`/`REG`/`LOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
-  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT` raise a clear
+  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`MULTTEST` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),

@@ -1364,6 +1364,8 @@ class CodeGen:
             self._gen_proc_nlin(proc)
         elif name == "cancorr":
             self._gen_proc_cancorr(proc)
+        elif name == "multtest":
+            self._gen_proc_multtest(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -2095,6 +2097,52 @@ class CodeGen:
             f"_r.proc_ttest_report(_df, {var_names!r}, {class_var!r}, "
             f"{paired_pairs!r}, h0={h0!r})"
         )
+
+    def _gen_proc_multtest(self, proc: A.ProcStep):
+        """Multiple-testing p-value adjustment (Bonferroni/Holm/FDR-BH via
+        statsmodels `multipletests`) -- a large scope cut from real SAS
+        MULTTEST, which also *computes* raw p-values itself (permutation/
+        bootstrap tests against a TEST/CLASS design, bump-hunting,
+        bio-assay-specific tests, ...); none of that is implemented here.
+        This only adjusts pre-computed raw p-values already sitting in a
+        dataset column, named via VAR -- real SAS MULTTEST's own most
+        common practical use (feeding it p-values computed elsewhere).
+
+        Real SAS MULTTEST's raw-p-value-input option is PDATA= (DATA= is
+        for the raw-data/TEST-statement mode, which isn't supported here);
+        both PDATA= and this compiler's usual DATA= are accepted as
+        synonyms, resolved the normal DATA=/last-dataset way once either
+        one is normalized into `data` above.
+        """
+        if "data" not in proc.options and isinstance(proc.options.get("pdata"), str):
+            proc.options["data"] = proc.options["pdata"]
+        dsname = self._resolve_ds(proc)
+        var_clause = self._clause(proc, "var")
+        if not var_clause:
+            raise CodegenError(
+                "PROC MULTTEST requires a VAR statement naming the raw "
+                "p-value column(s) to adjust"
+            )
+        var_names = [n for n, _ in var_clause]
+        methods = []
+        if proc.options.get("bonferroni"):
+            methods.append("bonferroni")
+        if proc.options.get("holm"):
+            methods.append("holm")
+        if proc.options.get("fdr"):
+            methods.append("fdr")
+        if not methods:
+            # Real SAS MULTTEST requires at least one method keyword and
+            # prints nothing without one; here, no method keyword given
+            # means "report all three implemented methods" instead.
+            methods = ["bonferroni", "holm", "fdr"]
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(f"_multtest_out = _r.proc_multtest_report(_df, {var_names!r}, {methods!r})")
+        out_raw = proc.options.get("out")
+        if isinstance(out_raw, str):
+            out = normalize_dsname(out_raw)
+            self._store_out(out_raw, out, "_multtest_out")
 
     def _gen_proc_anova(self, proc: A.ProcStep):
         """One-way ANOVA (exactly one CLASS variable and a MODEL statement
