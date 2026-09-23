@@ -2617,6 +2617,74 @@ def proc_countreg_fit(df: pd.DataFrame, y: str, xs: list, dist: str = "poisson",
     return result
 
 
+def proc_loess_fit(df: pd.DataFrame, y: str, x: str, smooth: float | None = None,
+                    out_stats: dict | None = None):
+    """Local regression smoothing (LOESS) via statsmodels'
+    smoothers_lowess.lowess -- scoped to a single numeric predictor `x`
+    (real SAS LOESS also supports multivariate local regression via
+    multiple MODEL predictors, which is out of scope here; see
+    codegen._gen_proc_loess for the compile-time single-predictor check).
+
+    `smooth` is SAS LOESS's own SMOOTH= option (the local
+    smoothing-window fraction), mapped directly onto lowess's own `frac`
+    parameter. None (SMOOTH= omitted) defaults to 0.3, statsmodels' own
+    lowess default -- real SAS LOESS instead defaults to an automatic
+    AICC-/GCV-selected smoothing parameter, which is out of scope here.
+    No DEGREE= option either: lowess always fits a local linear
+    (degree 1) regression, matching real SAS LOESS's own default
+    DEGREE=1 but not exposing its DEGREE=2 local-quadratic alternative.
+
+    Fits with return_sorted=False so the fitted values come back aligned
+    to the original row order, matching how every other PROC's
+    OUTPUT OUT= P= column lines up with the input rows.
+
+    Prints "The LOESS Procedure", the smoothing parameter used, and an
+    R-Square-style fit-quality summary -- sklearn.metrics.r2_score of the
+    fitted (smoothed) values against the actual y values, in the spirit
+    of how PROC PLS/GLMSELECT report their own R-Square this way. This is
+    this compiler's own simple fit-quality summary, not an attempt to
+    reproduce real SAS LOESS's own richer ANOVA-style lack-of-fit table.
+    No confidence bands / CLM/CLI interval output either.
+
+    Returns the input rows (missing y/x values dropped) augmented with
+    predicted/residual columns per `out_stats` (e.g. {'p': ['pred'],
+    'r': ['resid']}) when OUTPUT OUT= was given, mirroring PROC REG's
+    OUTPUT OUT= shape -- note real SAS LOESS's own OUTPUT statement
+    doesn't have an R= keyword (its keywords are P=/L95=/U95=/etc.); R=
+    is supported here anyway as a straightforward y - fitted residual."""
+    from statsmodels.nonparametric.smoothers_lowess import lowess
+    from sklearn.metrics import r2_score
+
+    if smooth is None:
+        smooth = 0.3
+
+    sub = df[[y, x]].apply(pd.to_numeric, errors="coerce").dropna()
+    if len(sub) < 2:
+        raise RuntimeError(
+            f"PROC LOESS: too few complete observations ({len(sub)}) to fit a model"
+        )
+
+    fitted = lowess(endog=sub[y].to_numpy(), exog=sub[x].to_numpy(), frac=smooth,
+                     return_sorted=False)
+
+    r2 = r2_score(sub[y].to_numpy(), fitted)
+
+    print("The LOESS Procedure")
+    print()
+    print(f"Smoothing Parameter (SMOOTH=): {smooth}")
+    print(f"R-Square:                      {r2:.4f}")
+    print()
+
+    if not out_stats:
+        return None
+    result = df.loc[sub.index].copy()
+    for name in out_stats.get("p", []):
+        result[name] = fitted
+    for name in out_stats.get("r", []):
+        result[name] = sub[y].to_numpy() - fitted
+    return result
+
+
 def _build_class_design_matrix(df: pd.DataFrame, y: str, xs: list, class_vars: list | None):
     """Shared by PROC GLM and PROC LOGISTIC: build a design matrix where
     predictors named in `class_vars` are dummy-encoded (drop_first) as
