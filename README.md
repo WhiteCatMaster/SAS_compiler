@@ -529,7 +529,24 @@ of scope here) — `NLIN` is print-only, like `TTEST`/`ANOVA`/`CLUSTER`).
 ...;` is the shared syntax for `REG`, `LOGISTIC`, `GLM`, `ANOVA`,
 `GENMOD`, `ROBUSTREG`, `QUANTREG`, `MIXED`, `PLS`, and `HPSPLIT` (`NLIN`
 uses its own `MODEL y = <expr>;` shape, described above, not this shared
-one).
+one), and
+`KDE` (univariate kernel density estimation via scipy's `gaussian_kde` —
+`VAR var;` names exactly one numeric variable; real SAS KDE's `BIVAR`
+statement for two-variable joint density estimation is out of scope
+here, so a VAR statement naming anything other than exactly one variable
+raises a clear compile error. Bandwidth uses scipy's own default
+(Scott's rule) only — real SAS KDE's `METHOD=`/`BWM=`/`SJPI`
+bandwidth-tuning options are not implemented, there are no tuning knobs
+here. The fitted density is evaluated over an evenly spaced 401-point
+grid spanning the variable's observed min..max, matching roughly real
+SAS KDE's own default `GRIDSIZE=401`. Prints "The KDE Procedure" with a
+short summary — N observations used, the bandwidth scipy chose, and the
+min/max/mean of the fitted density grid — rather than dumping all 401
+rows to the console; the full `Value`/`Density` grid (this compiler's own
+column names) is available via a PROC-statement `OUT=result` option,
+real SAS KDE's own `OUT=` option shape — unlike `PRINCOMP`/`PLS`, real
+KDE has no `OUTPUT OUT=` statement, so there's no dual form to support
+here).
 
 **Real databases:** `LIBNAME libref "path/to/file.db";` connects a
 libref to an actual SQLite database file, `LIBNAME libref
@@ -697,7 +714,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `CORR`/`REG`/`LOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
-  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT` raise a clear
+  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`KDE` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),
