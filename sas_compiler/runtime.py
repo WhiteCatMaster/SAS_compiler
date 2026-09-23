@@ -3415,6 +3415,194 @@ def proc_lifetest_km(df: pd.DataFrame, time_var: str, censor_var: str,
         print()
 
 
+# Single source of truth for PROC RELIABILITY's supported DISTRIBUTION=
+# values, shared between codegen's compile-time validation and
+# proc_reliability_fit's own runtime resolution -- mirrors GENMOD_DIST_NAMES
+# above.
+RELIABILITY_DIST_NAMES = frozenset({"weibull", "exponential", "lognormal"})
+
+
+def _reliability_nll(log_params: np.ndarray, dist: str, times: np.ndarray,
+                      observed_mask: np.ndarray) -> float:
+    """Right-censored negative log-likelihood for one of the three
+    supported distributions, parametrized in log-space (log_params ->
+    theta = exp(log_params)) so unconstrained scipy.optimize.minimize never
+    proposes an invalid (<=0) shape/scale. For each observed failure time
+    the contribution is the log-pdf (log f(t)); for each censored time it
+    is the log of the right-tail survival probability (log(1 - F(t)) =
+    logsf(t)) -- the standard right-censored MLE likelihood."""
+    from scipy import stats
+
+    if dist == "weibull":
+        c, scale = np.exp(log_params)
+        logpdf = stats.weibull_min.logpdf(times, c, scale=scale)
+        logsf = stats.weibull_min.logsf(times, c, scale=scale)
+    elif dist == "exponential":
+        scale = np.exp(log_params[0])
+        logpdf = stats.expon.logpdf(times, scale=scale)
+        logsf = stats.expon.logsf(times, scale=scale)
+    else:  # lognormal
+        s, scale = np.exp(log_params)
+        logpdf = stats.lognorm.logpdf(times, s, scale=scale)
+        logsf = stats.lognorm.logsf(times, s, scale=scale)
+
+    contrib = np.where(observed_mask, logpdf, logsf)
+    # A numerically-zero tail/density gives -inf here; clip to a large-but-
+    # finite penalty so BFGS's finite-difference gradient stays well-defined
+    # instead of hitting NaN.
+    contrib = np.clip(contrib, -1e10, None)
+    return -float(np.sum(contrib))
+
+
+def proc_reliability_fit(df: pd.DataFrame, time_var: str, censor_var: str | None,
+                          censor_value: float | None, dist: str = "weibull") -> None:
+    """PROC RELIABILITY: fit a parametric lifetime distribution -- WEIBULL
+    (default, matching real SAS RELIABILITY's own default), EXPONENTIAL, or
+    LOGNORMAL (see RELIABILITY_DIST_NAMES) -- to a time-to-event column by
+    maximum likelihood on the possibly right-censored data, via
+    scipy.optimize.minimize on the negative log-likelihood (_reliability_nll)
+    -- deliberately NOT scipy.stats.<dist>.fit, which has no support for
+    censored data. For each observed failure time the likelihood
+    contribution is the distribution's log-pdf; for each censored time it
+    is the log of the right-tail survival probability log(1 - F(t)) --
+    the standard right-censored MLE construction, not a SAS-specific
+    invention.
+
+    `censor_var`/`censor_value` come from an optional
+    `CENSOR(censorvalue)=censorvar;` statement: `censor_var` names the
+    censoring-status column and `censor_value` is the single value of it
+    meaning "censored" (every other observed value means the failure time
+    was actually observed) -- the identical one-CENSOR-value simplification
+    PROC LIFETEST's `TIME timevar*censorvar(censorvalue);` and PROC PHREG's
+    `MODEL timevar*censorvar(censorvalue) = ...;` already document in this
+    codebase. When `censor_var` is None (no CENSOR statement was given),
+    every observation is treated as an observed failure time.
+
+    Distribution parameterization (matching scipy.stats exactly, location
+    fixed at 0 throughout -- no 3-parameter/threshold variants):
+      - weibull:     scipy.stats.weibull_min, params (shape c, scale)
+      - exponential: scipy.stats.expon, params (scale) -- scale IS the mean
+      - lognormal:   scipy.stats.lognorm, params (shape s, scale)
+
+    Optimization runs in log-parameter space (log_theta, theta =
+    exp(log_theta)) so unconstrained BFGS never proposes a <=0 shape/scale.
+    Approximate standard errors come from BFGS's own `hess_inv` (its
+    running estimate of the inverse Hessian of the *log-space* negative
+    log-likelihood at the optimum) via the delta method: for
+    theta = exp(log_theta), Var(theta) ~= theta^2 * Var(log_theta), so
+    SE(theta) ~= theta * sqrt(hess_inv[i, i]). This is an approximation --
+    BFGS's hess_inv is itself only an estimate accumulated along the
+    optimization path, not a numerically-differentiated Hessian at the
+    optimum -- documented here and in README.md as a scope cut from a
+    fully rigorous asymptotic variance calculation; if hess_inv is missing
+    or its diagonal isn't usable, standard errors are simply omitted from
+    the printed table rather than reporting something misleading.
+
+    Prints a "The RELIABILITY Procedure" header naming the distribution, an
+    observation/event/censored count line, a Parameter/Estimate[/Std Error]
+    table, and the fitted distribution's mean life and median life (the
+    50th percentile, i.e. the time at which reliability = 0.5). No
+    OUTPUT OUT= dataset -- see _gen_proc_reliability's docstring for why;
+    print-only, like PROC TTEST/ANOVA/CLUSTER/LIFETEST. Scope cuts: only
+    these three distributions (real SAS RELIABILITY also offers
+    LOGLOGISTIC/GAMMA/NORMAL/and more), only a single CENSOR() value (no
+    left- or interval-censoring), no PROBPLOT or goodness-of-fit test
+    statistics."""
+    from scipy import stats
+    from scipy.optimize import minimize
+
+    if dist not in RELIABILITY_DIST_NAMES:
+        raise ValueError(
+            f"PROC RELIABILITY: unsupported DISTRIBUTION={dist!r}; supported "
+            "distributions are WEIBULL, EXPONENTIAL, LOGNORMAL"
+        )
+
+    required = [time_var] + ([censor_var] if censor_var else [])
+    for col in required:
+        if col not in df.columns:
+            raise ValueError(f"PROC RELIABILITY: {col!r} is not a column in the input dataset")
+
+    sub = df.copy()
+    sub[time_var] = pd.to_numeric(sub[time_var], errors="coerce")
+    sub = sub.dropna(subset=required)
+    if sub.empty:
+        raise ValueError(
+            "PROC RELIABILITY: no non-missing observations remain after "
+            f"dropping missing {time_var}"
+            + (f"/{censor_var}" if censor_var else "")
+        )
+
+    times = sub[time_var].to_numpy(dtype=float)
+    if (times <= 0).any():
+        raise ValueError(
+            "PROC RELIABILITY: time values must be strictly positive -- "
+            "WEIBULL/EXPONENTIAL/LOGNORMAL are only defined for t > 0"
+        )
+
+    if censor_var:
+        observed_mask = (sub[censor_var] != censor_value).to_numpy()
+    else:
+        observed_mask = np.ones(len(sub), dtype=bool)
+
+    n = len(sub)
+    n_events = int(observed_mask.sum())
+    n_censored = n - n_events
+    if n_events == 0:
+        raise ValueError(
+            "PROC RELIABILITY: every observation is censored -- there is no "
+            "observed failure time to anchor a maximum-likelihood fit"
+        )
+
+    mean_t = float(times.mean())
+    if dist == "exponential":
+        param_names = ["Scale (Mean)"]
+        x0 = np.log(np.array([mean_t]))
+    else:
+        param_names = ["Shape", "Scale"]
+        x0 = np.log(np.array([1.0, mean_t]))
+
+    res = minimize(_reliability_nll, x0, args=(dist, times, observed_mask), method="BFGS")
+    params = np.exp(res.x)
+
+    se = None
+    hess_inv = getattr(res, "hess_inv", None)
+    if hess_inv is not None:
+        try:
+            diag = np.diag(np.asarray(hess_inv))
+            if diag.shape == params.shape and np.all(diag >= 0):
+                se = params * np.sqrt(diag)
+        except Exception:
+            se = None
+
+    if dist == "weibull":
+        c, scale = params
+        frozen = stats.weibull_min(c, scale=scale)
+    elif dist == "exponential":
+        frozen = stats.expon(scale=params[0])
+    else:
+        s, scale = params
+        frozen = stats.lognorm(s, scale=scale)
+
+    mean_life = float(frozen.mean())
+    median_life = float(frozen.median())
+
+    print("The RELIABILITY Procedure")
+    print()
+    print(f"Distribution: {dist.capitalize()}")
+    print(f"Total observations: {n}    Events: {n_events}    Censored: {n_censored}")
+    print()
+    print("Parameter Estimates")
+    for i, pname in enumerate(param_names):
+        if se is not None:
+            print(f"  {pname}: {params[i]:.6f}    Std Error: {se[i]:.6f}")
+        else:
+            print(f"  {pname}: {params[i]:.6f}")
+    print()
+    print(f"Estimated Mean Life: {mean_life:.6f}")
+    print(f"Estimated Median Life: {median_life:.6f}")
+    return None
+
+
 def proc_standardize(df: pd.DataFrame, var_names: list, target_mean: float = 0.0,
                       target_std: float = 1.0, replace: bool = False) -> pd.DataFrame:
     """PROC STANDARD: rescale each VAR column to a target mean/std

@@ -1635,6 +1635,28 @@ class Parser:
                     pairs.append((v1, v2))
                 clauses.append(("paired", pairs))
                 self.skip_to_semi()
+            elif ckw == "censor" and name == "reliability":
+                # CENSOR(censorvalue)=censorvar; -- names the single value of
+                # censorvar meaning "censored" (same one-value simplification
+                # LIFETEST's TIME timevar*censorvar(censorvalue) and PHREG's
+                # MODEL timevar*censorvar(censorvalue) = ...; already use,
+                # just spelled as its own statement here since RELIABILITY's
+                # VAR statement carries only the time variable).
+                self.advance()
+                censorvalue = 0.0
+                censorvar = ""
+                if self.peek().type == TokType.LPAREN:
+                    self.advance()
+                    if self.peek().type == TokType.NUMBER:
+                        censorvalue = float(self.advance().value)
+                    if self.peek().type == TokType.RPAREN:
+                        self.advance()
+                if self.peek().type == TokType.OP and self.peek().value == "=":
+                    self.advance()
+                if self.peek().type == TokType.IDENT:
+                    censorvar = self.advance().value.lower()
+                clauses.append(("censor", (censorvar, censorvalue)))
+                self.skip_to_semi()
             elif ckw == "time" and name == "lifetest":
                 # TIME timevar*censorvar(censorvalue);
                 self.advance()
