@@ -3480,6 +3480,183 @@ def proc_surveyselect(df: pd.DataFrame, n: int | None = None, samprate: float | 
     return result
 
 
+def _mi_fit_column_model(df: pd.DataFrame, var: str, predictors: list) -> dict:
+    """Fit one VAR column's imputation model (PROC MI): stochastic linear
+    regression on the other VAR columns when at least one is available,
+    else a fallback draw from the column's own observed mean/std (see
+    proc_mi_impute's docstring). Returns a dict describing the fitted
+    model plus the observed-value mean/std (used both by the mean/std
+    fallback itself and as a per-row fallback -- see below) -- fit once
+    here and reused, with independent noise draws, across every one of
+    the NIMPUTE= imputed copies."""
+    observed = df[var].notna()
+    obs_vals = df.loc[observed, var]
+    mean_fallback = float(obs_vals.mean()) if len(obs_vals) else 0.0
+    std_fallback = float(obs_vals.std(ddof=1)) if len(obs_vals) > 1 else 0.0
+
+    if not predictors:
+        return {"kind": "mean", "mean": mean_fallback, "std": std_fallback}
+
+    pred_df = df[predictors]
+    train_mask = observed & pred_df.notna().all(axis=1)
+    n_train = int(train_mask.sum())
+    # Need enough training rows for the residual-std estimate to have at
+    # least one degree of freedom (n_train - n_predictors - 1 >= 1).
+    if n_train < len(predictors) + 2:
+        return {"kind": "mean", "mean": mean_fallback, "std": std_fallback}
+
+    from sklearn.linear_model import LinearRegression
+
+    x_train = pred_df.loc[train_mask].to_numpy(dtype=float)
+    y_train = df.loc[train_mask, var].to_numpy(dtype=float)
+    model = LinearRegression()
+    model.fit(x_train, y_train)
+    resid = y_train - model.predict(x_train)
+    dof = n_train - len(predictors) - 1
+    resid_std = float(np.sqrt(np.sum(resid ** 2) / dof)) if dof > 0 else 0.0
+    return {
+        "kind": "regression",
+        "model": model,
+        "predictors": predictors,
+        "resid_std": resid_std,
+        "mean": mean_fallback,
+        "std": std_fallback,
+    }
+
+
+# ---------------- PROC MI ----------------
+def proc_mi_impute(df: pd.DataFrame, var_names: list, nimpute: int = 5,
+                    seed: int | None = None) -> pd.DataFrame:
+    """PROC MI, scoped to the single most common practical case: stochastic
+    linear-regression multiple imputation of numeric VAR= columns (the
+    companion generator to PROC MIANALYZE, which instead *combines*
+    already-computed per-imputation results -- see
+    proc_mianalyze_report's docstring; the two are otherwise unrelated in
+    implementation).
+
+    For each column named in `var_names` (VAR statement, required -- at
+    least one numeric column) that has missing values, fits an
+    imputation model once (reused, with independent noise, across every
+    imputed copy -- see below):
+      - if at least one *other* VAR column is available as a predictor,
+        an `sklearn.linear_model.LinearRegression` predicting this column
+        from the other VAR columns, trained on the rows where this column
+        is observed and every predictor is also observed (rows with a
+        missing predictor are dropped for training that one column's
+        model -- a documented simplification: each column's model is fit
+        independently, in one pass, not via the iterative "chained
+        equations"/Gibbs-sampling refinement real SAS MI's own MCMC/FCS
+        methods use);
+      - otherwise (no other VAR columns given, e.g. a single-column VAR
+        statement) falls back to that column's own observed mean/std,
+        i.e. draws from Normal(mean, std) of the observed values -- this
+        same mean/std fallback is also used, row by row, whenever a
+        *missing* row's predictor values are themselves incomplete (so a
+        regression prediction isn't possible for that particular row),
+        keeping every imputed value well-defined regardless of which
+        other VAR columns happen to be missing on a given row.
+
+    For each of the `nimpute` imputed copies, every missing value is
+    filled with the fitted model's prediction (the regression's fitted
+    value, or the fallback mean) plus independent `Normal(0, resid_std)`
+    noise (`resid_std` the regression's own residual standard deviation,
+    or the fallback's observed std) -- this is "stochastic regression
+    imputation"; the added noise, freshly drawn per copy, is what makes
+    the `nimpute` copies differ from each other (plain deterministic
+    regression imputation would fill the same value in every copy).
+    Already-observed VAR values are left untouched and are identical
+    across every copy. Non-VAR columns are also left untouched and
+    repeated identically across every copy.
+
+    `seed` seeds `numpy.random.default_rng` (the same SEED= convention
+    `proc_surveyselect` uses: a given seed reproduces identical draws
+    across runs, `None` draws fresh entropy each run).
+
+    Returns the `nimpute` copies stacked into one DataFrame (same columns
+    as `df`, plus a leading `_Imputation_` column numbered `1..nimpute`,
+    real SAS MI's own naming convention for this index).
+
+    Prints "The MI Procedure", a simple per-column "Missing Data
+    Patterns" summary (N observed / N missing / percent missing -- no
+    richer missing-data-pattern diagnostics than that), and a line
+    confirming the NIMPUTE=/SEED= used.
+
+    Scope cuts: only this simple stochastic linear-regression imputation
+    is implemented -- real SAS MI's `MCMC`/`FCS`/monotone-pattern/
+    propensity-score methods are out of scope, as is imputing categorical/
+    classification variables (VAR columns are treated as plain numeric,
+    coerced with `pd.to_numeric`, matching this codebase's other
+    plain-numeric-predictor PROCs like REG/FASTCLUS/PRINCOMP)."""
+    if not var_names:
+        raise ValueError("PROC MI: VAR statement must name at least one column")
+    missing_cols = [v for v in var_names if v not in df.columns]
+    if missing_cols:
+        raise ValueError(f"PROC MI: VAR names not found in DATA=: {missing_cols}")
+
+    n = len(df)
+    numeric = {v: pd.to_numeric(df[v], errors="coerce") for v in var_names}
+    work = df.copy()
+    for v in var_names:
+        work[v] = numeric[v]
+
+    print("The MI Procedure")
+    print()
+    print("Missing Data Patterns")
+    header = f"{'Variable':<20}{'N':>10}{'N Miss':>10}{'% Miss':>10}"
+    print(header)
+    for v in var_names:
+        n_miss = int(numeric[v].isna().sum())
+        n_obs = n - n_miss
+        pct = (n_miss / n * 100) if n else 0.0
+        print(f"{v:<20}{n_obs:>10}{n_miss:>10}{pct:>10.2f}")
+    print()
+    seed_str = str(seed) if seed is not None else "(none -- random each run)"
+    print(f"Multiple Imputation: NIMPUTE={nimpute} SEED={seed_str}")
+    print()
+
+    models = {}
+    for v in var_names:
+        if numeric[v].isna().any():
+            predictors = [p for p in var_names if p != v]
+            models[v] = _mi_fit_column_model(work, v, predictors)
+
+    rng = np.random.default_rng(seed)
+    copies = []
+    for imp in range(1, nimpute + 1):
+        out_df = df.copy()
+        for v in var_names:
+            out_df[v] = numeric[v]
+            missing_mask = numeric[v].isna()
+            if not missing_mask.any():
+                continue
+            model_info = models[v]
+            filled = numeric[v].copy()
+            missing_idx = filled.index[missing_mask]
+            if model_info["kind"] == "regression":
+                predictors = model_info["predictors"]
+                pred_df = work.loc[missing_idx, predictors]
+                have_predictors = pred_df.notna().all(axis=1)
+                reg_idx = missing_idx[have_predictors.to_numpy()]
+                fallback_idx = missing_idx[~have_predictors.to_numpy()]
+                if len(reg_idx):
+                    x = work.loc[reg_idx, predictors].to_numpy(dtype=float)
+                    pred = model_info["model"].predict(x)
+                    noise = rng.normal(0.0, model_info["resid_std"], size=len(reg_idx))
+                    filled.loc[reg_idx] = pred + noise
+                if len(fallback_idx):
+                    noise = rng.normal(0.0, model_info["std"], size=len(fallback_idx))
+                    filled.loc[fallback_idx] = model_info["mean"] + noise
+            else:
+                noise = rng.normal(0.0, model_info["std"], size=len(missing_idx))
+                filled.loc[missing_idx] = model_info["mean"] + noise
+            out_df[v] = filled
+        out_df.insert(0, "_Imputation_", imp)
+        copies.append(out_df)
+
+    result = pd.concat(copies, ignore_index=True)
+    return result
+
+
 # ---------------- PROC ARIMA ----------------
 def proc_arima_fit(df: pd.DataFrame, var: str, order: tuple = (0, 0, 0),
                     lead: int | None = None) -> pd.DataFrame | None:
