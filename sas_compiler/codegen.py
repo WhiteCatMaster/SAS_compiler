@@ -1364,6 +1364,8 @@ class CodeGen:
             self._gen_proc_nlin(proc)
         elif name == "cancorr":
             self._gen_proc_cancorr(proc)
+        elif name == "esm":
+            self._gen_proc_esm(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -2897,6 +2899,53 @@ class CodeGen:
         )
         if out:
             self._store_out(out_raw, out, "_decomp")
+
+    def _gen_proc_esm(self, proc: A.ProcStep):
+        """PROC ESM, a deliberate simplification of real SAS ESM's richer
+        `ID timevar INTERVAL=...;` / `FORECAST var / MODEL=...;` syntax
+        down to a single already-regularly-spaced series (one row per
+        period, in row order -- the same simplifying assumption
+        _gen_proc_timeseries makes): `VAR var;` names exactly one series
+        to forecast (required -- there is nothing to forecast without it;
+        real SAS ESM's FORECAST statement can list several variables,
+        each forecast independently -- that's out of scope here, an
+        explicit scope cut).
+
+        `LEAD=` is a PROC-statement option (real SAS ESM's own option
+        name) giving the forecast horizon, defaulting to 1 when omitted.
+        `TREND=ADDITIVE` is an optional PROC-statement flag selecting
+        Holt's linear (additive trend) method instead of plain/simple
+        exponential smoothing -- the only two modes implemented; see
+        proc_esm_fit's docstring for the full list of MODEL= types real
+        SAS ESM supports that are out of scope here (seasonal Winters'
+        methods included).
+
+        `OUT=` is a PROC-statement option (matching real SAS ESM's own
+        OUT= option name, not a separate OUTPUT statement like
+        TIMESERIES's OUTPUT OUT=) holding the LEAD= forecast rows."""
+        dsname = self._resolve_ds(proc)
+        var_clause = self._clause(proc, "var")
+        if not var_clause or len(var_clause) != 1:
+            raise CodegenError("PROC ESM requires exactly one VAR variable")
+        var = var_clause[0][0]
+
+        lead = int(proc.options.get("lead", 1) or 1)
+        trend_opt = proc.options.get("trend")
+        additive_trend = isinstance(trend_opt, str) and trend_opt.lower() == "additive"
+
+        out = None
+        out_raw = None
+        if isinstance(proc.options.get("out"), str):
+            out = normalize_dsname(proc.options["out"])
+            out_raw = proc.options["out"]
+
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_fcst = _r.proc_esm_fit(_df, {var!r}, lead={lead!r}, trend={additive_trend!r})"
+        )
+        if out:
+            self._store_out(out_raw, out, "_fcst")
 
     @staticmethod
     def _collect_expr_vars(e: A.Expr) -> set:
