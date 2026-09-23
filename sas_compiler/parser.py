@@ -1710,6 +1710,33 @@ class Parser:
                         self.advance()
                 clauses.append(("parms", pairs))
                 self.skip_to_semi()
+            elif ckw == "factors" and name == "plan":
+                # FACTORS name1=n1 [ORDERED] name2=n2 [ORDERED] ...;
+                # Scoped to exactly two factors (an experimental-unit factor
+                # followed by a treatment factor) -- codegen enforces that
+                # count, not the parser, so a wrong count still gets a clear
+                # CodegenError instead of a parse error. ORDERED is real SAS
+                # PLAN syntax; it's accepted here for compatibility but has
+                # no effect (see _gen_proc_plan/proc_plan_design: this
+                # compiler always randomizes both factors, matching the
+                # completely-randomized-design scope cut).
+                self.advance()
+                entries = []
+                while self.peek().type == TokType.IDENT and self.peek(1).type == TokType.OP and self.peek(1).value == "=":
+                    fname = self.advance().value.lower()
+                    self.advance()  # '='
+                    neg = False
+                    if self.peek().type == TokType.OP and self.peek().value == "-":
+                        neg = True
+                        self.advance()
+                    n = 0
+                    if self.peek().type == TokType.NUMBER:
+                        n = int(float(self.advance().value))
+                    entries.append((fname, -n if neg else n))
+                    if self.is_kw("ordered"):
+                        self.advance()
+                clauses.append(("factors", entries))
+                self.skip_to_semi()
             elif ckw in ("var", "by", "class", "id", "freq", "with", "strata"):
                 self.advance()
                 names = []

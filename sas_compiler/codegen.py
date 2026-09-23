@@ -1364,6 +1364,8 @@ class CodeGen:
             self._gen_proc_nlin(proc)
         elif name == "cancorr":
             self._gen_proc_cancorr(proc)
+        elif name == "plan":
+            self._gen_proc_plan(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -3325,6 +3327,45 @@ class CodeGen:
             proc.options.get("out") if isinstance(proc.options.get("out"), str) else None,
             out, "_df",
         )
+
+    def _gen_proc_plan(self, proc: A.ProcStep):
+        # PROC PLAN has no DATA= input at all -- like PROC SURVEYSELECT it
+        # generates its dataset from scratch, so there's no _resolve_ds
+        # call and no _gen_proc_filters (no WHERE/OBS= to apply to nothing).
+        seed_opt = proc.options.get("seed")
+        seed_val = int(float(seed_opt)) if seed_opt is not None else None
+
+        factors = self._clause(proc, "factors")
+        if not factors:
+            raise CodegenError("PROC PLAN requires a FACTORS statement")
+        if len(factors) != 2:
+            raise CodegenError(
+                "PROC PLAN only supports exactly two FACTORS (an experimental-unit "
+                "factor followed by a treatment factor) -- real SAS PLAN's general "
+                "nested/crossed multi-factor FACTORS syntax, and its TREATMENTS/BLOCKS "
+                "statements, are not supported"
+            )
+        (units_name, units_n), (trt_name, trt_k) = factors
+        if not isinstance(units_n, int) or units_n <= 0:
+            raise CodegenError(f"PROC PLAN: FACTORS {units_name}= must be a positive integer level count")
+        if not isinstance(trt_k, int) or trt_k <= 0:
+            raise CodegenError(f"PROC PLAN: FACTORS {trt_name}= must be a positive integer level count")
+        if units_n % trt_k != 0:
+            raise CodegenError(
+                f"PROC PLAN: treatment level count ({trt_k}) must evenly divide the "
+                f"experimental-unit count ({units_n}) -- unbalanced allocations are not supported"
+            )
+
+        output_clause = self._clause(proc, "output")
+        out = output_clause.get("out") if output_clause else None
+        if not out:
+            raise CodegenError("PROC PLAN requires an OUTPUT OUT= statement")
+
+        self.w(
+            f"_df = _r.proc_plan_design({units_name!r}, {units_n!r}, {trt_name!r}, {trt_k!r}, "
+            f"seed={seed_val!r})"
+        )
+        self._store_out(output_clause.get("out_raw"), out, "_df")
 
     def _gen_proc_surveyselect(self, proc: A.ProcStep):
         dsname = self._resolve_ds(proc)
