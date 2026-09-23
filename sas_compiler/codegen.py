@@ -1364,6 +1364,8 @@ class CodeGen:
             self._gen_proc_nlin(proc)
         elif name == "cancorr":
             self._gen_proc_cancorr(proc)
+        elif name == "modeclus":
+            self._gen_proc_modeclus(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -2528,6 +2530,46 @@ class CodeGen:
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         self.w(f"_clustered = _r.proc_fastclus_fit(_df, {var_list!r}, {k})")
+        if out:
+            self._store_out(out_raw, out, "_clustered")
+
+    def _gen_proc_modeclus(self, proc: A.ProcStep):
+        """PROC MODECLUS (density-based clustering via scikit-learn's
+        DBSCAN, standing in for real SAS MODECLUS's own kernel-density
+        mode-seeking algorithm -- see proc_modeclus_fit's docstring for
+        the exact scope cut). VAR is required, but -- unlike CLUSTER,
+        which needs at least 2 variables for pairwise distances to be
+        meaningful -- a single variable is allowed here, since 1-D
+        density-based clustering is still meaningful. R= (this
+        compiler's own option name, mapped onto DBSCAN's eps=) and
+        MIN_SAMPLES= (mapped onto DBSCAN's min_samples=) are optional
+        PROC-statement options. OUTPUT OUT=/OUT= (same dual-form
+        handling as FASTCLUS/PRINCOMP) gets the input rows plus a
+        Cluster column."""
+        dsname = self._resolve_ds(proc)
+        var_clause = self._clause(proc, "var")
+        if not var_clause:
+            raise CodegenError("PROC MODECLUS requires a VAR statement")
+        var_list = [n for n, _ in var_clause]
+        r_raw = proc.options.get("r")
+        eps = float(r_raw) if r_raw is not None else 0.5
+        min_samples_raw = proc.options.get("min_samples")
+        min_samples = int(min_samples_raw) if min_samples_raw is not None else 5
+        output_clause = self._clause(proc, "output")
+        out = None
+        out_raw = None
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            out_raw = output_clause.get("out_raw")
+        elif isinstance(proc.options.get("out"), str):
+            out = normalize_dsname(proc.options["out"])
+            out_raw = proc.options["out"]
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_clustered = _r.proc_modeclus_fit(_df, {var_list!r}, "
+            f"eps={eps!r}, min_samples={min_samples!r})"
+        )
         if out:
             self._store_out(out_raw, out, "_clustered")
 
