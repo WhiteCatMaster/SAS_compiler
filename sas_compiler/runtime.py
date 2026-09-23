@@ -4975,6 +4975,138 @@ def proc_sgplot_render(df: pd.DataFrame, plots: list, out_path: str, title: str 
     return out_path
 
 
+# ---------------- PROC SHEWHART ----------------
+# Standard Shewhart X-bar/R control-chart constants, indexed by subgroup
+# size n (textbook values -- see e.g. Montgomery, "Introduction to
+# Statistical Quality Control" -- not something SAS invented, so they are
+# simply hardcoded here rather than computed). A2 scales R-bar to get the
+# X-bar chart's control limits; D3/D4 scale R-bar to get the R chart's
+# lower/upper control limits. Only n=2..10 are covered, matching the
+# common textbook table.
+_SHEWHART_XBAR_R_CONSTANTS = {
+    2: (1.880, 0.000, 3.267),
+    3: (1.023, 0.000, 2.574),
+    4: (0.729, 0.000, 2.282),
+    5: (0.577, 0.000, 2.114),
+    6: (0.483, 0.000, 2.004),
+    7: (0.419, 0.076, 1.924),
+    8: (0.373, 0.136, 1.864),
+    9: (0.337, 0.184, 1.816),
+    10: (0.308, 0.223, 1.777),
+}
+
+
+def proc_shewhart_xrchart(df: pd.DataFrame, var: str, subgroup: str, out_path: str):
+    """PROC SHEWHART's XRCHART statement: the classic paired X-bar
+    (subgroup mean) and R (subgroup range) control charts for variables
+    data collected in rational subgroups.
+
+    Scope cuts (see README.md): only XRCHART is implemented here -- real
+    SAS SHEWHART's SCHART/PCHART/UCHART/CCHART/IRCHART statements raise a
+    compile-time error instead (see `_gen_proc_shewhart` in codegen.py).
+    Subgroup sizes must all be equal -- real SAS SHEWHART supports a more
+    general varying-limits calculation for unequal subgroup sizes, which
+    is out of scope here and raises a clear error instead of silently
+    averaging over mismatched subgroup sizes. Only the single most basic
+    out-of-control signal (a point beyond the 3-sigma UCL/LCL) is flagged
+    -- the many additional Western Electric/Nelson zone-test rules (runs,
+    trends, etc.) real SAS SHEWHART also checks are not implemented.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    sub = df[[subgroup, var]].dropna()
+    agg = sub.groupby(subgroup, sort=False)[var].agg(["mean", "max", "min", "count"])
+    labels = list(agg.index)
+    if not labels:
+        raise RuntimeError("PROC SHEWHART XRCHART: no data to plot")
+
+    sizes = agg["count"].astype(int)
+    if sizes.nunique() > 1:
+        detail = ", ".join(f"{lbl}={int(n)}" for lbl, n in sizes.items())
+        raise RuntimeError(
+            "PROC SHEWHART XRCHART requires equal subgroup sizes, but subgroup "
+            f"sizes differ: {detail}"
+        )
+    n = int(sizes.iloc[0])
+    if n < 2:
+        raise RuntimeError("PROC SHEWHART XRCHART requires subgroups of size 2 or more")
+    if n not in _SHEWHART_XBAR_R_CONSTANTS:
+        raise RuntimeError(
+            f"PROC SHEWHART XRCHART: no standard control-chart constants for "
+            f"subgroup size {n} (supported sizes are 2-10)"
+        )
+    a2, d3, d4 = _SHEWHART_XBAR_R_CONSTANTS[n]
+
+    means = agg["mean"]
+    ranges = agg["max"] - agg["min"]
+
+    xbar_bar = float(means.mean())
+    rbar = float(ranges.mean())
+    ucl_x = xbar_bar + a2 * rbar
+    lcl_x = xbar_bar - a2 * rbar
+    ucl_r = d4 * rbar
+    lcl_r = max(0.0, d3 * rbar)
+
+    oot_x = [lbl for lbl in labels if means[lbl] > ucl_x or means[lbl] < lcl_x]
+    oot_r = [lbl for lbl in labels if ranges[lbl] > ucl_r or ranges[lbl] < lcl_r]
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, sharex=True)
+    xs = list(range(1, len(labels) + 1))
+    label_pos = {lbl: i + 1 for i, lbl in enumerate(labels)}
+
+    ax1.plot(xs, means.reindex(labels).values, marker="o", color="tab:blue")
+    ax1.axhline(xbar_bar, color="black")
+    ax1.axhline(ucl_x, color="red", linestyle="--")
+    ax1.axhline(lcl_x, color="red", linestyle="--")
+    if oot_x:
+        ax1.scatter([label_pos[lbl] for lbl in oot_x], [means[lbl] for lbl in oot_x],
+                    color="red", zorder=5)
+    ax1.set_ylabel(f"Subgroup Mean of {var}")
+    ax1.set_title("X-bar Chart")
+
+    ax2.plot(xs, ranges.reindex(labels).values, marker="o", color="tab:blue")
+    ax2.axhline(rbar, color="black")
+    ax2.axhline(ucl_r, color="red", linestyle="--")
+    ax2.axhline(lcl_r, color="red", linestyle="--")
+    if oot_r:
+        ax2.scatter([label_pos[lbl] for lbl in oot_r], [ranges[lbl] for lbl in oot_r],
+                    color="red", zorder=5)
+    ax2.set_ylabel(f"Subgroup Range of {var}")
+    ax2.set_xlabel(subgroup)
+    ax2.set_title("R Chart")
+    ax2.set_xticks(xs)
+    ax2.set_xticklabels([str(lbl) for lbl in labels], rotation=45, ha="right")
+
+    fig.tight_layout()
+    fig.savefig(out_path)
+    plt.close(fig)
+
+    print("The SHEWHART Procedure")
+    print()
+    print(f"Number of subgroups: {len(labels)}")
+    print(f"Subgroup size (n):   {n}")
+    print()
+    print("X-bar Chart")
+    print(f"  Center (Xbar-bar): {xbar_bar:.4f}")
+    print(f"  UCL:               {ucl_x:.4f}")
+    print(f"  LCL:               {lcl_x:.4f}")
+    print("R Chart")
+    print(f"  Center (Rbar):     {rbar:.4f}")
+    print(f"  UCL:               {ucl_r:.4f}")
+    print(f"  LCL:               {lcl_r:.4f}")
+    print()
+    if oot_x:
+        print(f"Out-of-control subgroups (X-bar): {', '.join(str(x) for x in oot_x)}")
+    if oot_r:
+        print(f"Out-of-control subgroups (R):     {', '.join(str(x) for x in oot_r)}")
+    if not oot_x and not oot_r:
+        print("No subgroups out of control.")
+    print(f"PROC SHEWHART: saved {out_path}")
+    return out_path
+
+
 # ---------------- SET ... KEY= keyed lookup ----------------
 def keyed_lookup(df: pd.DataFrame, pdv: dict, row: dict | None = None) -> bool:
     """`SET dataset KEY=indexname;` -- this compiler has no persistent
