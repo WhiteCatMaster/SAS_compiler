@@ -3057,6 +3057,123 @@ def proc_cancorr_fit(df: pd.DataFrame, var_list: list, with_list: list) -> pd.Da
     return result
 
 
+def proc_corresp_fit(df: pd.DataFrame, row_var: str, col_var: str,
+                      dimension: int = 2) -> pd.DataFrame:
+    """Simple (two-variable) correspondence analysis via SVD. `row_var`/
+    `col_var` (from `TABLES rowvar, colvar;` -- see codegen._gen_proc_corresp,
+    which refuses anything but exactly two TABLES variables) are crossed
+    into an observed-count contingency table `O` the same way PROC FREQ's
+    own two-way `TABLES a*b;` builds one, via `pandas.crosstab`.
+
+    Standard textbook simple-CA algorithm: expected counts under
+    independence `E = outer(row_totals, col_totals) / n`, standardized
+    residuals `S = (O - E) / sqrt(E)`, and a plain (unweighted)
+    `numpy.linalg.svd` of `S`. Row/column masses (`row_totals / n`,
+    `col_totals / n`) then rescale the singular vectors into row/column
+    coordinates: `row_coords = U * sigma / sqrt(row_mass)`, `col_coords =
+    V * sigma / sqrt(col_mass)` -- a documented "symmetric"/"principal"
+    normalization, since both sides carry the singular-value scaling
+    (real SAS CORRESP's `PROFILE=`/`NORMALIZE=` options for tuning between
+    row-principal, column-principal, and symmetric normalizations are not
+    exposed; this is the only convention implemented). Note this operates
+    on raw *counts* rather than the row/column *proportions* the classic
+    literature formulation of `S` uses; that's an overall constant-factor
+    (`sqrt(n)`) rescaling of every singular value/coordinate relative to
+    the proportion-based convention, not a difference in the resulting
+    row/column configuration or clustering -- disclosed here since it's a
+    simplification specific to this implementation.
+
+    `dimension` (default 2, matching this compiler's other `DIMENSION=`
+    PROCs) picks how many singular components to retain, clamped to
+    `min(dimension, rank(S))` where `rank(S) <= min(nrows, ncols) - 1`.
+
+    Prints "The CORRESP Procedure", an "Inertia and Chi-Square
+    Decomposition" table (Singular Value/Inertia/Percent/Cumulative
+    Percent per retained dimension -- inertia is `sigma**2`, i.e. this
+    dimension's share of the total squared-residual "energy"
+    `sum(sigma**2)`, which for a count-based `S` equals the table's
+    Pearson chi-square statistic; percent/cumulative percent are of that
+    total, mirroring PRINCOMP's Eigenvalues table's own
+    Proportion/Cumulative columns), then "Row Coordinates" and "Column
+    Coordinates" tables (one row per category, one column per retained
+    dimension `Dim1..DimK`).
+
+    Returns a stacked dataset with `_TYPE_` (`ROW` or `COLUMN`), `_NAME_`
+    (the category label), and `Dim1..DimK` coordinate columns -- a
+    documented column-naming choice of ours, not literal SAS CORRESP's own
+    OUT= dataset shape.
+
+    Scope cuts (see codegen._gen_proc_corresp / README for the rest):
+    only simple correspondence analysis between exactly two TABLES
+    variables -- no multiple correspondence analysis (MCA) across 3+
+    variables/VAR/SUPPLEMENTARY sets, and no inertia/chi-square
+    significance testing beyond the plain decomposition table above."""
+    ct = pd.crosstab(df[row_var], df[col_var])
+    if ct.shape[0] < 2 or ct.shape[1] < 2:
+        raise RuntimeError(
+            "PROC CORRESP: TABLES variables need at least 2 distinct "
+            f"levels each, got a {ct.shape[0]}x{ct.shape[1]} table"
+        )
+    O = ct.to_numpy(dtype=float)
+    n = O.sum()
+    if n <= 0:
+        raise RuntimeError("PROC CORRESP: no non-missing observations to analyze")
+
+    row_totals = O.sum(axis=1)
+    col_totals = O.sum(axis=0)
+    E = np.outer(row_totals, col_totals) / n
+    E_safe = np.where(E > 0, E, 1.0)
+    S = np.where(E > 0, (O - E) / np.sqrt(E_safe), 0.0)
+
+    U, sigma, Vt = np.linalg.svd(S, full_matrices=False)
+    max_dim = min(len(sigma), O.shape[0] - 1, O.shape[1] - 1)
+    if max_dim < 1:
+        raise RuntimeError("PROC CORRESP: table too small to extract any dimensions")
+    k = max(1, min(dimension, max_dim))
+
+    row_mass = row_totals / n
+    col_mass = col_totals / n
+    row_scale = 1.0 / np.sqrt(np.where(row_mass > 0, row_mass, 1.0))
+    col_scale = 1.0 / np.sqrt(np.where(col_mass > 0, col_mass, 1.0))
+    row_coords = (U[:, :k] * sigma[:k]) * row_scale[:, None]
+    col_coords = (Vt[:k, :].T * sigma[:k]) * col_scale[:, None]
+
+    inertia = sigma ** 2
+    total_inertia = inertia.sum()
+    pct = (inertia / total_inertia * 100.0) if total_inertia > 0 else np.zeros_like(inertia)
+
+    dim_cols = [f"Dim{i + 1}" for i in range(k)]
+
+    print("The CORRESP Procedure")
+    print("Inertia and Chi-Square Decomposition")
+    dec_table = pd.DataFrame({
+        "Singular Value": sigma[:k],
+        "Inertia": inertia[:k],
+        "Percent": pct[:k],
+        "Cumulative Percent": pct[:k].cumsum(),
+    }, index=dim_cols)
+    print(dec_table.to_string())
+    print()
+
+    print("Row Coordinates")
+    row_table = pd.DataFrame(row_coords, index=ct.index, columns=dim_cols)
+    print(row_table.to_string())
+    print()
+
+    print("Column Coordinates")
+    col_table = pd.DataFrame(col_coords, index=ct.columns, columns=dim_cols)
+    print(col_table.to_string())
+    print()
+
+    row_out = pd.DataFrame(row_coords, columns=dim_cols)
+    row_out.insert(0, "_NAME_", [str(x) for x in ct.index])
+    row_out.insert(0, "_TYPE_", "ROW")
+    col_out = pd.DataFrame(col_coords, columns=dim_cols)
+    col_out.insert(0, "_NAME_", [str(x) for x in ct.columns])
+    col_out.insert(0, "_TYPE_", "COLUMN")
+    return pd.concat([row_out, col_out], ignore_index=True)
+
+
 def proc_discrim_fit(df: pd.DataFrame, class_var: str, var_names: list) -> pd.DataFrame:
     """Linear discriminant analysis / classification (scikit-learn's
     LinearDiscriminantAnalysis). `class_var` is the single grouping/
