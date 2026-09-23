@@ -466,7 +466,32 @@ intercept variance component) via `model.summary()` like
 `INTERCEPT` is rejected with a compile error rather than being
 mishandled), no `REPEATED` statement/covariance structures, no `CLASS`,
 and no `OUTPUT OUT=`/`LSMEANS` — `MIXED` is print-only, like
-`TTEST`/`ANOVA`/`CLUSTER`/`GENMOD`), and
+`TTEST`/`ANOVA`/`CLUSTER`/`GENMOD`), `VARCOMP` (variance components
+estimation, scoped to the simplest, most common case: a one-way
+random-effects model with a single `CLASS groupvar;` grouping variable
+and `MODEL y = groupvar;` naming that same variable on the right-hand
+side — a compile error otherwise, mirroring `ANOVA`'s own one-way
+scope cut; real SAS VARCOMP's multi-factor nested/crossed models, e.g.
+`MODEL y = a b(a);`, are out of scope here. Only `METHOD=TYPE1` (the
+classic ANOVA method-of-moments estimator, real SAS VARCOMP's own
+default) is implemented — `METHOD=REML`/`ML`/`MIVQUE0`/`GRR` raise a
+clear compile error naming the unsupported method. The Mean Square
+Between/Mean Square Error decomposition is computed the same way
+`ANOVA`'s own one-way path computes it, then the classic unbiased
+method-of-moments variance component estimates are derived from it:
+`sigma2_error = MSE` and `sigma2_group = (MSA - MSE) / n0`, where
+`n0 = (N - sum(n_i**2)/N) / (a - 1)` is the standard "average group
+size" adjustment for unbalanced designs (real SAS VARCOMP's own TYPE1
+formula). A negative raw `sigma2_group` estimate — which can happen
+with this method-of-moments estimator when there is little true
+between-group variance — is clamped to 0 in the printed table (with a
+note that the raw estimate was negative), matching how real SAS
+VARCOMP itself handles and reports negative variance component
+estimates from this method. Prints "The VARCOMP Procedure" and a
+"Variance Components Estimates" table (one row per component — the
+`CLASS` variable and `Error` — with its estimate and percent of total
+variance). Print-only, like `TTEST`/`ANOVA`/`CLUSTER`/`NLIN` — no
+`OUTPUT OUT=`), and
 `TIMESERIES` (seasonal/trend decomposition via statsmodels
 `seasonal_decompose` — scoped down hard to decomposing an already
 regularly-spaced series, one row per period in row order: `VAR y;`
@@ -697,7 +722,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `CORR`/`REG`/`LOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
-  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT` raise a clear
+  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`VARCOMP` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),

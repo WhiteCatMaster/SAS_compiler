@@ -1364,6 +1364,8 @@ class CodeGen:
             self._gen_proc_nlin(proc)
         elif name == "cancorr":
             self._gen_proc_cancorr(proc)
+        elif name == "varcomp":
+            self._gen_proc_varcomp(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -2420,6 +2422,69 @@ class CodeGen:
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         self.w(f"_r.proc_mixed_fit(_df, {y!r}, {xs!r}, {subject_var!r})")
+
+    def _gen_proc_varcomp(self, proc: A.ProcStep):
+        """PROC VARCOMP, scoped down hard to the simplest, most common case:
+        a one-way random-effects model with a single CLASS grouping
+        variable, matching PROC ANOVA's own one-way path exactly:
+
+            CLASS groupvar;
+            MODEL y = groupvar;
+
+        real SAS VARCOMP's multi-factor nested/crossed models (2+ CLASS
+        variables, or a MODEL right-hand side naming more than the one
+        CLASS variable, e.g. `a b(a)`) are a deliberate scope cut and raise
+        a compile error rather than being approximated.
+
+        Only METHOD=TYPE1 (the classic ANOVA method-of-moments estimator,
+        real SAS VARCOMP's own default) is implemented; METHOD=REML/ML/
+        MIVQUE0/GRR are out of scope and raise a clear compile error naming
+        the unsupported method. Print-only (no OUTPUT OUT=), like
+        `TTEST`/`ANOVA`/`CLUSTER`/`NLIN` -- see runtime.proc_varcomp_fit's
+        docstring for the estimator itself."""
+        dsname = self._resolve_ds(proc)
+        class_clause = self._clause(proc, "class")
+        if not class_clause:
+            raise CodegenError("PROC VARCOMP requires a CLASS statement")
+        if len(class_clause) != 1:
+            raise CodegenError(
+                "PROC VARCOMP: multi-factor random-effects models (more than "
+                "one CLASS variable) are not supported here; only a one-way "
+                "random-effects model (CLASS groupvar; MODEL y = groupvar;) "
+                "is supported"
+            )
+        class_var = class_clause[0][0]
+
+        method = proc.options.get("method")
+        method = str(method).lower() if method is not None and method is not True else "type1"
+        if method != "type1":
+            raise CodegenError(
+                f"PROC VARCOMP: unsupported METHOD={method.upper()}; only "
+                "METHOD=TYPE1 (the classic ANOVA method-of-moments estimator) "
+                "is supported -- REML/ML/MIVQUE0/GRR are not"
+            )
+
+        model_raw = self._clause(proc, "model")
+        if not model_raw:
+            raise CodegenError("PROC VARCOMP requires a MODEL statement")
+        y, xs = self._parse_model_stmt(model_raw)
+        if len(xs) != 1:
+            raise CodegenError(
+                "PROC VARCOMP: multi-factor random-effects models (more than "
+                "one variable on the right-hand side of MODEL) are not "
+                "supported here; only one-way random-effects models "
+                "(MODEL y = class_var;) are supported"
+            )
+        if xs[0] != class_var:
+            raise CodegenError(
+                f"PROC VARCOMP: MODEL right-hand side variable {xs[0]!r} must "
+                f"match the CLASS variable {class_var!r} for a one-way "
+                "random-effects model"
+            )
+
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(f"_r.proc_varcomp_fit(_df, {y!r}, {class_var!r})")
 
     def _gen_proc_logistic(self, proc: A.ProcStep):
         dsname = self._resolve_ds(proc)
