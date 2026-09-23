@@ -792,7 +792,42 @@ of scope here); resubstitution error rate only, no out-of-bag (OOB)
 error estimate and no cross-validation (matching `HPSPLIT`'s own scope
 cut); `MAXDEPTH=`/`NTREES=` are the only supported tuning options (no
 `MTRY=`, `VOTE=`, `LEAFSIZE=`, ...); no `CODE=` scoring-code export; no
-tree-plot/ODS graphics output), and
+tree-plot/ODS graphics output), `HPNEURAL` (feedforward
+neural network classification via scikit-learn's `MLPClassifier` —
+structurally close to `HPSPLIT`: `CLASS target;` names the single
+required categorical response variable (required, mirroring `DISCRIM`'s
+own `CLASS groupvar;` requirement) and the shared `MODEL target = x1 x2
+...;` syntax names the response again on its left-hand side, which must
+match the `CLASS` variable, plus the numeric predictors on its
+right-hand side. A `HIDDEN=n` PROC-statement option sets the single
+hidden layer's unit count (`hidden_layer_sizes=(n,)`), defaulting to
+`10` — this compiler's own default, not a reproduction of any real SAS
+HPNEURAL default (real SAS HPNEURAL's own `HIDDEN` statement supports
+several layers with rich per-layer `ACT=`/`COMBINE=` options; only a
+single layer sized by one option is implemented here). The numeric
+predictors are standardized with the sample (`ddof=1`) std before
+fitting, the same convention `PRINCOMP`/`FACTOR`/`PLS`/`CANCORR` already
+use — neural network training is scale-sensitive. Fits with a fixed
+`random_state` (like `FASTCLUS`/`MDS`/`FMM`'s own documented rationale
+for fixing theirs, since weight initialization is otherwise
+nondeterministic) and a generous `max_iter=2000` so training reliably
+converges on small datasets. Always prints "The HPNEURAL Procedure"
+with a network architecture summary (number of predictors, hidden layer
+size, number of output classes) plus the same resubstitution
+classification summary shape as `DISCRIM`/`HPSPLIT` (confusion matrix
+plus resubstitution accuracy/error rate). `OUTPUT OUT=`/`OUT=` (same
+dual-form handling as `DISCRIM`/`HPSPLIT`) returns the fit-subset rows
+augmented with a predicted-class column named `_INTO_`, mirroring
+`DISCRIM`/`HPSPLIT`'s own naming choice. Scope cuts: classification
+only (a `CLASS` statement is required, matching `HPSPLIT`'s own scope
+cut — real SAS HPNEURAL also supports regression, out of scope here);
+only a single hidden layer via `HIDDEN=n` is supported; no
+`TRAIN`/`SCORE`-statement-driven separate train/score datasets — like
+`DISCRIM`/`HPSPLIT`, this PROC fits and reports resubstitution
+performance on the same `DATA=` dataset; activation function and solver
+are scikit-learn's own `MLPClassifier` defaults (`relu` activation,
+`adam` solver), not exposed as tunable options; no early stopping /
+validation-set-based training control), and
 `ROBUSTREG` (robust linear regression via statsmodels
 `RLM` — structurally identical to `REG`, swapping ordinary least
 squares for M-estimation with Huber's T norm, so a handful of gross
@@ -1050,8 +1085,8 @@ but not exposing the `DEGREE=2` local-quadratic alternative).
 `MODEL y = x1 x2
 ...;` is the shared syntax for `REG`, `LOGISTIC`, `GLM`, `ANOVA`,
 `GENMOD`, `ROBUSTREG`, `QUANTREG`, `COUNTREG`, `MIXED`, `PLS`,
-`GLMSELECT`, `RSREG`, `HPSPLIT`, and `LOESS` (scoped to a single
-predictor for `LOESS` only; `NLIN`
+`GLMSELECT`, `RSREG`, `HPSPLIT`, `HPNEURAL`, and `LOESS` (scoped to a
+single predictor for `LOESS` only; `NLIN`
 uses its own `MODEL y = <expr>;` shape, described above, not this shared
 one), and
 `KDE` (univariate kernel density estimation via scipy's `gaussian_kde` —
@@ -1301,8 +1336,8 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `QUANTREG`/`HPSPLIT`/`HPFOREST`/`MDS`/`COUNTREG`/`VARCLUS`/`KDE`/
   `SURVEYMEANS`/`CORRESP`/`MULTTEST`/`POWER`/`GLMSELECT`/`SHEWHART`/
   `RSREG`/`MODECLUS`/`RELIABILITY`/`MIANALYZE`/`FMM`/`CAPABILITY`/`LOESS`/
-  `VARCOMP` raise a clear `NotImplementedError` naming the missing PROC,
-  rather than silently doing nothing.
+  `VARCOMP`/`HPNEURAL` raise a clear `NotImplementedError` naming the
+  missing PROC, rather than silently doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),
   `CRITERION=` (a numeric fuzzy-equality tolerance), and `TRANSFORM`
   (applies `LOG`/`SQRT`/`EXP`/`ABS` to named variables in both BASE and
