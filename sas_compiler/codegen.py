@@ -1405,6 +1405,8 @@ class CodeGen:
             self._gen_proc_reliability(proc)
         elif name == "mianalyze":
             self._gen_proc_mianalyze(proc)
+        elif name == "fmm":
+            self._gen_proc_fmm(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -3245,6 +3247,67 @@ class CodeGen:
         if isinstance(out_raw, str):
             out = normalize_dsname(out_raw)
             self._store_out(out_raw, out, "_mianalyze")
+
+    def _gen_proc_fmm(self, proc: A.ProcStep):
+        """PROC FMM (finite mixture models). Real SAS FMM is a general
+        finite-mixture-of-regression-models procedure: a `MODEL response =
+        predictors / K=n DIST=...;` statement fits a mixture of regression
+        models (with a choice of response distribution family) per
+        component. None of that regression-mixture generality is
+        implemented here -- this is a deliberate, large, and explicitly
+        documented scope cut. Instead, this PROC fits a plain Gaussian
+        mixture *density* model on the `VAR` columns directly via
+        scikit-learn's `mixture.GaussianMixture` -- conceptually closer to
+        FASTCLUS's k-means clustering with soft (probabilistic) rather
+        than hard cluster assignments than to real SAS FMM's own
+        regression-mixture modeling.
+
+        `VAR var1 var2 ...;` is required (at least one variable -- unlike
+        CLUSTER/MDS, which need pairwise distances between at least two
+        variables to be meaningful, a mixture of univariate Gaussians is
+        already a meaningful model with a single variable).
+
+        `K=n` (a PROC-statement option, matching real SAS FMM's own K=
+        component-count option name on its MODEL statement -- applied
+        here as a simple PROC-statement option since there's no MODEL
+        statement) sets the number of mixture components; defaults to 2
+        when omitted. Real SAS FMM has no single universal default the
+        way FASTCLUS's MAXCLUSTERS=2 does -- this default of 2 is this
+        compiler's own choice, not a reproduction of SAS's behavior. Only
+        a fixed component count is supported: no automatic component-
+        count selection via information criteria, which real SAS FMM can
+        do.
+
+        OUTPUT OUT=/OUT= (PROC option or OUTPUT statement, same dual-form
+        handling as FASTCLUS/MODECLUS/PRINCOMP) gets the fit-subset rows
+        augmented with a 1-based hard `Cluster` column (the most likely
+        component per row, via `GaussianMixture.predict` -- the same
+        discrete-assignment convention FASTCLUS/MODECLUS already use)
+        plus per-component posterior probability columns `Prob1..ProbK`
+        (via `GaussianMixture.predict_proba`) -- this soft-clustering
+        information is this compiler's own added value/column-naming
+        choice, not a literal SAS FMM OUTPUT convention."""
+        dsname = self._resolve_ds(proc)
+        var_clause = self._clause(proc, "var")
+        if not var_clause:
+            raise CodegenError("PROC FMM requires a VAR statement")
+        var_list = [n for n, _ in var_clause]
+        k_raw = proc.options.get("k")
+        k = int(k_raw) if k_raw is not None else 2
+        output_clause = self._clause(proc, "output")
+        out = None
+        out_raw = None
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            out_raw = output_clause.get("out_raw")
+        elif isinstance(proc.options.get("out"), str):
+            out = normalize_dsname(proc.options["out"])
+            out_raw = proc.options["out"]
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(f"_fmm_out = _r.proc_fmm_fit(_df, {var_list!r}, {k!r})")
+        if out:
+            self._store_out(out_raw, out, "_fmm_out")
 
     def _gen_proc_hpsplit(self, proc: A.ProcStep):
         """PROC HPSPLIT (decision tree classification via scikit-learn's
