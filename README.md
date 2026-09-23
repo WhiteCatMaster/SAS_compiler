@@ -524,7 +524,39 @@ expression is treated as an x-variable pulled from the data. Fits via
 (estimate + approximate standard error) plus a residual-sum-of-squares/
 R-square summary line. Scope cut: no `OUTPUT OUT=` (real NLIN's OUTPUT
 statement has many derivative-/confidence-interval-related keywords out
-of scope here) — `NLIN` is print-only, like `TTEST`/`ANOVA`/`CLUSTER`).
+of scope here) — `NLIN` is print-only, like `TTEST`/`ANOVA`/`CLUSTER`),
+and `ANOM` (Analysis of Means: a one-way `CLASS groupvar; VAR var;`
+comparison — both required, exactly one variable each, at least 2
+non-missing groups — of each group's mean against the grand mean. Real
+SAS ANOM's default decision limits are based on the exact critical value
+of the studentized maximum modulus distribution, keyed on the number of
+groups, the error degrees of freedom, and `ALPHA=` — reproducing that
+exact table/algorithm is out of scope here. Instead a well-known,
+clearly-documented **conservative approximation** is used: a
+Bonferroni-corrected t-based decision limit, reusing the same one-way
+ANOVA SS/DF/MS decomposition `ANOVA`/`VARCOMP` already use for the pooled
+within-group standard deviation `s_pooled = sqrt(MSE)`, then for each
+group `i` with `n_i` observations, `UDL_i`/`LDL_i` = grand mean ±
+`t_crit(ALPHA/(2k), df_error) * s_pooled * sqrt((k-1)/(k*n_i))` — the
+`ALPHA/(2k)` term is the Bonferroni correction across the `k`
+simultaneous group-mean comparisons, a standard, legitimate, but
+conservative (slightly wider-than-exact) substitute for the true ANOM
+studentized-maximum-modulus critical value. `ALPHA=` defaults to `0.05`
+(real SAS ANOM's own default). Because `n_i` can vary by group,
+`UDL_i`/`LDL_i` are computed and drawn per group rather than as one
+constant band. Prints "The ANOM Procedure" (group count, grand mean,
+pooled standard deviation, `ALPHA=`, and a per-group N/Mean/LDL/UDL/flag
+table, with an explicit NOTE calling out the Bonferroni-t approximation)
+and renders a single PNG chart — each group's mean plotted by group in
+first-appearance order, a grand-mean centerline, per-group UDL/LDL step
+lines, out-of-limits group means marked in red — via an `OUT="path.png"`
+PROC-statement option (same convention `SGPLOT` uses), defaulting to an
+auto-numbered `anom_N.png` when omitted. Scope cuts: only this single
+CLASS/single VAR one-way means comparison is supported — real SAS ANOM's
+other chart types, e.g. for proportions/counts, are out of scope; no
+`OUT=` dataset of per-group statistics (`OUT=` here names the PNG file,
+like `SGPLOT`, not a data table) — `ANOM` is chart-/print-only, like
+`TTEST`/`ANOVA`/`CLUSTER`).
 `MODEL y = x1 x2
 ...;` is the shared syntax for `REG`, `LOGISTIC`, `GLM`, `ANOVA`,
 `GENMOD`, `ROBUSTREG`, `QUANTREG`, `MIXED`, `PLS`, and `HPSPLIT` (`NLIN`
@@ -697,7 +729,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `CORR`/`REG`/`LOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
-  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT` raise a clear
+  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`ANOM` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),

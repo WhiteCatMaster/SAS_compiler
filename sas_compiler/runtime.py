@@ -1824,6 +1824,151 @@ def proc_anova_oneway_report(df: pd.DataFrame, y: str, group_var: str):
     return None
 
 
+def proc_anom_fit(df: pd.DataFrame, y: str, class_var: str, alpha: float = 0.05, out_path: str = "anom_1.png"):
+    """PROC ANOM (Analysis of Means): a one-way comparison of each CLASS
+    group's mean of VAR against the grand mean, flagging any group whose
+    mean falls outside its decision limits.
+
+    Real SAS ANOM's default decision limits are based on the *exact*
+    critical value of the studentized maximum modulus distribution -- a
+    specialized statistical table/algorithm keyed on the number of groups
+    k, the error degrees of freedom, and ALPHA= -- which is out of scope
+    to reproduce here. Instead this implements a well-known, clearly-
+    documented **conservative approximation**: a Bonferroni-corrected
+    t-based decision limit, built from the *same* one-way ANOVA SS/DF/MS
+    decomposition `proc_anova_oneway_report` uses just above (so the
+    pooled within-group standard deviation is consistent with this
+    codebase's own PROC ANOVA/VARCOMP reports rather than a second,
+    independently-derived computation): pooled standard deviation
+    `s_pooled = sqrt(MSE)` where MSE = SSE / df_error, and then for each
+    group i with n_i observations:
+
+        UDL_i = grand_mean + t_crit(alpha_adj, df_error) * s_pooled * sqrt((k-1)/(k*n_i))
+        LDL_i = grand_mean - t_crit(alpha_adj, df_error) * s_pooled * sqrt((k-1)/(k*n_i))
+
+    where `alpha_adj = alpha / (2*k)` is the Bonferroni correction across
+    the k simultaneous group-mean-vs-grand-mean comparisons -- a standard,
+    legitimate, *conservative* (slightly wider-than-exact) substitute for
+    the true ANOM studentized-maximum-modulus critical value, documented
+    in quality-control textbooks as a reasonable substitute when exact
+    ANOM tables aren't available. This approximation, and its
+    conservatism, is called out explicitly in the printed report below
+    (and in README.md) rather than presented as exact. A group is flagged
+    out-of-control ("*") when its mean falls outside [LDL_i, UDL_i].
+    Because n_i can vary across groups (unbalanced designs), UDL_i/LDL_i
+    are computed and plotted per group rather than as a single constant
+    band.
+
+    Only a single CLASS/single VAR one-way means comparison is supported
+    here -- real SAS ANOM's other chart types (e.g. for proportions/
+    counts) are out of scope.
+
+    Prints "The ANOM Procedure" (group count, grand mean, pooled std dev,
+    ALPHA=, and a per-group N/Mean/LDL/UDL/flag table) and saves a PNG
+    chart to `out_path`: each group's mean plotted by group in
+    first-appearance order, a grand-mean centerline, per-group UDL/LDL
+    step lines, and out-of-limits group means marked in red (in-control
+    ones in blue) -- following the same general plotting conventions this
+    codebase's other quality-control-charting PROCs use. Returns None (no
+    OUT= dataset -- like PROC ANOVA/TTEST/CLUSTER, this PROC is
+    print-/chart-only; `OUT=` here names the PNG file, not a data
+    table)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    sub = df[[class_var, y]].copy()
+    sub[y] = pd.to_numeric(sub[y], errors="coerce")
+    sub = sub.dropna()
+
+    # First-appearance order (matches this codebase's own QC-charting
+    # convention for ordering groups/subgroups along the x-axis, rather
+    # than sorting them).
+    levels = list(dict.fromkeys(sub[class_var].tolist()))
+    k = len(levels)
+    if k < 2:
+        raise ValueError(
+            f"PROC ANOM: CLASS variable {class_var!r} must have at least 2 "
+            f"non-missing groups, found {k}: {levels!r}"
+        )
+
+    n = len(sub)
+    grand_mean = float(sub[y].mean())
+    groups = [sub.loc[sub[class_var] == lvl, y] for lvl in levels]
+
+    sst = float(((sub[y] - grand_mean) ** 2).sum())
+    ssb = float(sum(len(g) * (g.mean() - grand_mean) ** 2 for g in groups))
+    sse = sst - ssb
+    df_error = n - k
+    mse = sse / df_error if df_error > 0 else float("nan")
+    s_pooled = mse ** 0.5 if mse == mse else float("nan")
+
+    alpha_adj = alpha / (2 * k)
+    tcrit = t_crit(df_error, alpha_adj)
+
+    rows = []
+    for lvl, g in zip(levels, groups):
+        n_i = len(g)
+        mean_i = float(g.mean())
+        half_width = (
+            tcrit * s_pooled * ((k - 1) / (k * n_i)) ** 0.5 if n_i > 0 else float("nan")
+        )
+        udl = grand_mean + half_width
+        ldl = grand_mean - half_width
+        flagged = bool(mean_i > udl or mean_i < ldl) if half_width == half_width else False
+        rows.append(
+            {"group": lvl, "n": n_i, "mean": mean_i, "ldl": ldl, "udl": udl, "flagged": flagged}
+        )
+
+    print("The ANOM Procedure")
+    print()
+    print(f"Number of Groups: {k}")
+    print(f"Grand Mean: {grand_mean:.6f}")
+    print(f"Pooled Standard Deviation: {s_pooled:.6f}")
+    print(f"Alpha: {alpha:.4f}")
+    print(
+        "NOTE: Decision limits use a Bonferroni-corrected t-based "
+        "approximation to the exact studentized maximum modulus critical "
+        "value real SAS ANOM uses -- a conservative (slightly wider-than-"
+        "exact) approximation, not real SAS ANOM's own table/algorithm."
+    )
+    print()
+    print(f"{'Group':<15}{'N':>6}{'Mean':>16}{'LDL':>16}{'UDL':>16}  {'Flag'}")
+    for r in rows:
+        flag = "*" if r["flagged"] else ""
+        print(
+            f"{str(r['group']):<15}{r['n']:>6}{r['mean']:>16.6f}"
+            f"{r['ldl']:>16.6f}{r['udl']:>16.6f}  {flag}"
+        )
+    print()
+
+    xs = list(range(k))
+    labels = [str(r["group"]) for r in rows]
+    means = [r["mean"] for r in rows]
+    udls = [r["udl"] for r in rows]
+    ldls = [r["ldl"] for r in rows]
+    colors = ["red" if r["flagged"] else "tab:blue" for r in rows]
+
+    fig, ax = plt.subplots()
+    ax.step(xs, udls, where="mid", linestyle="--", color="gray", label="UDL")
+    ax.step(xs, ldls, where="mid", linestyle="--", color="gray", label="LDL")
+    ax.axhline(grand_mean, color="green", linestyle="-", linewidth=1, label="Grand Mean")
+    ax.plot(xs, means, color="black", linestyle="-", linewidth=1, zorder=2)
+    ax.scatter(xs, means, c=colors, zorder=3)
+    ax.set_xticks(xs)
+    ax.set_xticklabels(labels)
+    ax.set_xlabel(class_var)
+    ax.set_ylabel(y)
+    ax.set_title("Analysis of Means for " + y)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(out_path)
+    plt.close(fig)
+    print(f"PROC ANOM: saved {out_path}")
+
+    return None
+
+
 def proc_anova_multiway_report(df: pd.DataFrame, y: str, terms: list, class_vars: list):
     """Print a PROC ANOVA-style two-way/N-way ANOVA report for a MODEL
     statement naming 2+ CLASS variables. `terms` is the raw MODEL
