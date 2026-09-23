@@ -3057,6 +3057,99 @@ def proc_cancorr_fit(df: pd.DataFrame, var_list: list, with_list: list) -> pd.Da
     return result
 
 
+def proc_mianalyze_report(df: pd.DataFrame, effect_cols: list, stderr_cols: list) -> pd.DataFrame:
+    """Combine multiple-imputation analysis results via Rubin's rules
+    (PROC MIANALYZE). Unlike every other PROC in this codebase, `df` is
+    not a table of individual observations to fit a model on -- each row
+    is one imputation's already-fit results, wide-format: `effect_cols`
+    (from a MODELEFFECTS statement) names the point-estimate columns and
+    `stderr_cols` (from a parallel STDERR statement, same order, same
+    count -- validated in codegen._gen_proc_mianalyze) names the
+    corresponding standard-error columns. `len(df)` is `m`, the number of
+    imputations.
+
+    For each (effect_col, stderr_col) pair, pools the m rows via the
+    classic Rubin's rules:
+      Q-bar (pooled estimate)     = mean(estimates)
+      U-bar (within-imputation variance) = mean(stderr ** 2)
+      B (between-imputation variance)    = var(estimates, ddof=1)
+      T (total variance)                 = U-bar + (1 + 1/m) * B
+      pooled std error                   = sqrt(T)
+      df (degrees of freedom)            = (m - 1) * (1 + U-bar / ((1 + 1/m) * B)) ** 2
+      FMI (fraction of missing information) = (1 + 1/m) * B / T
+    and a t-based 95% confidence interval `Q-bar +/- t_crit(df) * sqrt(T)`
+    (via this module's own `t_crit`, the same helper PROC MEANS'/
+    SURVEYMEANS' own LCLM/UCLM use). When B is exactly 0 (every imputation
+    produced the identical point estimate), df is reported as infinite --
+    the two estimators agree perfectly, so there's no between-imputation
+    uncertainty to bound the degrees of freedom.
+
+    Prints "The MIANALYZE Procedure" and a "Parameter Estimates" table
+    (one row per MODELEFFECTS/STDERR column pair: pooled Estimate, Std
+    Error, DF, 95% LCLMean/UCLMean, and FMI). Returns that same table as a
+    DataFrame (also usable as OUT=).
+
+    Scope cuts: only this wide-format MODELEFFECTS/STDERR column-pair
+    input form is supported -- real SAS MIANALYZE's `COVB` (covariance-
+    matrix) input and direct combination of raw multiply-imputed datasets
+    are out of scope, and there are no missing-data-pattern diagnostics;
+    the degrees-of-freedom formula above is the classic ("old") Rubin's
+    rules formula, not SAS MIANALYZE's own default small-sample-adjusted
+    df (real SAS MIANALYZE's default EDF= is a further refinement of
+    this)."""
+    m = len(df)
+    if m < 2:
+        raise ValueError(
+            f"PROC MIANALYZE: at least 2 imputations (rows) are required in "
+            f"DATA=, found {m}"
+        )
+
+    print("The MIANALYZE Procedure")
+    print()
+    print("Parameter Estimates")
+    header = (
+        f"{'Parameter':<20}{'Estimate':>14}{'Std Error':>14}{'DF':>10}"
+        f"{'95% LCLMean':>16}{'95% UCLMean':>16}{'FMI':>10}"
+    )
+    print(header)
+
+    rows = []
+    for eff_col, se_col in zip(effect_cols, stderr_cols):
+        estimates = pd.to_numeric(df[eff_col], errors="coerce")
+        stderrs = pd.to_numeric(df[se_col], errors="coerce")
+
+        q_bar = float(estimates.mean())
+        u_bar = float((stderrs ** 2).mean())
+        b = float(estimates.var(ddof=1))
+        t = u_bar + (1 + 1 / m) * b
+        se_pooled = math.sqrt(t) if t >= 0 else float("nan")
+        if b > 0:
+            dof = (m - 1) * (1 + u_bar / ((1 + 1 / m) * b)) ** 2
+        else:
+            dof = float("inf")
+        tcrit = t_crit(dof)
+        lclm = q_bar - tcrit * se_pooled
+        uclm = q_bar + tcrit * se_pooled
+        fmi = (1 + 1 / m) * b / t if t else float("nan")
+
+        rows.append({
+            "Parameter": eff_col,
+            "Estimate": q_bar,
+            "StdErr": se_pooled,
+            "DF": dof,
+            "LCLMean": lclm,
+            "UCLMean": uclm,
+            "FMI": fmi,
+        })
+        dof_str = "Infty" if math.isinf(dof) else f"{dof:.2f}"
+        print(
+            f"{eff_col:<20}{q_bar:>14.4f}{se_pooled:>14.4f}{dof_str:>10}"
+            f"{lclm:>16.4f}{uclm:>16.4f}{fmi:>10.4f}"
+        )
+    print()
+    return pd.DataFrame(rows)
+
+
 def proc_discrim_fit(df: pd.DataFrame, class_var: str, var_names: list) -> pd.DataFrame:
     """Linear discriminant analysis / classification (scikit-learn's
     LinearDiscriminantAnalysis). `class_var` is the single grouping/
