@@ -1364,6 +1364,8 @@ class CodeGen:
             self._gen_proc_nlin(proc)
         elif name == "cancorr":
             self._gen_proc_cancorr(proc)
+        elif name == "stepdisc":
+            self._gen_proc_stepdisc(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -2635,6 +2637,64 @@ class CodeGen:
         self.w(f"_classified = _r.proc_discrim_fit(_df, {class_var!r}, {var_list!r})")
         if out:
             self._store_out(out_raw, out, "_classified")
+
+    def _gen_proc_stepdisc(self, proc: A.ProcStep):
+        """PROC STEPDISC (stepwise discriminant variable selection via
+        Wilks' Lambda, computed directly from group/overall scatter
+        matrices with numpy/pandas -- no scikit-learn model object
+        involved, unlike PROC DISCRIM's LDA). `CLASS groupvar;` names
+        the single grouping variable (required, mirroring PROC DISCRIM's
+        own CLASS requirement) and `VAR var1 var2 ...;` lists the
+        candidate numeric predictors to select among (required, and at
+        least 2 candidates, for selection to be meaningful).
+
+        Only forward selection is implemented (real SAS STEPDISC's
+        default METHOD=STEPWISE also considers removing already-entered
+        variables, and METHOD=BACKWARD starts full and removes -- both
+        out of scope, mirroring PROC REG's own SELECTION=STEPWISE scope
+        cut); an explicit `METHOD=BACKWARD` or `METHOD=STEPWISE`
+        PROC-statement option raises a clear compile error naming the
+        unsupported method, the same style as PROC REG's SELECTION=
+        validation.
+
+        No `OUT=`: real SAS STEPDISC has no canonical "scored dataset"
+        output the way DISCRIM does -- STEPDISC's job is variable
+        *selection*, not classification/scoring -- so this compiler
+        simply reports the selected variable list through the printed
+        report (see runtime.proc_stepdisc_fit's docstring for the
+        selection-algorithm/stopping-rule detail). A documented scope
+        cut, not an oversight."""
+        dsname = self._resolve_ds(proc)
+        class_clause = self._clause(proc, "class")
+        if not class_clause or len(class_clause) != 1:
+            raise CodegenError(
+                "PROC STEPDISC requires a CLASS statement with exactly one variable"
+            )
+        class_var = class_clause[0][0]
+        var_clause = self._clause(proc, "var")
+        if not var_clause:
+            raise CodegenError("PROC STEPDISC requires a VAR statement")
+        var_list = [n for n, _ in var_clause]
+        if len(var_list) < 2:
+            raise CodegenError(
+                "PROC STEPDISC requires at least 2 candidate variables in "
+                "the VAR statement"
+            )
+        method = proc.options.get("method")
+        method = method.lower() if isinstance(method, str) else None
+        if method in ("backward", "stepwise"):
+            raise CodegenError(
+                f"PROC STEPDISC: METHOD={method.upper()} is not supported; "
+                "only forward selection (the default) is implemented"
+            )
+        if method not in (None, "forward"):
+            raise CodegenError(
+                f"PROC STEPDISC: unsupported METHOD={method.upper()}; "
+                "only forward selection (the default) is implemented"
+            )
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(f"_r.proc_stepdisc_fit(_df, {class_var!r}, {var_list!r})")
 
     def _gen_proc_cancorr(self, proc: A.ProcStep):
         """PROC CANCORR (canonical correlation analysis via scikit-learn's

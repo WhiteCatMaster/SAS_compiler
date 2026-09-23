@@ -396,6 +396,35 @@ cross-validated error rate (resubstitution/apparent error rate only), no
 `PRIORS=` (equal priors, scikit-learn's default), no `POOL=` (LDA always
 pools covariance across classes), and no quadratic discriminant analysis
 (real SAS's `METHOD=` option)),
+`STEPDISC` (stepwise discriminant variable selection via Wilks' Lambda,
+computed directly from the data with numpy/pandas -- `CLASS groupvar;`
+names the single grouping variable (required, mirroring `DISCRIM`'s own
+`CLASS` requirement) and `VAR var1 var2 ...;` lists the candidate
+numeric predictors to select among (required, at least 2 candidates).
+At each step, for every not-yet-selected candidate, Wilks' Lambda —
+`det(W) / det(T)`, where `W` is the pooled within-group scatter matrix
+and `T` is the total scatter matrix of the currently-considered
+variable set — is computed for {already-selected variables + that
+candidate}; whichever candidate *minimizes* the resulting Lambda is
+entered. Selection stops once the best remaining candidate would not
+decrease Lambda by more than a fixed absolute improvement threshold
+(0.0001) versus the previous step, or once there are no candidates
+left. Always prints "The STEPDISC Procedure" with a step-by-step entry
+log (variable entered and the resulting Wilks' Lambda at each step)
+and a final "Selected Variables" summary. Scope cuts: only
+`METHOD=FORWARD` (the default) is implemented — real SAS STEPDISC's
+`METHOD=BACKWARD` and the default `METHOD=STEPWISE` also consider
+*removing* already-entered variables, which isn't implemented here, so
+an explicit `METHOD=BACKWARD`/`METHOD=STEPWISE` raises a compile error
+naming the unsupported method rather than being approximated; no
+`SLENTRY=`/`SLSTAY=` significance-level-based stopping rule (real SAS
+STEPDISC converts Lambda to an approximate F statistic and tests it
+against a significance level — a simple fixed absolute
+Lambda-improvement threshold is used instead); no partial/pooled/
+average R-square statistics; no `PRIORS=`; and no `OUT=` — real SAS
+STEPDISC has no canonical "scored dataset" the way `DISCRIM` does,
+since STEPDISC's job is variable *selection*, not classification, so
+the selected variables are reported only through the printed report),
 `HPSPLIT` (decision tree classification via scikit-learn's
 `DecisionTreeClassifier` — `CLASS target;` names the single categorical
 response variable (required, mirroring `DISCRIM`'s `CLASS groupvar;`
@@ -696,7 +725,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `FORMAT`/`TRANSPOSE`/`IMPORT`/`EXPORT`/`DATASETS`/`UNIVARIATE`/`RANK`/
   `CORR`/`REG`/`LOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
-  `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
+  `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`STEPDISC`/`MIXED`/
   `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
