@@ -207,7 +207,31 @@ Somers' D, `OUTPUT OUT= P=` for predicted probabilities, and a
 `CLASS var1 var2;` statement that dummy-encodes categorical predictors
 — drop-first indicator columns — before fitting; scope cut:
 the Percent Concordant/Discordant/Tied, Gamma, and Tau-a figures real
-PROC LOGISTIC also prints there are not computed), `GLM` (OLS via
+PROC LOGISTIC also prints there are not computed), `SURVEYLOGISTIC`
+(survey-weighted binary logistic regression -- same `MODEL y = x1 x2
+...;` parsing as `LOGISTIC`/`REG` (plain numeric predictors, no
+`CLASS` support) plus an optional `WEIGHT wtvar;` statement; fit via
+`statsmodels`' `GLM(..., family=sm.families.Binomial(), var_weights=...)`
+rather than `sm.Logit`, so the `WEIGHT` column scales each row's
+contribution to the variance (the right interpretation for a survey
+sampling weight) instead of being treated as a replicated-observation
+count (`freq_weights`, a different and wrong convention here); when
+`WEIGHT` is omitted every row gets weight 1, equivalent to plain
+unweighted logistic regression (matching the `SURVEYMEANS`/
+`SURVEYFREQ`/`SURVEYSELECT`-style "weight omitted means weight 1"
+convention elsewhere in this compiler). Prints a "The SURVEYLOGISTIC
+Procedure" header, the fitted model's summary table, an "Odds Ratio
+Estimates" section, and a Log Likelihood/Deviance line; supports
+`OUTPUT OUT= P=` for predicted probabilities via the same machinery
+`REG`/`LOGISTIC`/`GLM` use. Scope cut, documented explicitly because
+it's a real statistical simplification: real PROC SURVEYLOGISTIC's
+whole point is a complex survey design -- `STRATA`/`CLUSTER`
+statements and Taylor-series linearization standard errors that
+account for stratification/clustering -- none of which is implemented;
+`STRATA`/`CLUSTER` raise a clear compile error rather than being
+silently ignored, and the standard errors/p-values reported are the
+weighted-GLM model's own model-based standard errors, not a
+design-based variance estimate), `GLM` (OLS via
 statsmodels like `REG`, plus a `CLASS var1 var2;` statement that
 dummy-encodes categorical predictors — drop-first indicator columns —
 before fitting; same `OUTPUT OUT= P=/R=` support), and `FASTCLUS`
@@ -694,7 +718,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   time).
 - PROC steps beyond `PRINT`/`CONTENTS`/`SORT`/`MEANS`/`SUMMARY`/`FREQ`/`APPEND`/
   `FORMAT`/`TRANSPOSE`/`IMPORT`/`EXPORT`/`DATASETS`/`UNIVARIATE`/`RANK`/
-  `CORR`/`REG`/`LOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
+  `CORR`/`REG`/`LOGISTIC`/`SURVEYLOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
   `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT` raise a clear
