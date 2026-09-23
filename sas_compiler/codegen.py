@@ -1374,6 +1374,8 @@ class CodeGen:
             self._gen_proc_probit(proc)
         elif name == "varclus":
             self._gen_proc_varclus(proc)
+        elif name == "kde":
+            self._gen_proc_kde(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -2679,6 +2681,38 @@ class CodeGen:
         self.w(f"_scored = _r.proc_factor_fit(_df, {var_list!r}, n={n!r})")
         if out:
             self._store_out(out_raw, out, "_scored")
+
+    def _gen_proc_kde(self, proc: A.ProcStep):
+        """PROC KDE (univariate kernel density estimation via scipy's
+        gaussian_kde). VAR names exactly one numeric variable -- real SAS
+        KDE also supports a BIVAR statement for two-variable joint density
+        estimation, which is an explicit scope cut here, so more than one
+        VAR variable (or no VAR statement at all) raises a clear compile
+        error rather than being silently mishandled.
+
+        OUT= is read as a plain PROC-statement option here (real SAS
+        KDE's own OUT= option shape -- unlike PRINCOMP/PLS, real KDE has
+        no OUTPUT OUT= statement, so there's no dual form to support; this
+        mirrors only the `proc.options.get("out")` half of PRINCOMP/PLS's
+        handling)."""
+        dsname = self._resolve_ds(proc)
+        var_clause = self._clause(proc, "var")
+        if not var_clause or len(var_clause) != 1:
+            raise CodegenError(
+                "PROC KDE requires exactly one VAR variable "
+                "(BIVAR two-variable joint density estimation is not supported)"
+            )
+        var = var_clause[0][0]
+        out = None
+        out_raw = None
+        if isinstance(proc.options.get("out"), str):
+            out = normalize_dsname(proc.options["out"])
+            out_raw = proc.options["out"]
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(f"_kde_grid = _r.proc_kde_fit(_df, {var!r})")
+        if out:
+            self._store_out(out_raw, out, "_kde_grid")
 
     def _gen_proc_discrim(self, proc: A.ProcStep):
         """PROC DISCRIM (linear discriminant analysis / classification via

@@ -3004,6 +3004,67 @@ def proc_factor_fit(df: pd.DataFrame, cols: list, n: int | None = None) -> pd.Da
     return result
 
 
+def proc_kde_fit(df: pd.DataFrame, var: str, gridsize: int = 401) -> pd.DataFrame:
+    """PROC KDE, scoped down to univariate density estimation only: real
+    SAS KDE also supports a BIVAR statement for two-variable joint density
+    estimation, which is out of scope here (rejected at codegen time --
+    see _gen_proc_kde).
+
+    Fits `scipy.stats.gaussian_kde` on `var`'s non-missing (numeric-coerced)
+    values using scipy's own default bandwidth rule (Scott's rule) --
+    real SAS KDE's METHOD=/BWM=/SJPI bandwidth-tuning options are not
+    implemented; only the library default is available here.
+
+    Evaluates the fitted density over an evenly spaced grid of `gridsize`
+    points spanning the variable's observed min..max (default 401,
+    matching roughly real SAS KDE's own default GRIDSIZE=401).
+
+    Prints "The KDE Procedure" plus a short summary (N observations used,
+    the bandwidth scipy chose, and the min/max/mean of the fitted density
+    grid) rather than the full grid -- a 401-row table is too long to be
+    useful on the console, and the full grid is available via OUT=/the
+    returned DataFrame instead.
+
+    Returns a DataFrame with "Value" (the grid points) and "Density" (the
+    fitted density at each grid point) columns -- this compiler's own
+    column names, not an attempt to reproduce every column of real SAS
+    KDE's OUT= dataset."""
+    from scipy.stats import gaussian_kde
+
+    if var not in df.columns:
+        raise ValueError(f"PROC KDE: VAR={var!r} is not a column in the input dataset")
+
+    s = pd.to_numeric(df[var], errors="coerce").dropna()
+    if len(s) < 2:
+        raise ValueError(
+            f"PROC KDE: VAR={var!r} has too few non-missing observations "
+            f"({len(s)}) to estimate a density"
+        )
+    if s.nunique() < 2:
+        raise ValueError(
+            f"PROC KDE: VAR={var!r} has zero variance (every non-missing "
+            "value is identical) -- gaussian_kde requires some variation "
+            "in the data"
+        )
+
+    kde = gaussian_kde(s.to_numpy())
+    grid = np.linspace(s.min(), s.max(), gridsize)
+    density = kde(grid)
+    bandwidth = float(np.sqrt(kde.covariance[0, 0]))
+
+    print("The KDE Procedure")
+    print(f"Variable: {var}")
+    print(f"N observations used: {len(s)}")
+    print(f"Bandwidth: {bandwidth}")
+    print(
+        f"Density: min={density.min()}  max={density.max()}  "
+        f"mean={density.mean()}"
+    )
+    print()
+
+    return pd.DataFrame({"Value": grid, "Density": density})
+
+
 def proc_pls_fit(df: pd.DataFrame, y: str, xs: list, nfac: int | None = None) -> pd.DataFrame:
     """Partial least squares regression (scikit-learn's PLSRegression).
     Structurally a regression method (a required response `y`, unlike
