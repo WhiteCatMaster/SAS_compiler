@@ -2969,6 +2969,100 @@ def proc_mixed_fit(df: pd.DataFrame, y: str, xs: list, subject_var: str):
     return None
 
 
+def proc_varcomp_fit(df: pd.DataFrame, y: str, group_var: str):
+    """Print a PROC VARCOMP-style variance components report for the
+    simplest, most common case: a one-way random-effects model with a
+    single CLASS grouping variable (`METHOD=TYPE1`, real SAS VARCOMP's own
+    default -- the classic ANOVA method-of-moments estimator; REML/ML/
+    MIVQUE0/GRR and multi-factor nested/crossed models are out of scope,
+    rejected at codegen time).
+
+    Reuses the exact one-way Sum-of-Squares/DF/Mean-Square decomposition
+    PROC ANOVA's own proc_anova_oneway_report computes (Mean Square
+    Between = MSA, Mean Square Error/Within = MSE), then applies the
+    standard unbiased method-of-moments variance component formulas for
+    a one-way random-effects model:
+
+        sigma2_error = MSE
+        sigma2_group = (MSA - MSE) / n0
+
+    where, with `a` groups and `n_i` observations in group i
+    (N = sum(n_i)):
+
+        n0 = (N - sum(n_i**2) / N) / (a - 1)
+
+    the standard "average group size" adjustment for unbalanced designs
+    (real SAS VARCOMP's own TYPE1 method formula; for a balanced design
+    n0 reduces to the common group size). If the raw sigma2_group comes
+    out negative -- which can happen with this method-of-moments estimator
+    when there is little true between-group variance -- it is reported as
+    0 in the printed table (clamped, like real SAS VARCOMP itself does),
+    with a note that the raw unclamped estimate was negative.
+
+    Returns None (print-only, like PROC TTEST/ANOVA/CLUSTER/NLIN in this
+    codebase -- no OUTPUT OUT=)."""
+    sub = df[[group_var, y]].copy()
+    sub[y] = pd.to_numeric(sub[y], errors="coerce")
+    sub = sub.dropna()
+
+    levels = sorted(sub[group_var].dropna().unique().tolist())
+    a = len(levels)
+    if a < 2:
+        raise ValueError(
+            f"PROC VARCOMP: CLASS variable {group_var!r} must have at least "
+            f"2 non-missing levels, found {a}: {levels!r}"
+        )
+
+    groups = [sub.loc[sub[group_var] == lvl, y] for lvl in levels]
+    n_i = [len(g) for g in groups]
+    n = len(sub)
+
+    print("The VARCOMP Procedure")
+    print()
+    print("Class Level Information")
+    print(f"  Class     Levels    Values")
+    print(f"  {group_var:<10}{a:<10}{' '.join(str(lvl) for lvl in levels)}")
+    print()
+    print(f"Dependent Variable: {y}")
+    print()
+
+    ybar = sub[y].mean()
+    sst = float(((sub[y] - ybar) ** 2).sum())
+    ssa = float(sum(len(g) * (g.mean() - ybar) ** 2 for g in groups))
+    sse = sst - ssa
+
+    df_model = a - 1
+    df_error = n - a
+
+    msa = ssa / df_model if df_model else float("nan")
+    mse = sse / df_error if df_error else float("nan")
+
+    n0 = (n - sum(ni ** 2 for ni in n_i) / n) / df_model
+
+    sigma2_error = mse
+    sigma2_group_raw = (msa - mse) / n0
+    negative_clamped = sigma2_group_raw < 0
+    sigma2_group = max(0.0, sigma2_group_raw)
+
+    total = sigma2_group + sigma2_error
+    pct_group = (sigma2_group / total * 100) if total else float("nan")
+    pct_error = (sigma2_error / total * 100) if total else float("nan")
+
+    print("Variance Components Estimates")
+    print(f"{'Variance Component':<20}{'Estimate':>16}{'Percent of Total':>20}")
+    print(f"{'Var(' + group_var + ')':<20}{sigma2_group:>16.6f}{pct_group:>20.6f}")
+    print(f"{'Var(Error)':<20}{sigma2_error:>16.6f}{pct_error:>20.6f}")
+    print()
+    if negative_clamped:
+        print(
+            f"NOTE: the raw (unclamped) Var({group_var}) estimate was "
+            f"negative ({sigma2_group_raw:.6f}); reported as 0."
+        )
+        print()
+
+    return None
+
+
 # ---------------- LIBNAME / real database integration ----------------
 DB_LIBS: dict = {}
 
