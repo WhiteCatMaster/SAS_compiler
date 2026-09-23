@@ -312,7 +312,27 @@ requests contributes all of its rows rather than erroring; `OUT=` is
 required, like real SAS. Scope cuts: only `METHOD=SRS` is implemented
 — systematic, PPS, and SAS's other sampling methods are not — and
 there is no `OUTALL=`/`SELECTALL` or other advanced option support),
-and `ARIMA` (ARIMA time series modeling/forecasting via
+`SURVEYFREQ` (survey-weighted one-way frequency tables — a single
+`TABLES var;` variable (required; two-way `TABLES a*b;` crosstabs are
+out of scope) plus an optional `WEIGHT wtvar;` naming a numeric survey
+weight column; omitting `WEIGHT` treats every row as weight 1, the same
+unweighted-fallback convention used elsewhere in this compiler for an
+optional `WEIGHT` statement. For each category, prints the weighted
+Frequency (sum of weights in that category), Percent (of the total
+weight), and Std Err of Percent under "The SURVEYFREQ Procedure"
+header, and an optional `OUTPUT OUT=ds;` writes the same one row per
+category with columns `<var>`/`Frequency`/`Percent`/`StdErr`. Scope
+cuts: only a plain `WEIGHT` statement is supported — no `STRATA`/
+`CLUSTER` design statements (both raise a clear error rather than being
+silently ignored) and no `VARMETHOD=` — and the standard error is a
+simplified simple-random-sample-with-replacement (SRSWR) Taylor-
+linearization approximation of the weighted-proportion ratio estimator
+(every row treated as one independent SRSWR draw carrying its own
+weight, ignoring finite-population correction and any design
+structure), not real SURVEYFREQ's own design-based Taylor-series
+variance estimator; there is also no confidence-interval or
+chi-square-test option support for two-way tables since two-way tables
+themselves are out of scope here), and `ARIMA` (ARIMA time series modeling/forecasting via
 statsmodels — scoped hard to a single batch-mode `IDENTIFY`/`ESTIMATE`/
 `FORECAST` block: `IDENTIFY VAR=var;` names the series, `ESTIMATE
 P=p D=d Q=q;` fits `ARIMA(p, d, q)` (any subset of `P=`/`D=`/`Q=`
@@ -696,7 +716,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `FORMAT`/`TRANSPOSE`/`IMPORT`/`EXPORT`/`DATASETS`/`UNIVARIATE`/`RANK`/
   `CORR`/`REG`/`LOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
-  `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
+  `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
   `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.

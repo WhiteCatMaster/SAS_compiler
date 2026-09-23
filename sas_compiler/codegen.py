@@ -1364,6 +1364,8 @@ class CodeGen:
             self._gen_proc_nlin(proc)
         elif name == "cancorr":
             self._gen_proc_cancorr(proc)
+        elif name == "surveyfreq":
+            self._gen_proc_surveyfreq(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -3360,6 +3362,50 @@ class CodeGen:
             f"seed={seed_val!r}, strata={strata_list!r})"
         )
         self._store_out(out_raw, out, "_df")
+
+    def _gen_proc_surveyfreq(self, proc: A.ProcStep):
+        dsname = self._resolve_ds(proc)
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+
+        if self._clause(proc, "strata") is not None:
+            raise CodegenError(
+                "PROC SURVEYFREQ: STRATA is not supported (only a plain "
+                "WEIGHT statement is -- no STRATA/CLUSTER design "
+                "information, no VARMETHOD=)"
+            )
+        if self._clause(proc, "cluster") is not None:
+            raise CodegenError(
+                "PROC SURVEYFREQ: CLUSTER is not supported (only a plain "
+                "WEIGHT statement is -- no STRATA/CLUSTER design "
+                "information, no VARMETHOD=)"
+            )
+
+        tables_raw = self._clause(proc, "tables")
+        if not tables_raw:
+            raise CodegenError("PROC SURVEYFREQ requires a TABLES statement")
+        table_part = tables_raw.split("/", 1)[0].strip()
+        requested = table_part.split()
+        if len(requested) != 1 or "*" in table_part:
+            raise CodegenError(
+                "PROC SURVEYFREQ only supports a single one-way TABLES "
+                "variable here (e.g. 'tables var;'); two-way 'tables a*b;' "
+                "crosstabs are out of scope"
+            )
+        var = requested[0]
+
+        weight_clause = self._clause(proc, "weight")
+        weight_var = weight_clause[0][0] if weight_clause else None
+
+        output_clause = self._clause(proc, "output")
+        out = output_clause.get("out") if output_clause else None
+
+        self.w(
+            f"_sf_out = _r.proc_surveyfreq_report(_df, {var!r}, "
+            f"weight_var={weight_var!r})"
+        )
+        if out:
+            self._store_out(output_clause.get("out_raw"), out, "_sf_out")
 
     def _opt_src(self, raw: str | None, flat: str) -> str:
         """Like _proc_src but for BASE=/DATA= style options carrying a raw
