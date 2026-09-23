@@ -1364,6 +1364,8 @@ class CodeGen:
             self._gen_proc_nlin(proc)
         elif name == "cancorr":
             self._gen_proc_cancorr(proc)
+        elif name == "loess":
+            self._gen_proc_loess(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -2291,6 +2293,68 @@ class CodeGen:
             out_stats_lit = repr(self._output_stat_dict(output_clause))
         self.w(
             f"_scored = _r.proc_quantreg_fit(_df, {y!r}, {xs!r}, quantile={quantile!r}, "
+            f"out_stats={out_stats_lit})"
+        )
+        if out:
+            self._store_out(output_clause.get("out_raw"), out, "_scored")
+
+    def _gen_proc_loess(self, proc: A.ProcStep):
+        """PROC LOESS (local regression smoothing via statsmodels'
+        smoothers_lowess.lowess) -- structurally closest to PROC REG
+        (MODEL y = x; is required and parsed via _parse_model_stmt, and
+        OUTPUT OUT= P=/R= reuses the same generic _output_stat_dict/
+        _store_out machinery), but unlike every other MODEL-using PROC
+        here, LOESS is scoped to *exactly one* numeric predictor -- real
+        SAS LOESS does support multivariate local regression, but that's
+        a deliberate, documented scope cut here, so MODEL y = x1 x2 ...;
+        naming more than one predictor is rejected at compile time.
+
+        SMOOTH= (a PROC-statement option, real SAS LOESS's own name for
+        its local smoothing-window-fraction tuning parameter) maps
+        directly onto lowess's own `frac` parameter and is resolved here
+        at codegen time to an explicit float when given (validated to be
+        strictly between 0 and 1); when omitted, an explicit None is
+        passed through and runtime.proc_loess_fit defaults it to 0.3
+        (statsmodels' own lowess default) -- real SAS LOESS instead
+        defaults to an automatic AICC-/GCV-selected smoothing parameter,
+        which is out of scope here.
+
+        OUTPUT OUT= P= (fitted/smoothed values) reuses PROC REG's own
+        OUTPUT OUT= machinery. R= (residual, y - fitted) is also
+        supported here even though real SAS LOESS's own OUTPUT statement
+        doesn't have an R= keyword (its keywords are P=/L95=/U95=/etc.)
+        -- a residual is a residual, computed the same straightforward
+        way REG's R= is."""
+        dsname = self._resolve_ds(proc)
+        model_raw = self._clause(proc, "model")
+        if not model_raw:
+            raise CodegenError("PROC LOESS requires a MODEL statement")
+        y, xs = self._parse_model_stmt(model_raw)
+        if len(xs) != 1:
+            raise CodegenError(
+                "PROC LOESS: MODEL statement must name exactly one predictor "
+                "(multivariate local regression is not supported); got "
+                f"{len(xs)} ({' '.join(xs) if xs else '<none>'})"
+            )
+        smooth_raw = proc.options.get("smooth")
+        if isinstance(smooth_raw, str):
+            smooth = float(smooth_raw)
+            if not 0.0 < smooth <= 1.0:
+                raise CodegenError(
+                    f"PROC LOESS: SMOOTH={smooth!r} must be strictly between 0 and 1"
+                )
+        else:
+            smooth = None
+        output_clause = self._clause(proc, "output")
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        out_stats_lit = "None"
+        out = None
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            out_stats_lit = repr(self._output_stat_dict(output_clause))
+        self.w(
+            f"_scored = _r.proc_loess_fit(_df, {y!r}, {xs[0]!r}, smooth={smooth!r}, "
             f"out_stats={out_stats_lit})"
         )
         if out:

@@ -524,12 +524,41 @@ expression is treated as an x-variable pulled from the data. Fits via
 (estimate + approximate standard error) plus a residual-sum-of-squares/
 R-square summary line. Scope cut: no `OUTPUT OUT=` (real NLIN's OUTPUT
 statement has many derivative-/confidence-interval-related keywords out
-of scope here) — `NLIN` is print-only, like `TTEST`/`ANOVA`/`CLUSTER`).
+of scope here) — `NLIN` is print-only, like `TTEST`/`ANOVA`/`CLUSTER`),
+and `LOESS` (local regression smoothing via statsmodels'
+`smoothers_lowess.lowess` — structurally closest to `REG` (`MODEL y = x;`
+is required and parsed via the same `_parse_model_stmt` machinery, and
+`OUTPUT OUT= P=/R=` reuses `REG`'s own `OUTPUT OUT=` support), but scoped
+to exactly one numeric predictor — real SAS LOESS does support
+multivariate local regression via more than one `MODEL` predictor, but
+that's a deliberate scope cut here, and naming more than one predictor
+raises a clear compile error. A `SMOOTH=` PROC-statement option (real SAS
+LOESS's own name for its local smoothing-window-fraction tuning
+parameter) maps directly onto `lowess`'s own `frac` parameter — a float
+strictly between 0 and 1; omitted, it defaults to `0.3`, statsmodels' own
+`lowess` default — real SAS LOESS instead defaults to an automatic
+AICC-/GCV-selected smoothing parameter, which is out of scope here.
+Prints "The LOESS Procedure", the smoothing parameter used, and a
+training-data R-Square of the fitted (smoothed) values against the
+actual `y` values (`sklearn.metrics.r2_score`), in the spirit of how
+`PLS` reports its own R-Square — this compiler's own simple fit-quality
+summary, not an attempt to reproduce real SAS LOESS's own richer
+ANOVA-style lack-of-fit table. `OUTPUT OUT= P=` (fitted/smoothed values)
+and `R=` (`y` minus fitted, computed directly — real SAS LOESS's own
+OUTPUT statement doesn't actually have an `R=` keyword; its keywords are
+`P=`/`L95=`/`U95=`/etc., but a residual is a residual) mirror `REG`'s own
+`OUTPUT OUT=` support. Scope cuts: a single numeric predictor only (no
+multivariate local regression); `SMOOTH=` is a fixed, user-supplied
+fraction — no automatic AICC-/GCV-based smoothing-parameter selection; no
+confidence bands / `CLM`/`CLI` interval output; and no `DEGREE=`
+local-polynomial-degree option — `lowess` always fits a local linear
+(degree 1) regression, matching real SAS LOESS's own default `DEGREE=1`
+but not exposing the `DEGREE=2` local-quadratic alternative).
 `MODEL y = x1 x2
 ...;` is the shared syntax for `REG`, `LOGISTIC`, `GLM`, `ANOVA`,
-`GENMOD`, `ROBUSTREG`, `QUANTREG`, `MIXED`, `PLS`, and `HPSPLIT` (`NLIN`
-uses its own `MODEL y = <expr>;` shape, described above, not this shared
-one).
+`GENMOD`, `ROBUSTREG`, `QUANTREG`, `MIXED`, `PLS`, `HPSPLIT`, and `LOESS`
+(scoped to a single predictor for `LOESS` only; `NLIN` uses its own
+`MODEL y = <expr>;` shape, described above, not this shared one).
 
 **Real databases:** `LIBNAME libref "path/to/file.db";` connects a
 libref to an actual SQLite database file, `LIBNAME libref
@@ -697,7 +726,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `CORR`/`REG`/`LOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`ARIMA`/`LIFETEST`/`PHREG`/`DISCRIM`/`MIXED`/
-  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT` raise a clear
+  `TIMESERIES`/`PLS`/`NLIN`/`CANCORR`/`QUANTREG`/`HPSPLIT`/`LOESS` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),
