@@ -1550,7 +1550,29 @@ class Parser:
             if self.peek().type == TokType.IDENT and self.peek(1).type == TokType.OP and self.peek(1).value == "=":
                 key = self.advance().value.lower()
                 self.advance()
-                if name == "quantreg" and key == "quantile":
+                if name == "npvar" and key == "h0":
+                    if key in options:
+                        raise self._err("PROC NPVAR H0= may be specified only once")
+                    # H0= is a numeric constant for PROC NPVAR.  Keep the
+                    # sign attached to the value (the generic PROC-option
+                    # parser below otherwise consumes '-' as the value and
+                    # leaves the number to be mistaken for another option),
+                    # and retain non-numeric text so codegen can issue a
+                    # clear compile-time error rather than silently guessing.
+                    sign = 1.0
+                    if (self.peek().type == TokType.OP
+                            and self.peek().value in ("-", "+")):
+                        if self.advance().value == "-":
+                            sign = -1.0
+                    if self.peek().type == TokType.NUMBER:
+                        options[key] = sign * float(self.advance().value)
+                    elif self.peek().type == TokType.IDENT:
+                        options[key] = self._read_dotted_name()
+                    else:
+                        options[key] = (self.advance().value
+                                        if self.peek().type not in (TokType.SEMI, TokType.EOF)
+                                        else "")
+                elif name == "quantreg" and key == "quantile":
                     # QUANTILE= may be given as a single value or (out of
                     # scope here) a space-separated / parenthesized list of
                     # several quantiles, e.g. QUANTILE=0.25 0.5 0.75 or
@@ -1759,6 +1781,22 @@ class Parser:
                         self.advance()
                 clauses.append(("factors", entries))
                 self.skip_to_semi()
+            elif ckw == "var" and name == "npvar":
+                # NPVAR's VAR statement is intentionally numeric-only.  The
+                # generic clause parser below tolerates trailing punctuation
+                # (which is useful for other PROC grammars); parsing this one
+                # strictly prevents `VAR x $;` or a stray slash/operator from
+                # being silently discarded before codegen sees it.
+                self.advance()
+                names = []
+                while self.peek().type not in (TokType.SEMI, TokType.EOF):
+                    if self.peek().type != TokType.IDENT:
+                        raise self._err(
+                            "PROC NPVAR VAR accepts numeric variable names only"
+                        )
+                    names.append((self.advance().value.lower(), False))
+                clauses.append(("var", names))
+                self.skip_to_semi()
             elif ckw in ("var", "by", "class", "id", "freq", "with", "strata", "weight",
                          "modeleffects", "stderr"):
                 self.advance()
@@ -1923,7 +1961,7 @@ class Parser:
                 else:
                     info["stats"].append((key, None, names))
             else:
-                self.advance()
+                info.setdefault("unsupported_tokens", []).append(self.advance().value)
         self.skip_to_semi()
         return info
 

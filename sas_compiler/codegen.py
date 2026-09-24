@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 import itertools
+import math
 import os
 import re
 
@@ -1343,6 +1344,8 @@ class CodeGen:
             self._gen_proc_standard(proc)
         elif name == "npar1way":
             self._gen_proc_npar1way(proc)
+        elif name == "npvar":
+            self._gen_proc_npvar(proc)
         elif name == "princomp":
             self._gen_proc_princomp(proc)
         elif name == "factor":
@@ -2331,6 +2334,143 @@ class CodeGen:
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         self.w(f"_r.proc_npar1way_report(_df, {var_names!r}, {class_var!r})")
+
+    def _gen_proc_npvar(self, proc: A.ProcStep):
+        """Generate the deliberately small, one-sample PROC NPVAR subset.
+
+        The supported grammar is deliberately explicit rather than permissive:
+        ``VAR`` names one or more numeric response variables, ``H0=`` is a
+        finite numeric constant (default 0), and the ``WILCOXON``/``SIGN``
+        PROC options select the two implemented two-sided location tests.
+        With neither test selected both are run, matching the useful default
+        of SAS's one-sample location-test reporting.  ``WHERE`` and an optional
+        ``OUTPUT OUT=``/``OUT=`` are supported; classification, paired data,
+        BY groups, weights, exact-test controls, confidence intervals, and all
+        other real PROC NPVAR options/statements are rejected here instead of
+        being silently ignored.
+        """
+
+        # VAR is intentionally required.  Requiring the statement keeps a
+        # typo from turning a character/metadata column into an analysis
+        # variable and makes this compiler's supported subset unambiguous.
+        var_clauses = [payload for kind, payload in proc.clauses if kind == "var"]
+        if not var_clauses:
+            raise CodegenError("PROC NPVAR requires a VAR statement naming one or more numeric variables")
+        if len(var_clauses) > 1:
+            raise CodegenError("PROC NPVAR supports only one VAR statement")
+        var_names = [name for name, _ in var_clauses[0]]
+        if not var_names:
+            raise CodegenError("PROC NPVAR requires a VAR statement naming one or more numeric variables")
+        if len(set(var_names)) != len(var_names):
+            raise CodegenError("PROC NPVAR VAR statement contains a duplicate variable name")
+
+        allowed_clauses = {"var", "where", "output"}
+        if sum(1 for kind, _payload in proc.clauses if kind == "where") > 1:
+            raise CodegenError("PROC NPVAR supports only one WHERE statement")
+        for kind, _payload in proc.clauses:
+            if kind not in allowed_clauses:
+                raise CodegenError(
+                    f"PROC NPVAR does not support the {kind.upper()} statement; "
+                    "supported statements are VAR, WHERE, and OUTPUT OUT="
+                )
+
+        allowed_options = {
+            "data", "h0", "wilcoxon", "sign", "out", "obs", "firstobs",
+        }
+        for key, value in proc.options.items():
+            if key not in allowed_options:
+                raise CodegenError(
+                    f"PROC NPVAR does not support option {key.upper()}; "
+                    "supported options are DATA=, H0=, WILCOXON, SIGN, OUT=, "
+                    "OBS=, and FIRSTOBS="
+                )
+            if key in ("wilcoxon", "sign") and value is not True:
+                raise CodegenError(
+                    f"PROC NPVAR option {key.upper()} is a flag and does not take a value"
+                )
+            if key in ("obs", "firstobs"):
+                if isinstance(value, str):
+                    if not value.isdigit():
+                        raise CodegenError(
+                            f"PROC NPVAR {key.upper()}= must be a positive integer"
+                        )
+                    limit = int(value)
+                else:
+                    try:
+                        if isinstance(value, float) and not value.is_integer():
+                            raise ValueError
+                        limit = int(value)
+                    except (TypeError, ValueError):
+                        raise CodegenError(
+                            f"PROC NPVAR {key.upper()}= must be a positive integer"
+                        ) from None
+                if limit < 1:
+                    raise CodegenError(f"PROC NPVAR {key.upper()}= must be a positive integer")
+
+        h0_raw = proc.options.get("h0", 0.0)
+        if isinstance(h0_raw, bool):
+            raise CodegenError("PROC NPVAR H0= must be a finite numeric constant")
+        try:
+            h0 = float(h0_raw)
+        except (TypeError, ValueError, OverflowError):
+            raise CodegenError(
+                f"PROC NPVAR H0= must be a finite numeric constant, got {h0_raw!r}"
+            ) from None
+        if not math.isfinite(h0):
+            raise CodegenError("PROC NPVAR H0= must be a finite numeric constant")
+
+        tests = []
+        if proc.options.get("wilcoxon") is True:
+            tests.append("wilcoxon")
+        if proc.options.get("sign") is True:
+            tests.append("sign")
+        if not tests:
+            # Run both useful one-sample location tests when the source does
+            # not select one; this compiler's documented default is explicit.
+            tests = ["wilcoxon", "sign"]
+
+        # OUTPUT has a deliberately small, documented shape: one result row
+        # per VAR/test pair.  Statistic-selection keywords are not guessed at.
+        output_clauses = [payload for kind, payload in proc.clauses if kind == "output"]
+        if len(output_clauses) > 1:
+            raise CodegenError("PROC NPVAR supports only one OUTPUT statement")
+        output_clause = output_clauses[0] if output_clauses else None
+        if output_clause is not None:
+            if output_clause.get("unsupported_tokens"):
+                raise CodegenError(
+                    "PROC NPVAR OUTPUT supports only OUT=<dataset>; "
+                    "unsupported OUTPUT syntax was rejected"
+                )
+            if output_clause.get("stats"):
+                raise CodegenError(
+                    "PROC NPVAR OUTPUT statistic-selection options are not supported; "
+                    "use OUTPUT OUT= to write the standard result rows"
+                )
+            if not output_clause.get("out"):
+                raise CodegenError("PROC NPVAR OUTPUT requires OUT=<dataset>")
+
+        proc_out = proc.options.get("out")
+        if proc_out is not None and not isinstance(proc_out, str):
+            raise CodegenError("PROC NPVAR OUT= must name a dataset")
+        if proc_out is not None and output_clause is not None:
+            raise CodegenError(
+                "PROC NPVAR accepts OUTPUT OUT= or the PROC-level OUT= alias, not both"
+            )
+        # Resolve DATA= only after syntax validation, so a malformed PROC gets
+        # the useful statement/option diagnostic instead of a secondary
+        # "no prior dataset" error.
+        dsname = self._resolve_ds(proc)
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_npvar_result = _r.proc_npvar_report(_df, {var_names!r}, "
+            f"h0={h0!r}, tests={tests!r})"
+        )
+        if output_clause is not None:
+            out = output_clause["out"]
+            self._store_out(output_clause.get("out_raw"), out, "_npvar_result")
+        elif proc_out is not None:
+            self._store_out(proc_out, normalize_dsname(proc_out), "_npvar_result")
 
     def _gen_proc_reg(self, proc: A.ProcStep):
         dsname = self._resolve_ds(proc)

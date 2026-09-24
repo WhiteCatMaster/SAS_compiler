@@ -522,7 +522,29 @@ more than 2; no `OUT=` dataset. Scope cut: only this default
 Wilcoxon/Kruskal-Wallis behavior is implemented — `EDF`, `MEDIAN`,
 `SAVAGE`, and other NPAR1WAY test-selection options are not, and the
 printed Wilcoxon two-sample statistic is scipy's Mann-Whitney U
-rather than SAS's normalized S statistic), and `PRINCOMP` (principal
+rather than SAS's normalized S statistic), and `NPVAR` (one-sample
+nonparametric location tests — `VAR var1 var2 ...;` is required and
+names numeric response variables; `H0=` supplies a finite null location
+and defaults to 0; `WILCOXON` computes the two-sided one-sample
+Wilcoxon signed-rank test, discarding values equal to H0 and using
+average ranks for tied absolute differences, with the printed `S`
+following SAS's `W+ - n(n+1)/4` convention; `SIGN` computes the exact
+two-sided binomial sign test; when neither test option is supplied,
+both tests run in that order. Missing input values are omitted per VAR,
+and input row order is retained for the analysis; a VAR with no non-missing
+numeric observations, or with nonnumeric/non-finite values, raises a clear
+runtime error. `WHERE` is honored,
+and `OUTPUT OUT=ds;` (or the `OUT=` alias) writes one result row per
+VAR/test pair with this compiler's documented `Variable`, `Test`, `H0`,
+`N`, `NMissing`, `NZero`, `NNonzero`, `Positive`, `Negative`,
+`Statistic`, `TPlus`, `TMinus`, and `PValue` columns. Scope cuts:
+this is deliberately a one-sample location subset —
+`CLASS`/paired/`BY`/`FREQ`/`WEIGHT`
+designs, exact-test controls, confidence intervals, and other
+NPVAR-specific options/statements raise a clear compile error rather
+than being silently ignored; SciPy's two-sided signed-rank p-value
+convention is reported instead of claiming every SAS approximation
+and continuity-correction detail), and `PRINCOMP` (principal
 component analysis via scikit-learn — `VAR var1 var2 ...;` for the
 input columns, `N=n` for how many components to compute (default: all
 of them), `COV` to fit PCA on the raw covariance matrix instead of the
@@ -1548,7 +1570,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
 - PROC steps beyond `PRINT`/`CONTENTS`/`SORT`/`MEANS`/`SUMMARY`/`FREQ`/`APPEND`/
   `FORMAT`/`TRANSPOSE`/`IMPORT`/`EXPORT`/`DATASETS`/`UNIVARIATE`/`RANK`/
   `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`SURVEYLOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/
-  `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
+  `ANOVA`/`NPAR1WAY`/`NPVAR`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`SURVEYREG`/`ARIMA`/`LIFETEST`/`PHREG`/
   `DISCRIM`/`STEPDISC`/`MIXED`/`TIMESERIES`/`ESM`/`PLS`/`NLIN`/`CANCORR`/
   `QUANTREG`/`HPSPLIT`/`HPFOREST`/`MDS`/`COUNTREG`/`VARCLUS`/`KDE`/
