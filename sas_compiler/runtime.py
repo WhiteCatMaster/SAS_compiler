@@ -173,6 +173,20 @@ def log_warning(message: str):
     _log_emit(text)
 
 
+def log_listing_warning(message: str):
+    """Record a warning in LOG and retain it in the normal LISTING output.
+
+    PROC FREQ's diagnostic sections are user-facing listing output, so unlike
+    a private helper they must remain visible even when a caller chooses a
+    silent embedded log.  The same line is still written to an explicitly
+    configured log file.
+    """
+    text = str(message)
+    if not text.upper().startswith("WARNING"):
+        text = "WARNING: " + text
+    _log_emit(text, echo=True)
+
+
 def log_error(message: str):
     text = str(message)
     if not text.upper().startswith("ERROR"):
@@ -2881,16 +2895,18 @@ def proc_freq_chisq(df: pd.DataFrame, v1: str, v2: str):
     print("Statistics for Table")
     print()
     if ct.shape[0] < 2 or ct.shape[1] < 2 or (ct.values == 0).all():
-        print("WARNING: Table has a zero row or column, or fewer than 2 "
-              "levels in one or both variables; chi-square statistics "
-              "cannot be computed.")
+        log_listing_warning(
+            "Table has a zero row or column, or fewer than 2 levels in one "
+            "or both variables; chi-square statistics cannot be computed."
+        )
         print()
         return None
     try:
         chi2, p, dof, expected = _stats.chi2_contingency(ct, correction=False)
     except ValueError as e:
-        print(f"WARNING: Chi-square statistics could not be computed "
-              f"(sparse table): {e}")
+        log_listing_warning(
+            f"Chi-square statistics could not be computed (sparse table): {e}"
+        )
         print()
         return None
 
@@ -2943,8 +2959,10 @@ def proc_freq_measures(df: pd.DataFrame, v1: str, v2: str):
     print("Estimates of the Relative Risk (Row1/Col1)")
     print()
     if ct.shape != (2, 2):
-        print("WARNING: Table does not have exactly 2 rows and 2 columns; "
-              "odds ratio and relative risk statistics cannot be computed.")
+        log_listing_warning(
+            "Table does not have exactly 2 rows and 2 columns; odds ratio "
+            "and relative risk statistics cannot be computed."
+        )
         print()
         return None
     try:
@@ -2954,8 +2972,10 @@ def proc_freq_measures(df: pd.DataFrame, v1: str, v2: str):
         risk_ratio = float(t.riskratio)
         rr_lcl, rr_ucl = (float(x) for x in t.riskratio_confint())
     except (ValueError, ZeroDivisionError) as e:
-        print(f"WARNING: Odds ratio and relative risk statistics could not "
-              f"be computed (degenerate table): {e}")
+        log_listing_warning(
+            f"Odds ratio and relative risk statistics could not be computed "
+            f"(degenerate table): {e}"
+        )
         print()
         return None
 
@@ -2986,9 +3006,10 @@ def proc_freq_agree(df: pd.DataFrame, v1: str, v2: str):
     print("Simple Kappa Coefficient")
     print()
     if ct.shape[0] != ct.shape[1] or set(ct.index) != set(ct.columns):
-        print("WARNING: Table is not square over the same set of "
-              "categories on both variables; the kappa coefficient "
-              "cannot be computed.")
+        log_listing_warning(
+            "Table is not square over the same set of categories on both "
+            "variables; the kappa coefficient cannot be computed."
+        )
         print()
         return None
 
@@ -2996,8 +3017,9 @@ def proc_freq_agree(df: pd.DataFrame, v1: str, v2: str):
     try:
         kappa = float(cohen_kappa_score(sub[v1], sub[v2]))
     except ValueError as e:
-        print(f"WARNING: Kappa coefficient could not be computed "
-              f"(degenerate table): {e}")
+        log_listing_warning(
+            f"Kappa coefficient could not be computed (degenerate table): {e}"
+        )
         print()
         return None
 
@@ -3025,8 +3047,10 @@ def proc_freq_chisq_oneway(df: pd.DataFrame, var: str):
     vc = s.value_counts(dropna=True)
     k = len(vc)
     if k < 2:
-        print("WARNING: Variable has fewer than 2 non-missing levels; "
-              "chi-square goodness-of-fit statistics cannot be computed.")
+        log_listing_warning(
+            "Variable has fewer than 2 non-missing levels; chi-square "
+            "goodness-of-fit statistics cannot be computed."
+        )
         print()
         return None
 

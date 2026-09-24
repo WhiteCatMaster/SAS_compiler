@@ -2280,6 +2280,16 @@ class CodeGen:
                 raise CodegenError("PROC FREQ NLEVELS= must be a positive integer")
         order_match = re.search(r"(?i)\border\s*=\s*([A-Za-z_][A-Za-z0-9_]*)", option_text)
         order = order_match.group(1).lower() if order_match else "internal"
+        # SAS also accepts a cell-level OUT= directly on TABLES.  The
+        # compiler's long-form cell rows are used for that destination too;
+        # the separate OUTPUT statement remains supported as the historical
+        # extension used by this project.
+        tables_out_match = re.search(
+            r"(?i)(?<![A-Za-z0-9_])out\s*=\s*([A-Za-z_][A-Za-z0-9_.]*)",
+            option_text,
+        )
+        tables_out_raw = tables_out_match.group(1) if tables_out_match else None
+        tables_out = normalize_dsname(tables_out_raw) if tables_out_raw else None
 
         # TABLES requests are separated by whitespace, but whitespace is also
         # allowed on either side of the two-way ``*`` operator (``a * b`` is
@@ -2313,7 +2323,7 @@ class CodeGen:
 
         output_clause = self._clause(proc, "output")
         out = output_clause.get("out") if output_clause else None
-        if out:
+        if out or tables_out:
             self.w("_freq_rows = []")
 
         # The procedure heading is printed once per PROC, while each BY group
@@ -2333,7 +2343,7 @@ class CodeGen:
             self.w("_freq_byvals = dict(zip(_freq_byvars, _freq_key))")
 
         if not parsed_requests:
-            self.w("print('WARNING: PROC FREQ requires a TABLES or VAR statement')")
+            self.w("_r.log_listing_warning('PROC FREQ requires a TABLES or VAR statement')")
         for variables in parsed_requests:
             # The runtime formatter returns long-form rows, including complete
             # percentage/cumulative/total metadata for OUTPUT OUT=.  Keeping
@@ -2346,7 +2356,7 @@ class CodeGen:
                 f"nocum={nocum!r}, norow={norow!r}, nocol={nocol!r}, "
                 f"order={order!r}, nlevels={nlevels!r})"
             )
-            if out:
+            if out or tables_out:
                 if by_vars:
                     self.w(
                         "_freq_rows.extend([{**_freq_byvals, **r} "
@@ -2371,7 +2381,7 @@ class CodeGen:
                 elif want_chisq:
                     self.w(f"_r.proc_freq_chisq_oneway(_freq_df, {variables[0]!r})")
         self.indent -= 1
-        if out:
+        if out or tables_out:
             # Keep the output dataset's schema useful even when the filtered
             # input has no observations (SAS still creates the variables).
             output_columns = list(by_vars)
@@ -2387,7 +2397,10 @@ class CodeGen:
             self.w(
                 f"if _freq_output.empty: _freq_output = pd.DataFrame(columns={output_columns!r})"
             )
-            self._store_out(output_clause.get("out_raw"), out, "_freq_output")
+            if tables_out:
+                self._store_out(tables_out_raw, tables_out, "_freq_output")
+            if out:
+                self._store_out(output_clause.get("out_raw"), out, "_freq_output")
 
     def _gen_proc_transpose(self, proc: A.ProcStep):
         dsname = self._resolve_ds(proc)

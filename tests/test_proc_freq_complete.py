@@ -64,14 +64,33 @@ def test_freq_twoway_includes_zero_cells_percentages_and_totals(capsys):
     assert "column_percent" in listing.columns
 
 
+def test_freq_tables_out_option_writes_cell_dataset():
+    source = """
+    data cells;
+      input row $ col $;
+      datalines;
+    A X
+    A Y
+    B X
+    ;
+    run;
+    proc freq data=cells;
+      tables row * col / out=cell_listing;
+    run;
+    """
+    datasets = run_sas(source)
+    assert len(datasets["cell_listing"]) == 4
+    assert int(datasets["cell_listing"]["count"].sum()) == 3
+
+
 def test_freq_missing_option_includes_missing_level(capsys):
     source = """
     data g;
-      input group $;
+      input group;
       datalines;
-    A
+    1
     .
-    A
+    1
     ;
     run;
     proc freq data=g;
@@ -86,3 +105,5 @@ def test_freq_missing_option_includes_missing_level(capsys):
     assert len(listing) == 2
     assert int(listing["count"].sum()) == 3
     assert listing["percent"].sum() == 100.0
+    assert listing["group"].isna().any()
+    assert "." in output
