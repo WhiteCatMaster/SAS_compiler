@@ -3365,7 +3365,8 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
                 f"PROC TOBIT: lower endpoint variable {lower_var!r} contains "
                 "a non-finite value"
             )
-    sub = work.loc[complete_mask].copy()
+    keep_positions = np.flatnonzero(complete_mask.to_numpy())
+    sub = work.iloc[keep_positions].copy()
     if sub.empty:
         raise RuntimeError(
             "PROC TOBIT: no complete observations remain after dropping "
@@ -3730,7 +3731,9 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
                 or np.any(eigenvalues <= max(1e-10, 1e-10 * max(1.0, np.max(np.abs(eigenvalues)))))):
             raise ValueError("observed information is not positive definite")
         covariance = np.linalg.inv(hessian)
-        covariance = transform @ covariance @ transform.T
+        transform_full = np.eye(p + 1, dtype=float)
+        transform_full[:p, :p] = transform
+        covariance = transform_full @ covariance @ transform_full.T
         standard_errors = np.sqrt(np.maximum(np.diag(covariance), 0.0))
     except Exception:
         standard_errors = np.full(p + 1, np.nan, dtype=float)
@@ -3797,7 +3800,12 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
     message = str(getattr(fit, "message", "converged"))
     iterations = getattr(fit, "nit", None)
     iteration_text = f", iterations={iterations}" if iterations is not None else ""
-    print(f"Convergence: {message} (gradient={gradient_norm:.3g}{iteration_text})")
+    # The gradient check above is the authoritative convergence criterion;
+    # SciPy may still label a numerically polished BFGS point as precision-loss.
+    print(
+        f"Convergence: converged (gradient={gradient_norm:.3g}{iteration_text}; "
+        f"optimizer={message})"
+    )
     print()
 
     if out_stats is None:
@@ -3832,7 +3840,7 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
     probability[kind == 2] = ndtr((mu[kind == 2] - upper[kind == 2]) / sigma)
     probability[kind == 3] = 1.0
 
-    result = df.loc[sub.index].copy()
+    result = df.iloc[keep_positions].copy()
     aliases = {
         # P= follows the regression-PROCs in this compiler: it is the fitted
         # latent linear predictor X*beta, including on censored rows.  Keep
