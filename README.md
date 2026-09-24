@@ -390,7 +390,31 @@ Scope cuts are no `CLASS`/`STRATA`/`WEIGHT`, no alternative distributions or
 `LINK=`, no interactions/transformations, no intercept-only or `NOINT` model,
 and no variable-valued `LOWER=`/`UPPER=` options (the separate endpoint
 variable form is supported); unsupported statements/options are rejected
-rather than ignored), `GEE`
+rather than ignored), `LIFEREG` (a focused right-censored Weibull
+accelerated-failure-time (AFT) regression: the supported model is
+`log(T) = X beta + sigma * epsilon`, fit by a deterministic SciPy
+maximum-likelihood optimizer with analytic likelihood scores, centered/scaled
+predictors, and a numerical observed-information covariance). `DATA=` is
+optional when a prior WORK dataset exists; `MODEL response = plain_numeric_predictors;`
+is required exactly once, and an empty right-hand side fits an intercept-only
+model. The SAS right-censoring spelling `MODEL response*censor(value) = ...;`
+is supported, with one finite numeric marker; without it every complete row is
+an exact event. `D=`, `DIST=`, and `DISTRIBUTION=` are aliases and accept only
+`WEIBULL` (or are omitted). `WHERE=`, `OBS=`, and `FIRSTOBS=` are supported on
+the statement and in `DATA=...(...)`, including the default-dataset
+`DATA=(WHERE=...)` form. The report includes SAS-like model information,
+observation/event/censored counts, log likelihood/AIC/AICC/BIC, parameter
+estimates with standard errors, 95% confidence limits, chi-square/Pr > ChiSq,
+`Scale=sigma`, `Weibull Shape=1/sigma`, and `exp(beta)` acceleration estimates
+explicitly labeled as median-life factors. `OUTPUT OUT=...` requires `OUT=` and
+supports `P=/PREDICTED=` (fitted median lifetime
+`exp(XBETA)*log(2)**sigma`), `CDF=`, `XBETA=/ETA=`, `CENSORED=`, and
+`STD=/STD_ERR=`; output retains complete-case rows in input order and all
+original columns. Without `OUTPUT`, LIFEREG is print-only. This is deliberately
+not the full SAS survival grammar: categorical effects, weights/strata/BY,
+alternative distributions, model controls such as `NOINT`/`NOSCALE`, and the
+other PROC/MODEL statements and options are rejected with explicit compile
+errors), `GEE`
 (repeated-measures generalized estimating equations via statsmodels `GEE` —
 the focused core requires both a plain numeric `MODEL response = x1 x2 ...;`
 and an explicit cluster identity in standard SAS form:
@@ -1502,7 +1526,7 @@ like `SGPLOT`, not a data table) — `ANOM` is chart-/print-only, like
 `TTEST`/`ANOVA`/`CLUSTER`).
 `MODEL y = x1 x2
 ...;` is the shared syntax for `REG`, `LOGISTIC`, `GLM`, `ANOVA`,
-`GENMOD`, `GEE`, `ROBUSTREG`, `QUANTREG`, `COUNTREG`, `TOBIT`, `MIXED`, `PLS`,
+`GENMOD`, `GEE`, `ROBUSTREG`, `QUANTREG`, `COUNTREG`, `TOBIT`, `LIFEREG`, `MIXED`, `PLS`,
 `GLMSELECT`, `GAM`, `RSREG`, `HPSPLIT`, `HPNEURAL`, and `LOESS` (scoped to a
 single predictor for `LOESS` only; `NLIN`
 uses its own `MODEL y = <expr>;` shape, described above, not this shared
@@ -1747,7 +1771,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   time).
 - PROC steps beyond `PRINT`/`CONTENTS`/`CATALOG`/`SORT`/`MEANS`/`SUMMARY`/`FREQ`/`APPEND`/
   `FORMAT`/`TRANSPOSE`/`IMPORT`/`EXPORT`/`DATASETS`/`UNIVARIATE`/`RANK`/
-  `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`TOBIT`/`GEE`/`SURVEYLOGISTIC`/`GLM`/`GAM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/`FTEST`/
+  `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`TOBIT`/`LIFEREG`/`GEE`/`SURVEYLOGISTIC`/`GLM`/`GAM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/`FTEST`/
   `ANOVA`/`NPAR1WAY`/`NPVAR`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`SURVEYREG`/`ARIMA`/`LIFETEST`/`PHREG`/
   `DISCRIM`/`STEPDISC`/`MIXED`/`TIMESERIES`/`SPECTRA`/`EXPAND`/`ESM`/`PLS`/`NLIN`/`CANCORR`/

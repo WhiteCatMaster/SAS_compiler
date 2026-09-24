@@ -4552,6 +4552,658 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
     return result
 
 
+def proc_lifereg_fit(
+    df: pd.DataFrame,
+    time_var: str,
+    xs: list,
+    censor_var: str | None = None,
+    censor_value: float | None = None,
+    out_stats: dict | None = None,
+    data_set_name: str | None = None,
+):
+    """Fit the focused right-censored Weibull AFT regression.
+
+    The parameterization is the one used by the generated LIFEREG code::
+
+        log(T) = X beta + sigma * epsilon,  epsilon ~ Gumbel
+
+    Thus ``sigma`` is the scale of the log response and the Weibull shape is
+    ``1/sigma``.  An exact event contributes the Weibull density; a row whose
+    censoring variable equals the one finite marker contributes the survival
+    probability at its observed time.  If no censoring variable is supplied,
+    every complete row is an event.
+
+    The likelihood and its per-observation score are analytic.  Optimizing
+    ``(beta, log(sigma))`` with deterministic SciPy L-BFGS-B/BFGS passes keeps
+    the result reproducible; predictors are centered and scaled internally and
+    transformed back before reporting/output.  The covariance is an observed
+    information matrix obtained by central numerical differences of the
+    negative log likelihood, rather than a robust/sandwich approximation.
+
+    Missing model values are dropped row-wise, as in the other regression
+    PROCs.  Character model columns and non-finite numeric values are errors,
+    and complete response times must be strictly positive.  A censoring
+    variable is numeric and may contain any finite values; exactly the one
+    supplied marker is interpreted as right-censoring.  The focused output
+    surface is intentionally limited to the statistics documented by
+    ``codegen._gen_proc_lifereg``.
+    """
+    from scipy.optimize import minimize
+    from scipy.stats import chi2, norm
+
+    if not isinstance(df, pd.DataFrame):
+        raise RuntimeError("PROC LIFEREG: input must be a pandas DataFrame")
+    time_var = str(time_var or "").lower()
+    if not time_var:
+        raise RuntimeError("PROC LIFEREG: a response/time variable is required")
+    if xs is None:
+        xs = []
+    elif isinstance(xs, str):
+        xs = [xs]
+    else:
+        xs = [str(name).lower() for name in xs]
+    if len(set(xs)) != len(xs):
+        raise RuntimeError("PROC LIFEREG: predictor names must be unique")
+    if censor_var is not None:
+        censor_var = str(censor_var).lower()
+        if not censor_var:
+            censor_var = None
+    if censor_var is None and censor_value is not None:
+        raise RuntimeError(
+            "PROC LIFEREG: a censoring value requires a censoring variable"
+        )
+    if censor_var is not None:
+        if isinstance(censor_value, (bool, list, tuple, np.ndarray)):
+            raise RuntimeError(
+                "PROC LIFEREG: censoring value must be one finite numeric constant"
+            )
+        try:
+            censor_value_num = float(censor_value)
+        except (TypeError, ValueError, OverflowError):
+            raise RuntimeError(
+                "PROC LIFEREG: censoring value must be one finite numeric constant"
+            ) from None
+        if not np.isfinite(censor_value_num):
+            raise RuntimeError(
+                "PROC LIFEREG: censoring value must be one finite numeric constant"
+            )
+    else:
+        censor_value_num = None
+
+    required = [time_var] + xs + ([censor_var] if censor_var else [])
+    missing = [name for name in dict.fromkeys(required) if name not in df.columns]
+    if missing:
+        raise RuntimeError(
+            "PROC LIFEREG: variable(s) not found in input data: "
+            + ", ".join(repr(name) for name in missing)
+        )
+
+    # Do not silently coerce character columns to missing: a character time,
+    # predictor, or censor value is a data/model error rather than an omitted
+    # row.  NaN/NA is the one intentional missing marker and is dropped below;
+    # +/- infinity is rejected even when it would otherwise be filtered out.
+    numeric: dict[str, np.ndarray] = {}
+    for name in dict.fromkeys(required):
+        series = df[name]
+        if not pd.api.types.is_numeric_dtype(series):
+            raise RuntimeError(
+                f"PROC LIFEREG: variable {name!r} must be numeric; character "
+                "values are not valid MODEL variables"
+            )
+        try:
+            converted = pd.to_numeric(series, errors="coerce")
+            try:
+                values = converted.to_numpy(dtype=float, na_value=np.nan)
+            except TypeError:  # older/non-extension pandas Series
+                values = np.asarray(converted, dtype=float)
+        except (TypeError, ValueError, OverflowError):
+            raise RuntimeError(
+                f"PROC LIFEREG: variable {name!r} must be numeric"
+            ) from None
+        if np.any(np.isinf(values)):
+            raise RuntimeError(
+                f"PROC LIFEREG: variable {name!r} contains a non-finite numeric value"
+            )
+        numeric[name] = np.asarray(values, dtype=float)
+
+    n_read = len(df)
+    complete = np.ones(n_read, dtype=bool)
+    for name in dict.fromkeys(required):
+        complete &= ~np.isnan(numeric[name])
+    keep_positions = np.flatnonzero(complete)
+    if len(keep_positions) == 0:
+        raise RuntimeError(
+            "PROC LIFEREG: no complete observations remain after dropping "
+            "missing model values"
+        )
+
+    time_values = numeric[time_var][keep_positions]
+    bad_time = np.flatnonzero(time_values <= 0.0)
+    if len(bad_time):
+        first = int(bad_time[0])
+        raise RuntimeError(
+            "PROC LIFEREG: response times must be strictly positive; "
+            f"complete row {first} has time {time_values[first]!r}"
+        )
+    if xs:
+        x_values = np.column_stack([numeric[name][keep_positions] for name in xs])
+    else:
+        x_values = np.empty((len(keep_positions), 0), dtype=float)
+    if censor_var is None:
+        censored = np.zeros(len(keep_positions), dtype=bool)
+    else:
+        status_values = numeric[censor_var][keep_positions]
+        # SAS status matching is by the one supplied value, not a fuzzy
+        # nearest-value rule.  Exact equality also keeps a nearby but distinct
+        # status value from being silently reclassified as censored.
+        censored = status_values == censor_value_num
+    events = ~censored
+    n = len(keep_positions)
+    event_count = int(np.sum(events))
+    censored_count = int(np.sum(censored))
+    if event_count == 0:
+        raise RuntimeError(
+            "PROC LIFEREG: all observations are censored; at least one event "
+            "is required to identify the regression"
+        )
+
+    p = len(xs) + 1  # intercept plus plain numeric predictors
+    if n <= p + 1:
+        raise RuntimeError(
+            f"PROC LIFEREG: too few complete observations ({n}) to fit a model "
+            f"with {len(xs)} predictor(s), an intercept, and a scale with "
+            "one residual degree of freedom"
+        )
+    if event_count < p:
+        raise RuntimeError(
+            f"PROC LIFEREG: too few exact events ({event_count}) to identify "
+            f"a model with {len(xs)} predictor(s) and an intercept"
+        )
+
+    x_original = np.column_stack((np.ones(n, dtype=float), x_values))
+    try:
+        rank = int(np.linalg.matrix_rank(x_original))
+    except np.linalg.LinAlgError as exc:
+        raise RuntimeError(
+            f"PROC LIFEREG: could not determine design-matrix rank: {exc}"
+        ) from exc
+    if rank < p:
+        raise RuntimeError(
+            "PROC LIFEREG: the design matrix is rank deficient; predictors must "
+            "not be constant or perfectly collinear"
+        )
+
+    # Work on centered/scaled predictors.  The affine transformation is kept
+    # explicitly so both estimates and the observed-information covariance can
+    # be mapped back to the user's original variables.
+    if xs:
+        x_center = np.mean(x_values, axis=0)
+        x_scale = np.std(x_values, axis=0)
+        if (not np.all(np.isfinite(x_center))
+                or not np.all(np.isfinite(x_scale))
+                or np.any(x_scale <= np.finfo(float).eps * np.maximum(1.0, np.abs(x_center)))):
+            raise RuntimeError(
+                "PROC LIFEREG: the design matrix is rank deficient; a predictor "
+                "has zero or numerically unusable variation"
+            )
+        x = (x_values - x_center) / x_scale
+        design = np.column_stack((np.ones(n, dtype=float), x))
+        transform = np.eye(p, dtype=float)
+        transform[0, 1:] = -x_center / x_scale
+        transform[1:, 1:] = np.diag(1.0 / x_scale)
+    else:
+        design = np.ones((n, 1), dtype=float)
+        transform = np.eye(1, dtype=float)
+
+    log_time = np.log(time_values)
+    event_float = events.astype(float)
+
+    # A scale interval prevents a zero-residual exact sample or an extreme
+    # data set from sending the optimizer to infinity.  Hitting either bound is
+    # reported explicitly instead of being presented as a converged fit.
+    log_scale_low = -12.0
+    log_scale_high = 12.0
+    bounds = [(None, None)] * p + [(log_scale_low, log_scale_high)]
+
+    try:
+        if event_count >= p:
+            beta_start = np.linalg.lstsq(design[events], log_time[events], rcond=None)[0]
+        else:
+            beta_start = np.linalg.lstsq(design, log_time, rcond=None)[0]
+    except np.linalg.LinAlgError as exc:
+        raise RuntimeError(
+            f"PROC LIFEREG: could not construct starting values: {exc}"
+        ) from exc
+    if not np.all(np.isfinite(beta_start)):
+        beta_start = np.zeros(p, dtype=float)
+    start_resid = log_time - design @ beta_start
+    start_scale = float(np.std(start_resid, ddof=0)) if n > 1 else 0.0
+    if not np.isfinite(start_scale) or start_scale < 1e-3:
+        log_spread = float(np.std(log_time, ddof=0)) if n > 1 else 0.0
+        start_scale = max(0.25, 0.5 * log_spread)
+    start_log_scale = float(np.clip(
+        np.log(max(start_scale, 1e-12)),
+        log_scale_low + 1e-6,
+        log_scale_high - 1e-6,
+    ))
+    theta_start = np.r_[beta_start, start_log_scale].astype(float)
+
+    def _likelihood_terms(theta):
+        """Return per-row log likelihood and analytic score (Jacobian)."""
+        theta = np.asarray(theta, dtype=float)
+        if theta.ndim != 1 or theta.size != p + 1 \
+                or not np.all(np.isfinite(theta)):
+            return None
+        beta = theta[:p]
+        log_sigma = float(theta[p])
+        # Keep trial points strictly inside the declared scale interval.  The
+        # bound itself is checked after optimization and is an error, not an
+        # acceptable estimate.
+        if log_sigma <= log_scale_low or log_sigma >= log_scale_high:
+            return None
+        sigma = float(np.exp(log_sigma))
+        if not np.isfinite(sigma) or sigma <= 0.0:
+            return None
+        eta = design @ beta
+        z_raw = (log_time - eta) / sigma
+        # Extreme trial values are evaluated at a finite tail-safe surrogate;
+        # ordinary MLE neighborhoods are unaffected, while the optimizer still
+        # receives a useful finite score for line-search mechanics.
+        z = np.clip(z_raw, -700.0, 700.0)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            a = np.exp(z)
+            # In log-time coordinates the exact-event log density is
+            # -log(sigma) + z - exp(z) - log(T); the -log(T) term is the
+            # change-of-variables Jacobian.  A right-censored row contributes
+            # log S(T) = -exp(z).
+            ll = np.where(events, -log_sigma + z - a - log_time, -a)
+            score_eta = (event_float * (-1.0) + a) / sigma
+            score_beta = score_eta[:, None] * design
+            score_log_sigma = np.where(
+                events,
+                -1.0 - z + a * z,
+                a * z,
+            )
+        if (not np.all(np.isfinite(ll))
+                or not np.all(np.isfinite(score_beta))
+                or not np.all(np.isfinite(score_log_sigma))):
+            return None
+        return ll, score_beta, score_log_sigma
+
+    def objective(theta):
+        terms = _likelihood_terms(theta)
+        if terms is None:
+            return 1.0e100, np.zeros(p + 1, dtype=float)
+        ll, score_beta, score_log_sigma = terms
+        return (
+            -float(np.sum(ll)),
+            -np.r_[np.sum(score_beta, axis=0), np.sum(score_log_sigma)],
+        )
+
+    candidates = []
+    starts = [theta_start]
+    # A second, deterministic event-only start is useful when censoring is
+    # heavy but there are still enough events to identify the location block.
+    if event_count >= p:
+        event_start = np.r_[
+            np.linalg.lstsq(design[events], log_time[events], rcond=None)[0],
+            start_log_scale,
+        ]
+        if np.all(np.isfinite(event_start)) and not np.allclose(event_start, theta_start):
+            starts.append(event_start)
+
+    for start in starts:
+        try:
+            result = minimize(
+                objective,
+                start,
+                jac=True,
+                method="L-BFGS-B",
+                bounds=bounds,
+                options={
+                    "maxiter": 2000,
+                    "ftol": 1.0e-12,
+                    "gtol": 1.0e-8,
+                    "maxls": 50,
+                },
+            )
+            if (np.isfinite(getattr(result, "fun", np.inf))
+                    and np.all(np.isfinite(getattr(result, "x", [])))
+                    and result.fun < 1.0e90):
+                candidates.append(result)
+        except Exception as exc:
+            # Keep trying the deterministic alternate start.  If all starts
+            # fail, the explicit no-convergence error below is more useful than
+            # an optimizer implementation traceback.
+            continue
+
+    if not candidates:
+        raise RuntimeError(
+            "PROC LIFEREG: maximum-likelihood optimization failed to produce "
+            "a finite candidate"
+        )
+
+    def _valid_result(result):
+        try:
+            value, _gradient = objective(result.x)
+            return (np.isfinite(value) and value < 1.0e90
+                    and np.all(np.isfinite(result.x)))
+        except Exception:
+            return False
+
+    valid_candidates = [result for result in candidates if _valid_result(result)]
+    if not valid_candidates:
+        boundary_candidate = any(
+            np.asarray(getattr(result, "x", []), dtype=float).size > p
+            and (
+                not np.isfinite(float(result.x[p]))
+                or float(result.x[p]) <= log_scale_low + 1.0e-7
+                or float(result.x[p]) >= log_scale_high - 1.0e-7
+            )
+            for result in candidates
+        )
+        if boundary_candidate:
+            raise RuntimeError(
+                "PROC LIFEREG: scale estimate hit its numerical bound; the "
+                "response may be degenerate or outside the supported scale range"
+            )
+        raise RuntimeError("PROC LIFEREG: maximum-likelihood fit did not converge")
+    chosen = min(valid_candidates, key=lambda result: float(result.fun))
+
+    # A bounded L-BFGS-B polish is deterministic and keeps the solution in the
+    # declared scale interval.  BFGS is attempted only as a gradient-based
+    # polish; its status string alone is never treated as proof of convergence.
+    try:
+        polished = minimize(
+            objective,
+            chosen.x,
+            jac=True,
+            method="L-BFGS-B",
+            bounds=bounds,
+            options={
+                "maxiter": 2000,
+                "ftol": 1.0e-13,
+                "gtol": 1.0e-9,
+                "maxls": 100,
+            },
+        )
+        if _valid_result(polished) and polished.fun <= chosen.fun + 1.0e-8:
+            chosen = polished
+    except Exception:
+        pass
+    try:
+        bfgs = minimize(
+            objective,
+            chosen.x,
+            jac=True,
+            method="BFGS",
+            options={"maxiter": 2000, "gtol": 1.0e-8},
+        )
+        if (_valid_result(bfgs) and bfgs.fun <= chosen.fun + 1.0e-8
+                and log_scale_low < float(bfgs.x[p]) < log_scale_high):
+            chosen = bfgs
+    except Exception:
+        pass
+
+    _fit_value, fit_gradient = objective(chosen.x)
+    gradient_norm = float(np.max(np.abs(fit_gradient)))
+    log_sigma_hat = float(chosen.x[p])
+    # Check the declared scale interval before the generic score diagnostic so
+    # a zero-residual/degenerate sample gets the more informative scale-bound
+    # error rather than being reported as an ordinary optimizer stall.
+    if (not np.isfinite(log_sigma_hat)
+            or log_sigma_hat <= log_scale_low + 1.0e-7
+            or log_sigma_hat >= log_scale_high - 1.0e-7):
+        raise RuntimeError(
+            "PROC LIFEREG: scale estimate hit its numerical bound; the response "
+            "may be degenerate or outside the supported scale range"
+        )
+    # The score is a sum over observations, so allow a small sample-size
+    # scaling while still making convergence an explicit, testable condition.
+    gradient_limit = 1.0e-5 * max(1.0, math.sqrt(float(n)))
+    if (not np.isfinite(chosen.fun)
+            or not np.all(np.isfinite(chosen.x))
+            or not np.isfinite(gradient_norm)
+            or gradient_norm > gradient_limit):
+        if (np.isfinite(log_sigma_hat)
+                and (log_sigma_hat <= log_scale_low + 1.0
+                     or log_sigma_hat >= log_scale_high - 1.0)):
+            raise RuntimeError(
+                "PROC LIFEREG: scale estimate hit its numerical bound; the "
+                "response may be degenerate or outside the supported scale range"
+            )
+        raise RuntimeError(
+            "PROC LIFEREG: maximum-likelihood optimization did not converge "
+            f"(gradient={gradient_norm:.3g}, tolerance={gradient_limit:.3g})"
+        )
+
+    sigma = float(np.exp(log_sigma_hat))
+    if not np.isfinite(sigma) or sigma <= 0.0:
+        raise RuntimeError("PROC LIFEREG: fit produced an invalid scale estimate")
+    beta = transform @ np.asarray(chosen.x[:p], dtype=float)
+    if not np.all(np.isfinite(beta)):
+        raise RuntimeError("PROC LIFEREG: fit produced invalid regression estimates")
+
+    # Numerical observed information for the negative log likelihood.  Central
+    # differences of the scalar objective avoid relying on a package-specific
+    # Hessian implementation while still using the exact analytic gradient in
+    # the optimization itself.
+    def _numeric_hessian(function, point):
+        """Central numerical Hessian of ``function`` using its gradient.
+
+        Differencing the analytic objective gradient avoids the severe
+        cancellation that occurs when scalar log-likelihood values of order
+        one hundred are differenced at a 1e-5 step.  This is still a numerical
+        observed-information calculation, not an analytic/sandwich shortcut.
+        """
+        point = np.asarray(point, dtype=float)
+        hessian = np.empty((point.size, point.size), dtype=float)
+        for j in range(point.size):
+            step = 1.0e-5 * max(1.0, abs(float(point[j])))
+            plus = point.copy()
+            minus = point.copy()
+            plus[j] += step
+            minus[j] -= step
+            _plus_value, plus_gradient = function(plus)
+            _minus_value, minus_gradient = function(minus)
+            hessian[:, j] = (plus_gradient - minus_gradient) / (2.0 * step)
+        return (hessian + hessian.T) / 2.0
+
+    try:
+        hessian = _numeric_hessian(objective, chosen.x)
+        if not np.all(np.isfinite(hessian)):
+            raise ValueError("non-finite observed information")
+        eigenvalues = np.linalg.eigvalsh(hessian)
+        eig_scale = max(1.0, float(np.max(np.abs(eigenvalues))))
+        if np.min(eigenvalues) <= -1.0e-6 * eig_scale:
+            raise ValueError("observed information is not positive definite")
+        if np.min(eigenvalues) <= 1.0e-8 * eig_scale:
+            # A nearly singular information matrix cannot provide honest
+            # standard errors.  Treat it as a rank/degeneracy diagnostic.
+            raise ValueError("observed information is singular")
+        covariance_scaled = np.linalg.inv(hessian)
+    except Exception as exc:
+        raise RuntimeError(
+            "PROC LIFEREG: observed information covariance is unavailable; "
+            f"the data may be rank deficient ({exc})"
+        ) from exc
+
+    transform_full = np.eye(p + 1, dtype=float)
+    transform_full[:p, :p] = transform
+    transform_full[p, p] = sigma
+    try:
+        covariance = transform_full @ covariance_scaled @ transform_full.T
+        covariance = (covariance + covariance.T) / 2.0
+    except Exception as exc:
+        raise RuntimeError(
+            f"PROC LIFEREG: could not transform observed information covariance: {exc}"
+        ) from exc
+    standard_errors = np.sqrt(np.maximum(np.diag(covariance)[:p], 0.0))
+    if not np.all(np.isfinite(standard_errors)):
+        raise RuntimeError("PROC LIFEREG: observed-information standard errors are non-finite")
+    log_likelihood = -float(objective(chosen.x)[0])
+    k = p + 1  # regression coefficients plus sigma
+    aic = -2.0 * log_likelihood + 2.0 * k
+    if n > k + 1:
+        aicc = aic + (2.0 * k * (k + 1.0)) / (n - k - 1.0)
+    else:
+        aicc = float("nan")
+    bic = -2.0 * log_likelihood + k * math.log(float(n))
+
+    z_critical = float(norm.ppf(0.975))
+    chi_values = np.full(p, np.nan, dtype=float)
+    p_values = np.full(p, np.nan, dtype=float)
+    ci_low = np.full(p, np.nan, dtype=float)
+    ci_high = np.full(p, np.nan, dtype=float)
+    for i in range(p):
+        if standard_errors[i] > 0.0 and math.isfinite(standard_errors[i]):
+            chi_values[i] = (beta[i] / standard_errors[i]) ** 2
+            p_values[i] = float(chi2.sf(chi_values[i], 1))
+            ci_low[i] = beta[i] - z_critical * standard_errors[i]
+            ci_high[i] = beta[i] + z_critical * standard_errors[i]
+
+    ds_label = str(data_set_name or "WORK.LIFEREG")
+    if "." not in ds_label:
+        ds_label = "WORK." + ds_label
+    ds_label = ds_label.upper()
+    print("The LIFEREG Procedure")
+    print()
+    print("Model Information")
+    print(f"Data Set: {ds_label}")
+    print(f"Response: {time_var}")
+    print("Distribution: Weibull (DIST=WEIBULL)")
+    print("Link: LOG")
+    print("Model: accelerated failure time (AFT)")
+    if censor_var is None:
+        print("Censoring type: none (all complete rows are exact events)")
+    else:
+        print(
+            f"Censoring type: right-censored; variable {censor_var}, "
+            f"value {censor_value_num:g}"
+        )
+        print(f"Censoring Variable: {censor_var} (value {censor_value_num:g})")
+    print(f"Number of Observations Read: {n_read}")
+    print(f"Number of Observations: {n}")
+    print(f"Number of Observations Used: {n}")
+    print(f"Number of Events: {event_count}")
+    print(f"Number of Censored: {censored_count}")
+    print(f"Number of Right-Censored: {censored_count}")
+    print(f"Exact events: {event_count}")
+    print(f"Uncensored observations: {event_count}")
+    print(f"Censored observations: {censored_count}")
+    print(f"Missing model rows dropped: {n_read - n}")
+    print()
+
+    print("Fit Statistics")
+    print(f"Log Likelihood: {log_likelihood:.8g}")
+    print(f"AIC: {aic:.8g}")
+    print(f"AICC: {aicc:.8g}" if np.isfinite(aicc) else "AICC: .")
+    print(f"BIC: {bic:.8g}")
+    print()
+
+    parameter_names = ["Intercept"] + list(xs)
+    print("Parameter Estimates (95% Confidence Limits)")
+    print(
+        f"{'Parameter':<20}{'Estimate':>14}{'Std Error':>14}"
+        f"{'Lower 95% CL':>16}{'Upper 95% CL':>16}"
+        f"{'Chi-Square':>14}{'DF':>8}{'Pr > ChiSq':>14}"
+    )
+    for i, name in enumerate(parameter_names):
+        chi_text = f"{chi_values[i]:.8g}" if np.isfinite(chi_values[i]) else "."
+        p_text = f"{p_values[i]:.8g}" if np.isfinite(p_values[i]) else "."
+        lo_text = f"{ci_low[i]:.8g}" if np.isfinite(ci_low[i]) else "."
+        hi_text = f"{ci_high[i]:.8g}" if np.isfinite(ci_high[i]) else "."
+        df_text = "1" if np.isfinite(chi_values[i]) else "."
+        print(
+            f"{name:<20}{beta[i]:>14.8g}{standard_errors[i]:>14.8g}"
+            f"{lo_text:>16}{hi_text:>16}{chi_text:>14}"
+            f"{df_text:>8}{p_text:>14}"
+        )
+    print()
+    print(f"Scale=sigma: {sigma:.8g}")
+    print(f"Weibull Shape=1/sigma: {1.0 / sigma:.8g}")
+    print()
+    print("Acceleration Factor Estimates (exp(beta); median-life factors)")
+    print(f"{'Parameter':<20}{'Estimate':>14}")
+    for i, name in enumerate(parameter_names):
+        with np.errstate(over="ignore", invalid="ignore"):
+            acceleration = float(np.exp(beta[i]))
+        acc_text = f"{acceleration:.8g}" if np.isfinite(acceleration) else "."
+        print(f"{name:<20}{acc_text:>14}")
+    print()
+    optimizer_message = str(getattr(chosen, "message", "converged"))
+    iteration_text = ""
+    if getattr(chosen, "nit", None) is not None:
+        iteration_text = f", iterations={chosen.nit}"
+    print(
+        f"Convergence: converged (gradient={gradient_norm:.3g}{iteration_text}; "
+        f"optimizer={optimizer_message})"
+    )
+    print()
+
+    if out_stats is None:
+        return None
+
+    # All output statistics are evaluated for the complete-case rows in their
+    # original filtered order.  The original DataFrame columns are retained;
+    # only explicitly requested statistic columns are appended.
+    result = df.iloc[keep_positions].copy()
+    eta_original = x_original @ beta
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        median_lifetime = np.exp(eta_original) * (math.log(2.0) ** sigma)
+        z_output = (log_time - eta_original) / sigma
+        a_output = np.exp(np.clip(z_output, -745.0, 700.0))
+        cdf_values = -np.expm1(-a_output)
+    if not np.all(np.isfinite(median_lifetime)):
+        raise RuntimeError(
+            "PROC LIFEREG: fitted median lifetime overflowed while building OUTPUT"
+        )
+    censored_values = censored.astype(int)
+
+    # SAS's STD/STD_ERR statistic is the standard error of the estimated
+    # median quantile.  Delta-method propagation includes covariance between
+    # beta and sigma, not just the uncertainty in eta.
+    log_two = math.log(2.0)
+    median_gradient = np.column_stack(
+        (x_original, np.full(n, log_two, dtype=float))
+    )
+    median_variance = np.einsum(
+        "ij,jk,ik->i", median_gradient, covariance, median_gradient
+    )
+    median_variance = np.where(
+        (median_variance >= -1.0e-10) & np.isfinite(median_variance),
+        np.maximum(median_variance, 0.0),
+        np.nan,
+    )
+    std_values = np.sqrt(median_variance)
+    aliases = {
+        "p": median_lifetime,
+        "predicted": median_lifetime,
+        "cdf": cdf_values,
+        "xbeta": eta_original,
+        "eta": eta_original,
+        "censored": censored_values,
+        "std": std_values,
+        "std_err": std_values,
+    }
+    for stat, names in out_stats.items():
+        values = aliases.get(str(stat).lower())
+        if values is None:
+            # Code generation validates this table; retain a defensive runtime
+            # error for callers using the helper directly.
+            raise RuntimeError(
+                f"PROC LIFEREG: unsupported OUTPUT statistic {stat!r}"
+            )
+        for name in names:
+            name = str(name).lower()
+            if name in result.columns:
+                raise RuntimeError(
+                    f"PROC LIFEREG: OUTPUT column {name!r} already exists in the input data"
+                )
+            result[name] = values
+    return result
+
+
 def proc_surveylogistic_fit(df: pd.DataFrame, y: str, xs: list, weight_var: str | None = None,
                              out_stats: dict | None = None):
     """Fit a survey-weighted binary logistic regression and print a

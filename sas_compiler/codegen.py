@@ -1405,6 +1405,8 @@ class CodeGen:
             self._gen_proc_probit(proc)
         elif name == "tobit":
             self._gen_proc_tobit(proc)
+        elif name == "lifereg":
+            self._gen_proc_lifereg(proc)
         elif name == "varclus":
             self._gen_proc_varclus(proc)
         elif name == "kde":
@@ -4833,6 +4835,308 @@ class CodeGen:
             if not names:
                 names = [key]
             result.setdefault(key, []).extend(str(name).lower() for name in names)
+        return result
+
+    def _gen_proc_lifereg(self, proc: A.ProcStep):
+        """Generate the focused right-censored Weibull AFT LIFEREG subset.
+
+        The compiler-facing grammar is intentionally small.  A single MODEL
+        statement names a numeric response, plain numeric predictors (or an
+        empty RHS for an intercept-only fit), and the optional SAS status form
+        ``time*censor(value)``.  All observations are right-censored when the
+        status value is present; otherwise the response is treated as an exact
+        event.  The runtime helper performs the deterministic likelihood fit;
+        this method validates the surface and emits the common PROC data
+        filtering/output machinery.
+        """
+        allowed_clauses = {"model", "output", "where"}
+        for key, _payload in proc.clauses:
+            if key not in allowed_clauses:
+                raise CodegenError(
+                    f"PROC LIFEREG: {key.upper()} statement is not supported; "
+                    "the focused subset supports MODEL, WHERE, and OUTPUT"
+                )
+
+        for statement in ("model", "output", "where"):
+            count = sum(kind == statement for kind, _payload in proc.clauses)
+            if count > 1:
+                raise CodegenError(
+                    f"PROC LIFEREG: specify at most one {statement.upper()} statement"
+                )
+        if not any(kind == "model" for kind, _payload in proc.clauses):
+            raise CodegenError("PROC LIFEREG requires exactly one MODEL statement")
+
+        allowed_options = {
+            "data", "obs", "firstobs", "_data_where", "_data_options",
+            "d", "dist", "distribution",
+        }
+        for key, value in proc.options.items():
+            if key not in allowed_options:
+                detail = "" if value is True else f"={value!r}"
+                raise CodegenError(
+                    f"PROC LIFEREG: unsupported PROC option {key.upper()}{detail}"
+                )
+        if proc.options.get("_data_options"):
+            names = ", ".join(
+                sorted(str(key).upper() for key in proc.options["_data_options"])
+            )
+            raise CodegenError(
+                "PROC LIFEREG: DATA= options support only WHERE=, OBS=, and "
+                f"FIRSTOBS=; unsupported option(s): {names}"
+            )
+
+        # LIFEREG has no DATA-less source of its own.  The common resolver
+        # supplies the prior WORK dataset when DATA= is omitted (or when the
+        # DATA=(WHERE=...) shorthand is used).
+        for option_name in ("obs", "firstobs"):
+            if option_name not in proc.options:
+                continue
+            raw = proc.options[option_name]
+            if raw is True or isinstance(raw, bool):
+                raise CodegenError(
+                    f"PROC LIFEREG: {option_name.upper()}= requires a positive integer"
+                )
+            try:
+                numeric = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                raise CodegenError(
+                    f"PROC LIFEREG: {option_name.upper()}= must be a positive integer"
+                ) from None
+            if (not math.isfinite(numeric) or numeric < 1
+                    or numeric != int(numeric)):
+                raise CodegenError(
+                    f"PROC LIFEREG: {option_name.upper()}= must be a positive integer"
+                )
+            proc.options[option_name] = int(numeric)
+
+        # D=, DIST=, and DISTRIBUTION= are accepted aliases.  There is one
+        # honest distribution in this implementation: Weibull on the log
+        # response scale.
+        for option_name in ("d", "dist", "distribution"):
+            if option_name not in proc.options:
+                continue
+            value = proc.options[option_name]
+            if value is True or not isinstance(value, str):
+                raise CodegenError(
+                    f"PROC LIFEREG: {option_name.upper()}= requires WEIBULL"
+                )
+            if value.strip().lower() != "weibull":
+                raise CodegenError(
+                    f"PROC LIFEREG: unsupported {option_name.upper()}={value!r}; "
+                    "only WEIBULL is supported"
+                )
+        # Multiple aliases spelling the same supported distribution are
+        # harmless; a missing distribution is the documented default.
+
+        model_raw = self._clause(proc, "model")
+        y, xs, censor_var, censor_value = self._parse_lifereg_model(model_raw)
+        if len(set(xs)) != len(xs):
+            raise CodegenError("PROC LIFEREG: MODEL predictor names must be unique")
+        if y in xs:
+            raise CodegenError(
+                "PROC LIFEREG: the response variable cannot also be a MODEL predictor"
+            )
+        if censor_var == y:
+            raise CodegenError(
+                "PROC LIFEREG: the censoring variable cannot be the response variable"
+            )
+
+        output_clause = self._clause(proc, "output")
+        out_stats = None
+        out = None
+        out_raw = None
+        if output_clause is not None:
+            if not output_clause.get("out"):
+                raise CodegenError("PROC LIFEREG: OUTPUT requires OUT=<dataset>")
+            if output_clause.get("unsupported_tokens"):
+                tokens = ", ".join(
+                    str(token).upper()
+                    for token in output_clause["unsupported_tokens"]
+                )
+                raise CodegenError(
+                    f"PROC LIFEREG: unsupported OUTPUT statistic(s): {tokens}"
+                )
+            out_stats = self._lifereg_output_stats(output_clause)
+            out = output_clause["out"]
+            out_raw = output_clause.get("out_raw")
+            if (not isinstance(out_raw, str)
+                    or not re.fullmatch(
+                        r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?", out_raw
+                    )):
+                raise CodegenError(
+                    "PROC LIFEREG: OUTPUT requires OUT=<dataset>"
+                )
+
+        # Resolve DATA= only after all syntax checks, so unsupported options
+        # and malformed MODEL statements receive their specific diagnostic.
+        dsname = self._resolve_ds(proc)
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        data_where = proc.options.get("_data_where")
+        if data_where is not None:
+            self.w(
+                "_df = _r.apply_ds_opts(_df, where=(lambda row: "
+                f"_r.truthy({self.gen_expr(data_where, varmap='row')})))"
+            )
+        self._gen_proc_filters(proc)
+        out_stats_lit = "None" if out_stats is None else repr(out_stats)
+        self.w(
+            f"_scored = _r.proc_lifereg_fit(_df, {y!r}, {xs!r}, "
+            f"censor_var={censor_var!r}, censor_value={censor_value!r}, "
+            f"out_stats={out_stats_lit}, data_set_name={dsname!r})"
+        )
+        if out is not None:
+            self._store_out(out_raw, out, "_scored")
+
+    @staticmethod
+    def _parse_lifereg_model(raw: str):
+        """Parse the deliberately narrow LIFEREG MODEL grammar.
+
+        Returns ``(response, predictors, censor_var, censor_value)``.  The
+        scanner finds the top-level ``=`` and ``/`` without confusing the
+        parentheses in ``response*censor(value)`` for model options.
+        """
+        if not isinstance(raw, str) or not raw.strip():
+            raise CodegenError("PROC LIFEREG requires a MODEL statement")
+        text = raw.strip()
+        depth = 0
+        equal_at = None
+        slash_at = None
+        for pos, char in enumerate(text):
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth = max(0, depth - 1)
+            elif depth == 0 and char == "=" and equal_at is None:
+                equal_at = pos
+            elif depth == 0 and char == "/" and slash_at is None:
+                slash_at = pos
+        if depth != 0 or equal_at is None:
+            raise CodegenError(
+                f"PROC LIFEREG: could not parse MODEL statement: {raw!r}"
+            )
+        lhs = text[:equal_at].strip()
+        rhs_all = text[equal_at + 1:].strip()
+        if slash_at is not None:
+            rhs = rhs_all[:slash_at - equal_at - 1].strip()
+            model_options = rhs_all[slash_at - equal_at - 1:].strip()
+            if model_options:
+                option_words = re.findall(r"[A-Za-z_]\w*", model_options)
+                shown = ", ".join(word.upper() for word in option_words)
+                raise CodegenError(
+                    "PROC LIFEREG: unsupported MODEL option(s): "
+                    + (shown or model_options)
+                    + "; the focused subset has no MODEL options"
+                )
+        else:
+            rhs = rhs_all
+        if not lhs:
+            raise CodegenError("PROC LIFEREG: MODEL response is missing")
+
+        censor_var = None
+        censor_value = None
+        stars = lhs.count("*")
+        if stars == 0:
+            response_match = re.fullmatch(r"[A-Za-z_]\w*", lhs)
+            if response_match is None:
+                raise CodegenError(
+                    f"PROC LIFEREG: MODEL response must be a plain numeric variable; got {lhs!r}"
+                )
+            response = response_match.group(0).lower()
+        elif stars == 1:
+            status_match = re.fullmatch(
+                r"\s*([A-Za-z_]\w*)\s*\*\s*([A-Za-z_]\w*)\s*"
+                r"\(\s*([^()]*)\s*\)\s*",
+                lhs,
+            )
+            if status_match is None:
+                raise CodegenError(
+                    "PROC LIFEREG: censoring syntax must be "
+                    "MODEL response*censor(value) with one finite numeric value"
+                )
+            response = status_match.group(1).lower()
+            censor_var = status_match.group(2).lower()
+            value_text = status_match.group(3).strip()
+            if (not value_text or "," in value_text
+                    or re.search(r"\s", value_text)
+                    or not re.fullmatch(
+                        r"[-+]?(?:(?:\d+(?:\.\d*)?)|(?:\.\d+))"
+                        r"(?:[eE][-+]?\d+)?",
+                        value_text,
+                    )):
+                raise CodegenError(
+                    "PROC LIFEREG: censoring value must be one finite numeric "
+                    f"constant; got {value_text!r}"
+                )
+            try:
+                censor_value = float(value_text)
+            except (TypeError, ValueError, OverflowError):
+                raise CodegenError(
+                    "PROC LIFEREG: censoring value must be one finite numeric "
+                    f"constant; got {value_text!r}"
+                ) from None
+            if not math.isfinite(censor_value):
+                raise CodegenError(
+                    "PROC LIFEREG: censoring value must be one finite numeric "
+                    f"constant; got {value_text!r}"
+                )
+        else:
+            raise CodegenError(
+                "PROC LIFEREG: invalid censoring syntax; use "
+                "MODEL response*censor(value)"
+            )
+
+        if not rhs:
+            predictors = []
+        else:
+            tokens = [token for token in re.split(r"\s+", rhs.strip()) if token]
+            if not all(re.fullmatch(r"[A-Za-z_]\w*", token) for token in tokens):
+                raise CodegenError(
+                    "PROC LIFEREG: MODEL predictors must be plain numeric "
+                    f"variable names; got {rhs!r}"
+                )
+            predictors = [token.lower() for token in tokens]
+        return response, predictors, censor_var, censor_value
+
+    @staticmethod
+    def _lifereg_output_stats(output_clause: dict) -> dict:
+        """Normalize the supported LIFEREG OUTPUT statistic aliases."""
+        allowed = {
+            "p", "predicted", "cdf", "xbeta", "eta", "censored",
+            "std", "std_err",
+        }
+        if output_clause.get("unsupported_tokens"):
+            raise CodegenError(
+                "PROC LIFEREG: unsupported OUTPUT statistic(s): "
+                + ", ".join(
+                    str(token).upper()
+                    for token in output_clause["unsupported_tokens"]
+                )
+            )
+        result: dict[str, list[str]] = {}
+        for statkw, var, names in output_clause.get("stats", []):
+            key = str(statkw).lower()
+            if key not in allowed:
+                raise CodegenError(
+                    f"PROC LIFEREG: unsupported OUTPUT statistic {key.upper()!r}; "
+                    "supported statistics are P/PREDICTED, CDF, XBETA/ETA, "
+                    "CENSORED, and STD/STD_ERR"
+                )
+            if var is not None:
+                raise CodegenError(
+                    f"PROC LIFEREG: OUTPUT {key.upper()}(...) form is not supported; "
+                    f"use {key.upper()}=column-name"
+                )
+            if not isinstance(names, list):
+                names = [names]
+            if not names:
+                names = [key]
+            for name in names:
+                name = str(name).lower()
+                if not re.fullmatch(r"[a-z_]\w*", name):
+                    raise CodegenError(
+                        f"PROC LIFEREG: invalid OUTPUT column name {name!r}"
+                    )
+                result.setdefault(key, []).append(name)
         return result
 
     def _gen_proc_surveylogistic(self, proc: A.ProcStep):
