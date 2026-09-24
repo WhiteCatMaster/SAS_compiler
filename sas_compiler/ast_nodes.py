@@ -344,6 +344,26 @@ class ProcExpandConvert:
 
 
 @dataclass
+class ProcGamModel:
+    """Structured lexical pieces of a PROC GAM ``MODEL`` statement.
+
+    PROC GAM's model right-hand side is not the flat predictor list used by
+    REG/GLM: it contains effect functions such as ``SPLINE(x, DF=4)`` and
+    ``PARAM(x)``.  The parser keeps the response and the balanced effect/option
+    text here; code generation performs the semantic validation and builds
+    the runtime term representation.  Keeping this small node separate from
+    :class:`ProcStep` prevents GAM's parenthesized effect grammar from being
+    mistaken for ordinary expression syntax.
+    """
+    response: str
+    trials: str | None = None
+    response_options: str = ""
+    effects: str = ""
+    options: str = ""
+    raw: str = ""
+
+
+@dataclass
 class ProcStep:
     name: str
     options: dict

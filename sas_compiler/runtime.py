@@ -3140,6 +3140,349 @@ def proc_loess_fit(df: pd.DataFrame, y: str, x: str, smooth: float | None = None
     return result
 
 
+def _gam_int_option(value, label: str, default: int | None = None,
+                    minimum: int | None = None) -> int | None:
+    """Validate one scalar PROC GAM spline option."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"PROC GAM: {label} must be an integer")
+    if isinstance(value, (list, tuple)):
+        if len(value) != 1:
+            raise ValueError(f"PROC GAM: {label} must be a single integer")
+        value = value[0]
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"PROC GAM: {label} must be an integer; got {value!r}") from None
+    if not np.isfinite(number) or number != int(number):
+        raise ValueError(f"PROC GAM: {label} must be an integer; got {value!r}")
+    result = int(number)
+    if minimum is not None and result < minimum:
+        raise ValueError(f"PROC GAM: {label} must be at least {minimum}; got {result}")
+    return result
+
+
+def _gam_spline_basis(values, name: str, requested_df: int, degree: int):
+    """Build one deterministic, non-intercept B-spline basis block.
+
+    ``requested_df`` follows the useful PROC GAM convention used by this
+    compiler: it is the total model degrees of freedom contributed by the
+    effect, including its one column in the model intercept.  Consequently a
+    DF=4 cubic effect has three spline columns.  Knots are fixed quantiles of
+    the complete observations rather than randomly selected, making repeated
+    fits and generated output reproducible and preserving input row order.
+    """
+    from sklearn.preprocessing import SplineTransformer
+
+    arr = np.asarray(values, dtype=float).ravel()
+    n_knots = requested_df - degree + 1
+    if n_knots < 2:
+        raise ValueError(
+            f"PROC GAM: DF={requested_df} is too small for DEGREE={degree}; "
+            f"DF must be at least {degree + 1}"
+        )
+    unique_count = int(np.unique(arr).size)
+    if unique_count < n_knots:
+        raise ValueError(
+            f"PROC GAM: predictor {name!r} has only {unique_count} distinct "
+            f"complete value(s), but DF={requested_df}, DEGREE={degree} needs "
+            f"at least {n_knots} distinct knot value(s)"
+        )
+
+    # Explicit knots (rather than SplineTransformer's internal quantile path)
+    # make the construction stable across repeated calls and easy to audit.
+    knots = np.asarray(
+        np.quantile(arr, np.linspace(0.0, 1.0, n_knots)), dtype=float
+    )
+    if knots.ndim != 1 or not np.all(np.isfinite(knots)) or np.any(np.diff(knots) <= 0):
+        raise ValueError(
+            f"PROC GAM: predictor {name!r} does not have enough distinct values "
+            f"for {n_knots} deterministic spline knot(s); use fewer DF or more data"
+        )
+
+    transformer = SplineTransformer(
+        degree=degree,
+        knots=knots.reshape(-1, 1),
+        include_bias=False,
+        extrapolation="linear",
+        sparse_output=False,
+    )
+    try:
+        basis = transformer.fit_transform(arr.reshape(-1, 1))
+    except Exception as exc:
+        raise ValueError(
+            f"PROC GAM: could not construct the spline basis for predictor {name!r}: {exc}"
+        ) from exc
+    expected_columns = requested_df - 1
+    if basis.ndim != 2 or basis.shape[1] != expected_columns:
+        raise ValueError(
+            f"PROC GAM: spline basis for predictor {name!r} has "
+            f"{basis.shape[1] if basis.ndim == 2 else 0} column(s), expected "
+            f"{expected_columns} for DF={requested_df}, DEGREE={degree}"
+        )
+    return np.asarray(basis, dtype=float), knots
+
+
+def proc_gam_fit(data=None, y: str | None = None, xs: list | None = None,
+                spline_df: int | list[int] = 4,
+                degree: int | list[int] = 3,
+                out_stats: dict | None = None, **kwargs):
+    """Fit an additive B-spline GAM baseline with Gaussian identity OLS.
+
+    The supported subset is intentionally narrow and honest: the response and
+    every predictor are numeric, each predictor is represented by its own
+    deterministic B-spline basis, and the combined additive design is fit by
+    ordinary least squares.  The default is ``DF=4`` and cubic (``DEGREE=3``)
+    basis columns per predictor.  This is a useful regression-spline GAM
+    baseline, not SAS PROC GAM's penalized backfitting/GCV smoother; callers
+    should not expect SAS's exact estimates.
+
+    ``spline_df`` is the target number of design degrees of freedom per
+    predictor, including the one column accounted for by the model intercept.
+    A list may be supplied for different DF values by effect.  ``degree`` is
+    normally an integer in ``{1, 2, 3}`` and may likewise be a list.  Rows
+    with missing, non-numeric, or non-finite response/predictor values are
+    excluded in their original order, following the regression PROCs' complete
+    case convention.
+
+    The scope cut is Gaussian/identity only.  Distribution/link syntax,
+    categorical effects, interactions, LOESS/SPLINE2 effects, frequency or
+    observation weights, SCORE statements, and SAS's penalized smoothing
+    parameter selection are not approximated here; code generation rejects
+    those constructs instead of silently ignoring them.
+
+    When ``out_stats`` is supplied, aliases ``p``/``predicted`` and
+    ``r``/``residual`` add fitted values and residuals to the complete-case
+    input rows.  The normal compiler path passes the normalized mapping from
+    ``OUTPUT OUT= P=/RESIDUAL=``; direct callers can use the same mapping.
+    """
+    # ``df`` is a natural spelling for the spline-DF option, but the first
+    # argument is named ``data`` so a direct caller can use either
+    # proc_gam_fit(frame, ..., df=6) or proc_gam_fit(data=frame, ...).
+    if "df" in kwargs:
+        candidate = kwargs.pop("df")
+        if isinstance(candidate, pd.DataFrame) and data is None:
+            data = candidate
+        else:
+            spline_df = candidate
+    if "basis_df" in kwargs:
+        spline_df = kwargs.pop("basis_df")
+    if kwargs:
+        unexpected = ", ".join(sorted(kwargs))
+        raise TypeError(f"proc_gam_fit() got unexpected keyword argument(s): {unexpected}")
+    if data is None:
+        raise ValueError("PROC GAM: no input data was supplied")
+    if not isinstance(data, pd.DataFrame):
+        raise TypeError("PROC GAM: input data must be a pandas DataFrame")
+    if not isinstance(y, str) or not y:
+        raise ValueError("PROC GAM: MODEL response must be a variable name")
+    if not isinstance(xs, (list, tuple)) or not xs:
+        raise ValueError("PROC GAM: MODEL must name at least one predictor")
+    xs = [str(x).lower() for x in xs]
+    if len(set(xs)) != len(xs):
+        raise ValueError("PROC GAM: MODEL contains a duplicate predictor")
+    if y in xs:
+        raise ValueError("PROC GAM: response cannot also be a predictor")
+
+    missing = [column for column in [y] + xs if column not in data.columns]
+    if missing:
+        raise ValueError(
+            "PROC GAM: variable(s) not found in DATA=: " + ", ".join(missing)
+        )
+
+    numeric = data[[y] + xs].apply(pd.to_numeric, errors="coerce")
+    numeric = numeric.replace([np.inf, -np.inf], np.nan)
+    complete_mask = numeric.notna().all(axis=1).to_numpy()
+    sub = numeric.iloc[np.flatnonzero(complete_mask)].copy()
+    if sub.empty:
+        raise RuntimeError(
+            "PROC GAM: no complete observations remain after numeric coercion "
+            "and missing-value filtering"
+        )
+
+    if isinstance(spline_df, (list, tuple)):
+        if len(spline_df) != len(xs):
+            raise ValueError(
+                f"PROC GAM: spline DF list has {len(spline_df)} value(s) for "
+                f"{len(xs)} predictor(s)"
+            )
+        effect_dfs = [
+            _gam_int_option(value, f"DF for {name}", minimum=2)
+            for name, value in zip(xs, spline_df)
+        ]
+    else:
+        effect_dfs = [
+            _gam_int_option(spline_df, f"DF for {name}", minimum=2)
+            for name in xs
+        ]
+    if isinstance(degree, (list, tuple)):
+        if len(degree) != len(xs):
+            raise ValueError(
+                f"PROC GAM: DEGREE list has {len(degree)} value(s) for "
+                f"{len(xs)} predictor(s)"
+            )
+        effect_degrees = [
+            _gam_int_option(value, f"DEGREE for {name}", minimum=1)
+            for name, value in zip(xs, degree)
+        ]
+    else:
+        effect_degrees = [
+            _gam_int_option(degree, f"DEGREE for {name}", minimum=1)
+            for name in xs
+        ]
+    if any(value is None for value in effect_dfs):
+        raise ValueError("PROC GAM: every spline DF must be an integer")
+    if any(value is None or value > 3 for value in effect_degrees):
+        raise ValueError("PROC GAM: DEGREE must be 1, 2, or 3")
+    for name, requested, deg in zip(xs, effect_dfs, effect_degrees):
+        if requested < deg + 1:
+            raise ValueError(
+                f"PROC GAM: DF for {name} must be at least {deg + 1} "
+                f"when DEGREE={deg}; got {requested}"
+            )
+
+    basis_blocks: list[np.ndarray] = []
+    basis_columns: list[str] = []
+    knot_summary: list[tuple[str, int, int, np.ndarray]] = []
+    for name, requested, deg in zip(xs, effect_dfs, effect_degrees):
+        block, knots = _gam_spline_basis(
+            sub[name].to_numpy(), name, requested, deg
+        )
+        basis_blocks.append(block)
+        basis_columns.extend(
+            f"{name}_spline{i}" for i in range(1, block.shape[1] + 1)
+        )
+        knot_summary.append((name, requested, deg, knots))
+
+    import statsmodels.api as sm
+
+    basis = pd.DataFrame(
+        np.hstack(basis_blocks), index=sub.index, columns=basis_columns
+    )
+    X = sm.add_constant(basis)
+    n_parameters = X.shape[1]
+    if len(sub) <= n_parameters:
+        raise RuntimeError(
+            f"PROC GAM: {len(sub)} complete observation(s) are not enough for "
+            f"{n_parameters} spline/intercept parameter(s); increase the data "
+            "size or reduce DF"
+        )
+    try:
+        rank = int(np.linalg.matrix_rank(X.to_numpy(dtype=float)))
+    except Exception as exc:
+        raise RuntimeError(f"PROC GAM: could not inspect spline design rank: {exc}") from exc
+    if rank < n_parameters:
+        raise RuntimeError(
+            "PROC GAM: spline design matrix is rank deficient; a predictor has "
+            "too few distinct values or the requested DF creates collinear basis columns"
+        )
+    try:
+        model = sm.OLS(sub[y].astype(float), X).fit()
+        fitted = np.asarray(model.predict(X), dtype=float)
+    except Exception as exc:
+        raise RuntimeError(f"PROC GAM: spline OLS fit failed: {exc}") from exc
+
+    print("The GAM Procedure")
+    print()
+    print("Additive B-Spline Model (Gaussian identity OLS)")
+    print(f"Observations Used: {len(sub)}")
+    print(f"Observations Excluded: {len(data) - len(sub)}")
+    print()
+    print("Smoothing Basis")
+    print(
+        f"{'Effect':<20}{'DF':>6}{'Degree':>8}  Knots"
+    )
+    for name, requested, deg, knots in knot_summary:
+        knot_text = ", ".join(f"{float(knot):.6g}" for knot in knots)
+        print(f"{name:<20}{requested:>6}{deg:>8}  {knot_text}")
+    print()
+    print("Spline Options")
+    print(
+        "DF per Effect: "
+        + ", ".join(f"{name}={requested}" for name, requested, _deg, _knots in knot_summary)
+    )
+    print(
+        "Degree per Effect: "
+        + ", ".join(f"{name}={deg}" for name, _requested, deg, _knots in knot_summary)
+    )
+    print("Penalty: none (ordinary least squares on the fixed basis)")
+    print()
+
+    print("Parameter Estimates")
+    print(
+        f"{'Parameter':<24}{'Estimate':>16}{'Std Error':>16}"
+        f"{'t':>14}{'Pr > |t|':>14}"
+    )
+
+    def _stat(series, key):
+        try:
+            value = float(series[key])
+            return value if np.isfinite(value) else float("nan")
+        except (KeyError, TypeError, ValueError):
+            return float("nan")
+
+    def _format_stat(value: float) -> str:
+        if not np.isfinite(value):
+            return "NaN"
+        if value != 0.0 and (abs(value) >= 100000.0 or abs(value) < 0.0001):
+            return f"{value:.4e}"
+        return f"{value:.4f}"
+
+    parameter_names = ["const"] + list(basis_columns)
+    display_names = ["Intercept"] + basis_columns
+    for display, key in zip(display_names, parameter_names):
+        estimate = _stat(model.params, key)
+        std_error = _stat(model.bse, key)
+        t_value = _stat(model.tvalues, key)
+        p_value = _stat(model.pvalues, key)
+        print(
+            f"{display:<24}{_format_stat(estimate):>16}"
+            f"{_format_stat(std_error):>16}{_format_stat(t_value):>14}"
+            f"{_format_stat(p_value):>14}"
+        )
+    print()
+    print(model.summary())
+    print()
+    print("Fit Summary")
+    print(f"{'R-Square:':<28}{float(model.rsquared):>14.4f}")
+    print(f"{'Adjusted R-Square:':<28}{float(model.rsquared_adj):>14.4f}")
+    residual_df = int(model.df_resid)
+    rmse = (
+        float(np.sqrt(model.ssr / model.df_resid))
+        if model.df_resid > 0 else float("nan")
+    )
+    print(f"{'Residual DF':<28}{residual_df:>14d}")
+    print(f"{'RMSE':<28}{rmse:>14.4f}")
+    print(f"{'AIC':<28}{float(model.aic):>14.4f}")
+    print(f"{'BIC':<28}{float(model.bic):>14.4f}")
+    print()
+
+    if not out_stats:
+        return None
+
+    def _requested_names(key: str) -> list[str]:
+        values = []
+        for alias in (key, "predicted" if key == "p" else "residual"):
+            item = out_stats.get(alias, [])
+            if isinstance(item, str):
+                item = [item]
+            values.extend(str(name) for name in item)
+        # Preserve the caller's first spelling while removing duplicates.
+        result = []
+        for name in values:
+            if name not in result:
+                result.append(name)
+        return result
+
+    result = data.iloc[np.flatnonzero(complete_mask)].copy()
+    for name in _requested_names("p"):
+        result[name] = fitted
+    for name in _requested_names("r"):
+        result[name] = sub[y].to_numpy(dtype=float) - fitted
+    return result
+
+
 def _build_class_design_matrix(df: pd.DataFrame, y: str, xs: list, class_vars: list | None):
     """Shared by PROC GLM and PROC LOGISTIC: build a design matrix where
     predictors named in `class_vars` are dummy-encoded (drop_first) as

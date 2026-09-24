@@ -261,7 +261,21 @@ candidate gives the lowest entry p-value while it is below `SLENTRY=`
 final selected model is reported through the same summary/VIF/
 `OUTPUT OUT=` machinery as the no-`SELECTION=` path; `SELECTION=STEPWISE`
 (SAS's combined backward+forward algorithm) is a deliberate scope cut
-and raises a compile error rather than being approximated), `GLMSELECT`
+and raises a compile error rather than being approximated), `GAM` (a Gaussian/identity
+additive regression-spline baseline: every plain numeric `MODEL y = x1 x2 ...;`
+predictor is expanded into its own deterministic quantile-knot B-spline basis,
+with default `DF=4` and cubic `DEGREE=3`; the native-style
+`SPLINE(x, DF=n)` spelling and global/effect `DF=`/`DEGREE=` options are also
+accepted. Fits the resulting additive design with statsmodels OLS and prints
+basis/knot information, coefficient estimates/standard errors/p-values, and
+fit statistics. `OUTPUT OUT= P=/PREDICTED=`, `RESIDUAL=`, and `R=` are supported
+in the same complete-case/input-row-order style as `REG` (an `OUTPUT OUT=`
+with no statistic writes the deterministic default fitted column `P_y`); rows
+with missing or non-numeric model values are excluded. This is deliberately an unpenalized
+fixed-basis baseline, not SAS's penalized backfitting/GCV GAM smoother.
+Distribution/link syntax, categorical `CLASS` effects, interactions,
+`LOESS`/`SPLINE2` effects, weights, `SCORE`, and smoothing-parameter selection
+raise clear compile errors), `GLMSELECT`
 (regularized linear model selection via scikit-learn's `LassoCV`/
 `ElasticNetCV` — a natural sibling of `REG`'s own `SELECTION=` machinery,
 but swapping REG's greedy p-value-threshold stepwise search for
@@ -1353,7 +1367,7 @@ like `SGPLOT`, not a data table) — `ANOM` is chart-/print-only, like
 `MODEL y = x1 x2
 ...;` is the shared syntax for `REG`, `LOGISTIC`, `GLM`, `ANOVA`,
 `GENMOD`, `ROBUSTREG`, `QUANTREG`, `COUNTREG`, `MIXED`, `PLS`,
-`GLMSELECT`, `RSREG`, `HPSPLIT`, `HPNEURAL`, and `LOESS` (scoped to a
+`GLMSELECT`, `GAM`, `RSREG`, `HPSPLIT`, `HPNEURAL`, and `LOESS` (scoped to a
 single predictor for `LOESS` only; `NLIN`
 uses its own `MODEL y = <expr>;` shape, described above, not this shared
 one; `FACTEX` uses neither, described above), and
@@ -1597,7 +1611,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   time).
 - PROC steps beyond `PRINT`/`CONTENTS`/`CATALOG`/`SORT`/`MEANS`/`SUMMARY`/`FREQ`/`APPEND`/
   `FORMAT`/`TRANSPOSE`/`IMPORT`/`EXPORT`/`DATASETS`/`UNIVARIATE`/`RANK`/
-  `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`SURVEYLOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/
+  `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`SURVEYLOGISTIC`/`GLM`/`GAM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`NPVAR`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`SURVEYREG`/`ARIMA`/`LIFETEST`/`PHREG`/
   `DISCRIM`/`STEPDISC`/`MIXED`/`TIMESERIES`/`EXPAND`/`ESM`/`PLS`/`NLIN`/`CANCORR`/

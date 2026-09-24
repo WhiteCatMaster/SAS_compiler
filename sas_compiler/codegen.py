@@ -1326,6 +1326,8 @@ class CodeGen:
             self._gen_proc_logistic(proc)
         elif name == "glm":
             self._gen_proc_glm(proc)
+        elif name == "gam":
+            self._gen_proc_gam(proc)
         elif name == "phreg":
             self._gen_proc_phreg(proc)
         elif name == "fastclus":
@@ -2330,6 +2332,456 @@ class CodeGen:
         rhs = rhs.split("/", 1)[0]
         xs = [tok.lower() for tok in re.split(r"[\s+]+", rhs.strip()) if tok and tok != "+"]
         return y, xs
+
+    @staticmethod
+    def _split_gam_top_level(text: str, separators: str = " \t\r\n,+/") -> list[str]:
+        """Split a PROC GAM fragment without splitting function arguments.
+
+        MODEL and SPLINE effects use nested parentheses (``spline(x, df=4)``),
+        so a plain ``str.split`` would make the option look like another
+        predictor.  This small scanner is deliberately kept local to GAM
+        rather than changing the established generic MODEL parser used by
+        REG/GLM/etc.
+        """
+        if text.count("(") != text.count(")"):
+            raise CodegenError(f"PROC GAM: unbalanced parentheses in {text!r}")
+        parts: list[str] = []
+        start = 0
+        depth = 0
+        for i, ch in enumerate(text):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+            elif depth == 0 and ch in separators:
+                part = text[start:i].strip()
+                if part:
+                    parts.append(part)
+                start = i + 1
+        part = text[start:].strip()
+        if part:
+            parts.append(part)
+        return parts
+
+    @classmethod
+    def _parse_gam_option_tokens(cls, text: str) -> dict:
+        """Parse the small option vocabulary accepted by PROC GAM.
+
+        The actual SAS spelling is commonly ``DF=4`` inside a SPLINE effect;
+        accepting ``spline=(df=4 degree=3)`` and the equivalent model/PROC
+        suffixes keeps the implementation useful for the plain numeric
+        ``MODEL y = x1 x2`` form used by this compiler without pretending to
+        implement the rest of SAS PROC GAM.
+        """
+        text = text.strip()
+        if not text:
+            return {}
+        # Parenthesized option lists are one balanced outer expression.  The
+        # scanner above intentionally keeps such a list intact, so remove only
+        # that outer pair here.
+        if text.startswith("(") and text.endswith(")"):
+            text = text[1:-1].strip()
+        # Permit whitespace around '=' (``df = 4``) before tokenization.
+        text = re.sub(r"\s*=\s*", "=", text)
+        spline_m = re.match(r"^(spline|splines)(?:=(.+)|\((.*)\))$", text, re.I | re.S)
+        if spline_m:
+            nested = (spline_m.group(2) or spline_m.group(3) or "").strip()
+            if nested.startswith("(") and nested.endswith(")"):
+                nested = nested[1:-1].strip()
+            options = cls._parse_gam_option_tokens(nested)
+            options["spline"] = True
+            return options
+        options: dict = {}
+        for token in cls._split_gam_top_level(text, " \t\r\n,+/"):
+            m = re.match(r"^([A-Za-z_]\w*)\s*=\s*(.+)$", token, re.S)
+            if not m:
+                key = token.lower()
+                if key in ("spline", "splines"):
+                    options["spline"] = True
+                    continue
+                raise CodegenError(
+                    f"PROC GAM: unsupported MODEL/PROC option syntax {token!r}; "
+                    "use DF=, DEGREE=, or SPLINE"
+                )
+            key = m.group(1).lower()
+            value = m.group(2).strip()
+            if value.startswith("(") and value.endswith(")"):
+                value = value[1:-1].strip()
+            if not value:
+                raise CodegenError(f"PROC GAM: option {key.upper()}= has no value")
+            if key in options:
+                raise CodegenError(f"PROC GAM: option {key.upper()}= was specified more than once")
+            options[key] = value
+        return options
+
+    @classmethod
+    def _parse_gam_rhs_terms(cls, rhs: str) -> list[tuple[str, dict]]:
+        """Parse bare numeric names and the supported ``SPLINE(name)`` form."""
+        terms: list[tuple[str, dict]] = []
+        i = 0
+        while i < len(rhs):
+            while i < len(rhs) and (rhs[i].isspace() or rhs[i] in ",+"):
+                i += 1
+            if i >= len(rhs):
+                break
+            m = re.match(r"[A-Za-z_]\w*", rhs[i:])
+            if not m:
+                raise CodegenError(
+                    "PROC GAM: MODEL right-hand side must contain plain numeric "
+                    f"predictors or SPLINE(name[, DF=n]) effects; got {rhs!r}"
+                )
+            name = m.group(0).lower()
+            i += len(m.group(0))
+            while i < len(rhs) and rhs[i].isspace():
+                i += 1
+
+            if i < len(rhs) and rhs[i] == "(":
+                start = i
+                depth = 0
+                while i < len(rhs):
+                    if rhs[i] == "(":
+                        depth += 1
+                    elif rhs[i] == ")":
+                        depth -= 1
+                        if depth == 0:
+                            i += 1
+                            break
+                    i += 1
+                if depth != 0:
+                    raise CodegenError(f"PROC GAM: unbalanced parentheses in {rhs!r}")
+                inner = rhs[start + 1:i - 1]
+                if name not in ("spline", "splines"):
+                    if name in ("loess", "spline2", "param"):
+                        raise CodegenError(
+                            f"PROC GAM: {name.upper()} effects are not supported; "
+                            "use a numeric predictor or SPLINE(name[, DF=n])"
+                        )
+                    raise CodegenError(
+                        f"PROC GAM: unsupported effect {name.upper()}(...); only "
+                        "numeric predictors and SPLINE(name) are supported"
+                    )
+                pieces = cls._split_gam_top_level(inner, " \t\r\n,+")
+                if not pieces:
+                    raise CodegenError("PROC GAM: SPLINE effect requires a predictor name")
+                var = pieces[0].strip().lower()
+                if not re.fullmatch(r"[a-z_]\w*", var):
+                    raise CodegenError(
+                        f"PROC GAM: SPLINE effect must name one numeric predictor; got {var!r}"
+                    )
+                effect_options: dict = {}
+                for option_piece in pieces[1:]:
+                    parsed = cls._parse_gam_option_tokens(option_piece)
+                    for key, value in parsed.items():
+                        if key not in ("df", "degree"):
+                            raise CodegenError(
+                                f"PROC GAM: unsupported SPLINE option {key.upper()}=; "
+                                "only DF= and DEGREE= are supported"
+                            )
+                        if key in effect_options:
+                            raise CodegenError(
+                                f"PROC GAM: SPLINE option {key.upper()}= was specified more than once"
+                            )
+                        effect_options[key] = value
+                terms.append((var, effect_options))
+            else:
+                if (i < len(rhs) and rhs[i] not in " \t\r\n,+"
+                        and not re.match(r"[A-Za-z_]", rhs[i])):
+                    raise CodegenError(
+                        "PROC GAM: interactions and compound MODEL terms are not "
+                        f"supported; use separate numeric predictors (got {rhs!r})"
+                    )
+                terms.append((name, {}))
+        if not terms:
+            raise CodegenError("PROC GAM: MODEL must name at least one numeric predictor")
+        names = [name for name, _ in terms]
+        if len(set(names)) != len(names):
+            raise CodegenError("PROC GAM: MODEL contains a duplicate predictor")
+        return terms
+
+    @classmethod
+    def _parse_gam_model(cls, raw):
+        """Parse the deliberately small PROC GAM MODEL grammar.
+
+        Returns ``(response, [(predictor, effect_options), ...], model_options)``.
+        Bare predictors are smooth by default, which is the useful plain-numeric
+        form required by this compiler.  The native SAS ``SPLINE(x[, DF=n])``
+        spelling is accepted as an explicit equivalent.  The parser normally
+        supplies an :class:`~sas_compiler.ast_nodes.ProcGamModel`; accepting a
+        raw string as well keeps this helper useful to direct callers and to
+        older ASTs produced before GAM's structured parser node was added.
+        """
+        if isinstance(raw, A.ProcGamModel):
+            if raw.trials or raw.response_options:
+                raise CodegenError(
+                    "PROC GAM: response options and event/trials responses are "
+                    "not supported; use MODEL response = numeric_predictors"
+                )
+            y = raw.response
+            terms = cls._parse_gam_rhs_terms(raw.effects)
+            model_options = cls._parse_gam_option_tokens(raw.options)
+        else:
+            fragments = cls._split_gam_top_level(raw, "/")
+            if len(fragments) > 2:
+                raise CodegenError("PROC GAM: MODEL has more than one '/ options' section")
+            model_text = fragments[0]
+            equal_at = None
+            depth = 0
+            for i, ch in enumerate(model_text):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth = max(0, depth - 1)
+                elif ch == "=" and depth == 0:
+                    equal_at = i
+                    break
+            if equal_at is None:
+                raise CodegenError(f"could not parse PROC GAM MODEL statement: {raw!r}")
+            lhs = model_text[:equal_at].strip()
+            rhs = model_text[equal_at + 1:].strip()
+            if not re.fullmatch(r"[A-Za-z_]\w*", lhs):
+                if "(" in lhs or "/" in lhs:
+                    raise CodegenError(
+                        "PROC GAM: response options and event/trials responses are not "
+                        "supported; use MODEL response = numeric_predictors"
+                    )
+                raise CodegenError(f"could not parse PROC GAM MODEL response {lhs!r}")
+            y = lhs.lower()
+            terms = cls._parse_gam_rhs_terms(rhs)
+            model_options = cls._parse_gam_option_tokens(
+                fragments[1] if len(fragments) == 2 else ""
+            )
+        allowed = {"spline", "splines", "df", "degree"}
+        unknown = sorted(set(model_options) - allowed)
+        if unknown:
+            raise CodegenError(
+                "PROC GAM: unsupported MODEL option(s): "
+                + ", ".join(name.upper() + "=" for name in unknown)
+                + "; supported options are DF=, DEGREE=, and SPLINE"
+            )
+        return y, terms, model_options
+
+    @staticmethod
+    def _coerce_gam_int(value, label: str, default: int | None = None,
+                        minimum: int | None = None) -> int | None:
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            raise CodegenError(f"PROC GAM: {label} must be an integer")
+        if isinstance(value, dict):
+            # Parenthesized PROC options are represented as a dict by the
+            # parser; accept a one-value dict for simple scalar options.
+            values = list(value.values())
+            if len(values) != 1:
+                raise CodegenError(f"PROC GAM: {label} must be a single integer")
+            value = values[0]
+        if isinstance(value, (list, tuple)):
+            if len(value) != 1:
+                raise CodegenError(f"PROC GAM: {label} must be a single integer")
+            value = value[0]
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise CodegenError(f"PROC GAM: {label} must be an integer; got {value!r}") from None
+        if not math.isfinite(number) or number != int(number):
+            raise CodegenError(f"PROC GAM: {label} must be an integer; got {value!r}")
+        result = int(number)
+        if minimum is not None and result < minimum:
+            raise CodegenError(f"PROC GAM: {label} must be at least {minimum}; got {result}")
+        return result
+
+    @staticmethod
+    def _gam_output_stats(output_clause: dict) -> dict:
+        """Normalize GAM OUTPUT keywords to the regression-style p/r mapping."""
+        if not output_clause.get("out"):
+            raise CodegenError("PROC GAM: OUTPUT requires OUT=<dataset>")
+        unsupported = output_clause.get("unsupported_tokens", [])
+        aliases = {
+            "p": "p", "pred": "p", "predicted": "p",
+            "r": "r", "resid": "r", "residual": "r",
+        }
+        bare_stats: list[str] = []
+        unknown_stats: list[str] = []
+        for item in unsupported:
+            key = str(item).lower()
+            if key in aliases:
+                bare_stats.append(key)
+            else:
+                unknown_stats.append(str(item))
+        if unknown_stats:
+            raise CodegenError(
+                "PROC GAM: unsupported OUTPUT statistic(s): "
+                + ", ".join(unknown_stats)
+            )
+        result: dict[str, list[str]] = {}
+        for statkw in bare_stats:
+            canonical = aliases[statkw]
+            if canonical in result:
+                raise CodegenError(
+                    f"PROC GAM: OUTPUT specifies {statkw.upper()}= more than once"
+                )
+            result[canonical] = ["P_y" if canonical == "p" else "R_y"]
+        for statkw, var, names in output_clause.get("stats", []):
+            key = str(statkw).lower()
+            if key not in aliases:
+                raise CodegenError(
+                    f"PROC GAM: OUTPUT statistic {statkw.upper()}= is not supported; "
+                    "use P=/PREDICTED= and RESIDUAL=/R="
+                )
+            canonical = aliases[key]
+            if var is not None:
+                # The native ``STAT(response)=prefix`` spelling is not a GAM
+                # output statistic in this baseline.  Reject it explicitly
+                # instead of silently assigning an unrelated column.
+                raise CodegenError(
+                    f"PROC GAM: OUTPUT {statkw.upper()}(...) form is not supported; "
+                    f"use {statkw.upper()}=column-name"
+                )
+            if not names:
+                name = "P_y" if canonical == "p" else "R_y"
+            elif len(names) == 1:
+                name = names[0]
+            else:
+                raise CodegenError(
+                    f"PROC GAM: OUTPUT {statkw.upper()}= accepts one column name; "
+                    "this response-only model emits one statistic"
+                )
+            if canonical in result:
+                raise CodegenError(
+                    f"PROC GAM: OUTPUT specifies {statkw.upper()}= more than once"
+                )
+            result[canonical] = [name]
+        if not result:
+            # SAS creates fitted values when OUTPUT OUT= has no statistic
+            # keyword.  Keep that useful behavior explicit and deterministic.
+            result["p"] = ["P_y"]
+        return result
+
+    @staticmethod
+    def _parse_gam_option_value(value):
+        """Normalize a GAM PROC option into a scalar or a small options dict."""
+        if isinstance(value, dict):
+            return value
+        if value is True:
+            return True
+        return value
+
+    def _gen_proc_gam(self, proc: A.ProcStep):
+        """Generate a Gaussian/identity additive B-spline regression.
+
+        This baseline expands every plain numeric MODEL predictor into its own
+        deterministic B-spline basis and fits the resulting additive design by
+        OLS.  It is intentionally not a claim to reproduce SAS PROC GAM's
+        penalized backfitting/GCV implementation; DIST=, LINK=, CLASS, LOESS,
+        SCORE, and the other GAM-specific analyses are rejected explicitly.
+        """
+        model_clauses = [value for key, value in proc.clauses if key == "model"]
+        if not model_clauses:
+            raise CodegenError("PROC GAM requires a MODEL statement")
+        if len(model_clauses) > 1:
+            raise CodegenError("PROC GAM supports exactly one MODEL statement")
+        y, terms, model_options = self._parse_gam_model(model_clauses[0])
+        output_clauses = [value for key, value in proc.clauses if key == "output"]
+        if len(output_clauses) > 1:
+            raise CodegenError("PROC GAM supports at most one OUTPUT statement")
+        spline_clauses = [value for key, value in proc.clauses if key == "spline"]
+        if len(spline_clauses) > 1:
+            raise CodegenError("PROC GAM supports at most one SPLINE statement")
+
+        allowed_clauses = {"model", "output", "where", "spline"}
+        unsupported_clauses = sorted({key for key, _ in proc.clauses if key not in allowed_clauses})
+        if unsupported_clauses:
+            raise CodegenError(
+                "PROC GAM: statement(s) not supported by this compiler: "
+                + ", ".join(name.upper() for name in unsupported_clauses)
+                + "; supported statements are MODEL, OUTPUT, and WHERE"
+            )
+
+        # A separate SPLINE statement is not native old-style PROC GAM syntax,
+        # but accepting its simple DF=/DEGREE= form is useful for teaching
+        # examples and keeps the option grammar in one place.
+        merged_options: dict = {}
+        proc_spline = self._parse_gam_option_value(proc.options.get("spline"))
+        if isinstance(proc_spline, dict):
+            merged_options.update(proc_spline)
+        elif proc_spline not in (None, False, True):
+            merged_options.update(self._parse_gam_option_tokens(str(proc_spline)))
+        if "df" in proc.options:
+            merged_options["df"] = proc.options["df"]
+        if "degree" in proc.options:
+            merged_options["degree"] = proc.options["degree"]
+        for key, value in proc.clauses:
+            if key == "spline" and value:
+                spline_text = str(value).strip().rstrip(";").strip()
+                merged_options.update(self._parse_gam_option_tokens(spline_text))
+        merged_options.update(model_options)
+        unknown = sorted(set(merged_options) - {"spline", "splines", "df", "degree"})
+        if unknown:
+            raise CodegenError(
+                "PROC GAM: unsupported option(s): "
+                + ", ".join(name.upper() + "=" for name in unknown)
+            )
+
+        global_df = self._coerce_gam_int(merged_options.get("df"), "DF", 4)
+        global_degree = self._coerce_gam_int(merged_options.get("degree"), "DEGREE", 3, 1)
+        if global_degree > 3:
+            raise CodegenError(
+                "PROC GAM: DEGREE= must be 1, 2, or 3; higher-order bases are not supported"
+            )
+        xs: list[str] = []
+        spline_dfs: list[int] = []
+        spline_degrees: list[int] = []
+        for name, effect_options in terms:
+            xs.append(name)
+            degree = self._coerce_gam_int(
+                effect_options.get("degree"), f"DEGREE for {name}", global_degree, 1
+            )
+            if degree > 3:
+                raise CodegenError(
+                    f"PROC GAM: DEGREE for {name} must be 1, 2, or 3; got {degree}"
+                )
+            requested_df = self._coerce_gam_int(
+                effect_options.get("df"), f"DF for {name}", global_df
+            )
+            minimum_df = degree + 1
+            if requested_df < minimum_df:
+                raise CodegenError(
+                    f"PROC GAM: DF for {name} must be at least {minimum_df} "
+                    f"when DEGREE={degree}; got {requested_df}"
+                )
+            spline_dfs.append(requested_df)
+            spline_degrees.append(degree)
+
+        allowed_proc_options = {
+            "data", "df", "degree", "spline", "obs", "firstobs"
+        }
+        unknown_proc = sorted(set(proc.options) - allowed_proc_options)
+        if unknown_proc:
+            raise CodegenError(
+                "PROC GAM: unsupported PROC option(s): "
+                + ", ".join(name.upper() for name in unknown_proc)
+            )
+
+        output_clause = self._clause(proc, "output")
+        if output_clause is not None:
+            out_stats = self._gam_output_stats(output_clause)
+            out = output_clause["out"]
+            out_raw = output_clause.get("out_raw")
+            out_stats_lit = repr(out_stats)
+        else:
+            out = None
+            out_raw = None
+            out_stats_lit = "None"
+
+        dsname = self._resolve_ds(proc)
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_scored = _r.proc_gam_fit(_df, {y!r}, {xs!r}, "
+            f"spline_df={spline_dfs!r}, degree={spline_degrees!r}, "
+            f"out_stats={out_stats_lit})"
+        )
+        if out:
+            self._store_out(out_raw, out, "_scored")
 
     @staticmethod
     def _output_stat_dict(output_clause: dict) -> dict:
