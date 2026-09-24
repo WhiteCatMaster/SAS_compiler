@@ -94,9 +94,11 @@ and `DO OVER` (flat row-major iteration for multi-dim arrays),
 correct `CONTINUE` semantics inside iterative and `DO UNTIL` loops),
 `UPDATE master trans; BY ...;` (non-missing transaction values overlay the
 master, one output row per BY group), `OUTPUT` (single or multiple output datasets),
-`DROP`/`KEEP`/`LENGTH`, `WHERE`, `PUT`, `CALL SYMPUT`/`CALL MISSING`/
-`CALL EXECUTE` (queued SAS source runs after the current step, before the
-next one, sharing the same WORK library -- the classic "generate one code
+`DROP`/`KEEP`/`LENGTH`, `WHERE`, `PUT`, `CALL SYMPUT`/`CALL SYMPUTX`/
+`CALL SYMGET`/`CALL MISSING`/`CALL EXECUTE` (one macro session and WORK
+library are shared by the current program: runtime macro values and macro
+definitions are available to later queued source, and queued SAS source runs
+after the current step, before the next one -- the classic "generate one code
 block per driver-dataset row" idiom),
 `INPUT`/`DATALINES`/`CARDS`, `INFILE "path" [DLM=..] [DSD] [FIRSTOBS=n]
 [OBS=n]` for external text files (short lines padded MISSOVER-style),
@@ -1794,18 +1796,24 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   cleared for the remaining iterations — matching SAS's actual
   "unrefreshed variables keep their prior value" behavior for the common
   case, though it is not a guarantee for every many-to-many pairing.
-- **`CALL SYMPUT`** writes into a runtime dict but, because macro
-  expansion is a complete pass that finishes before the DATA step ever
-  runs, it cannot feed back into `%IF`/`%DO` control flow the way real
-  SAS's interleaved macro/DATA-step execution can.
+- **`CALL SYMPUT`/`CALL SYMPUTX`** write into the current generated
+  program's runtime macro session, which is shared with `CALL EXECUTE`
+  and `CALL SYMGET`.  A later queued snippet is macro-expanded only when
+  it is drained, so it can use a value set by an earlier runtime call and
+  can define/use macros for subsequent queued snippets.  The main source
+  is still macro-expanded as one complete pass before its DATA steps run;
+  this bounded runtime session does **not** make a source-level `%IF` or
+  `%DO` react to a value that an earlier DATA step sets at runtime.
 - **`CALL EXECUTE`** re-runs the full macro-expand + parse + codegen
   pipeline on every queued snippet at runtime, so it is not free the way
   real SAS's more integrated execution is -- fine for the typical
   "one small block per driver-dataset row" idiom, but not meant for
-  queuing thousands of snippets in a tight loop. Queued text is plain
-  SAS source, not a resolved macro call, so it cannot itself invoke
-  `%macro` control flow beyond what the `DATA _NULL_` step producing it
-  already computed into the string.
+  queuing thousands of snippets in a tight loop. Queued text is compiled
+  as plain SAS source in the program's session and may establish macro
+  definitions for later queued text, but the session is bounded to one
+  independently compiled program execution; separately compiled programs
+  do not share macro variables, macro definitions, or pending execute
+  text.
 - The **HASH object** covers single- or multi-key lookups built from a
   `DATASET:` or grown via `.ADD()`, `MULTIDATA:'Y'` (multiple data rows
   per key), sequential `.FIRST()`/`.NEXT()`/`.PREV()`/`.LAST()` walks,

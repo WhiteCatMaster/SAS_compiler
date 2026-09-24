@@ -57,7 +57,12 @@ _LOG_STATE = {
     "step": 0,
 }
 
+# Compatibility view for callers that inspect the most recently started
+# generated program.  Runtime code does *not* use this process-global mapping
+# as its source of truth: each generated program receives an explicit
+# ``MacroSession`` so independently compiled programs stay isolated.
 MACRO_VARS: dict = {}
+_ACTIVE_MACRO_SESSION = None
 
 
 def _log_emit(message, *, echo: bool | None = None, newline: bool = True):
@@ -235,40 +240,127 @@ atexit.register(close_log)
 # EXECUTE(...) statements, drained (compiled + run) right after the
 # currently-running step finishes, before the next step -- matching real
 # SAS's "queued statements execute at the end of the current step" timing.
+# ``_EXECUTE_QUEUE`` remains a compatibility queue for callers that invoke
+# the runtime helpers directly.  Generated programs use the queue owned by
+# their MacroSession instead, which prevents cross-program leakage.
 _EXECUTE_QUEUE: list = []
 
 
-def call_execute(text) -> None:
-    """CALL EXECUTE(text) -- queue a string of SAS source to run after the
-    current step. Draining happens in drain_execute_queue(), invoked by the
-    generated top-level program after each step call."""
-    _EXECUTE_QUEUE.append(str(text))
+def new_macro_session(state: dict | None = None):
+    """Create and activate the macro session for one generated program.
+
+    Importing ``MacroSession`` lazily avoids the package-level circular
+    import (``sas_compiler`` imports runtime while runtime is initialized).
+    The compatibility ``MACRO_VARS`` name mirrors this session's global
+    variable mapping, but generated calls always pass the session object
+    explicitly.
+    """
+    global _ACTIVE_MACRO_SESSION, _EXECUTE_QUEUE
+    from .macro import MacroSession
+
+    session = MacroSession.from_state(state)
+    _ACTIVE_MACRO_SESSION = session
+    # Keep the public compatibility mapping's object identity stable for
+    # callers that imported it with ``from ... import MACRO_VARS``.  It is a
+    # view/copy of the active session for compatibility only; generated code
+    # always uses the explicit session mapping.
+    MACRO_VARS.clear()
+    MACRO_VARS.update(session.vars)
+    # Keep the historical module-level queue as an alias for the active
+    # session.  Generated code still uses the explicit session attribute,
+    # while direct runtime callers can continue to inspect/clear this name.
+    _EXECUTE_QUEUE = session.execute_queue
+    return session
 
 
-def drain_execute_queue(_DS, _FMT, _LBL, _TITLES=None, _FOOTNOTES=None) -> None:
-    """Compile and run every SAS snippet queued by CALL EXECUTE, in the
-    order queued, sharing the SAME _DS/_FMT/_LBL dicts (and _TITLES/
-    _FOOTNOTES lists) as the caller -- so datasets created by queued code
-    are visible to the rest of the program and vice versa, matching real
-    SAS's shared WORK library. A snippet's own CALL EXECUTE calls queue
-    into this same list, so this drains transitively until truly empty.
-    Imports sas_compiler lazily to avoid a circular import (sas_compiler
-    imports this module at package load time)."""
+def _session_or_active(macro_session=None):
+    """Return an explicit session, or a lazily-created compatibility one."""
+    global _ACTIVE_MACRO_SESSION
+    if macro_session is not None:
+        return macro_session
+    if _ACTIVE_MACRO_SESSION is None:
+        return new_macro_session()
+    return _ACTIVE_MACRO_SESSION
+
+
+def call_symput(name, value, *, symputx: bool = False, macro_session=None) -> None:
+    """Implement DATA-step ``CALL SYMPUT``/``CALL SYMPUTX``.
+
+    Values are stored in the session's global macro scope, which is the same
+    scope used when queued source is macro-expanded.  SYMPUTX retains the
+    historical implementation's surrounding-blank trimming behavior.
+    """
+    session = _session_or_active(macro_session)
+    key = str(sas_str(name)).strip().lower()
+    text = sas_str(value)
+    if symputx:
+        text = text.strip()
+    session.set_var(key, text)
+    # Keep the long-standing public compatibility view useful for embedded
+    # callers that inspect MACRO_VARS after a generated program finishes.
+    MACRO_VARS[key] = text
+
+
+def call_symget(name, target, pdv, *, macro_session=None) -> None:
+    """Implement ``CALL SYMGET(name, target)`` for a DATA-step variable."""
+    session = _session_or_active(macro_session)
+    value = session.get_var(str(sas_str(name)).strip().lower())
+    pdv[target] = value
+
+
+def call_execute(text, *, macro_session=None) -> None:
+    """Queue raw SAS source for the current generated program's next drain.
+
+    The explicit-session path is used by generated code.  Calls made directly
+    against the runtime module retain the old process-global queue behavior.
+    """
+    if macro_session is None:
+        _session_or_active().execute_queue.append(str(text))
+    else:
+        macro_session.execute_queue.append(str(text))
+
+
+def has_execute_queue(macro_session=None) -> bool:
+    """Whether the selected CALL EXECUTE queue currently has work."""
+    if macro_session is None:
+        return bool(_session_or_active().execute_queue)
+    return bool(macro_session.execute_queue)
+
+
+def drain_execute_queue(
+    _DS, _FMT, _LBL, _TITLES=None, _FOOTNOTES=None, macro_session=None
+) -> None:
+    """Compile and run every queued snippet in FIFO order.
+
+    The selected queue and macro session are shared with the caller.  Each
+    snippet is expanded immediately before it is parsed, so runtime SYMPUT
+    values and macro definitions established by an earlier queued snippet are
+    visible to later text.  A snippet's own CALL EXECUTE calls append to the
+    same queue, making nested execution transitive while preserving FIFO
+    ordering.  The generated namespace also receives the same WORK objects and
+    the live macro session.
+    """
     import sas_compiler as _sc
 
+    session = _session_or_active(macro_session)
+    queue = session.execute_queue
     if _TITLES is None:
         _TITLES = [""] * 10
     if _FOOTNOTES is None:
         _FOOTNOTES = [""] * 10
-    while _EXECUTE_QUEUE:
-        text = _EXECUTE_QUEUE.pop(0)
-        code = _sc.compile_source(text, nested=True)
+    while queue:
+        text = queue.pop(0)
+        # Pass the live session into the nested compiler.  This is the key
+        # boundary that makes runtime macro state visible without turning
+        # process-global MACRO_VARS into shared state between programs.
+        code = _sc.compile_source(text, nested=True, macro_session=session)
         ns = {
             "_DS": _DS,
             "_FMT": _FMT,
             "_LBL": _LBL,
             "_TITLES": _TITLES,
             "_FOOTNOTES": _FOOTNOTES,
+            "_MACRO_SESSION": session,
         }
         exec(compile(code, "<call_execute>", "exec"), ns)
 
