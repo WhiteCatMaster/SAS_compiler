@@ -1485,19 +1485,28 @@ of raw p-values; each named column is treated as its own independent
 family of tests (its non-missing values, in row order, are that
 family's raw p-values), adjusted and reported in its own "Variable:"
 section — real SAS MULTTEST likewise treats each `VAR` p-value variable
-separately. Bare PROC-statement option keywords `BONFERRONI`, `HOLM`,
-and `FDR` (matching real SAS MULTTEST's own option names, where `FDR`
-is Benjamini-Hochberg) select which adjustment method(s) — via
-statsmodels' `multipletests` with `method="bonferroni"`/`"holm"`/
-`"fdr_bh"` respectively — to compute and print; giving none reports all
-three. Scope cut: Hochberg, the Sidak variants, and permutation-based
-adjustment (real SAS MULTTEST's other methods) are not implemented.
-Prints "The MULTTEST Procedure" with a Raw p-value column plus one
-column per requested method for each `VAR` variable's section; an
-optional `OUT=` dataset holds the same information long-form — one row
-per (variable, test) pair, with columns `_VAR_`, `_TEST_` (1-based
-position within its own `VAR` column), `raw_p`, and one column per
-requested method (`bonferroni`/`holm`/`fdr`) — this compiler's own OUT=
+separately. Bare PROC-statement option keywords `BONFERRONI`, `SIDAK`,
+`HOLM`, `HOCHBERG`, and `FDR` (matching real SAS MULTTEST's own option
+names, where `FDR` is Benjamini-Hochberg) select which adjustment
+method(s) to compute and print. They map to statsmodels'
+`multipletests` methods `bonferroni`, `sidak`, `holm`,
+`simes-hochberg` (the standard Hochberg step-up procedure), and
+`fdr_bh`, respectively. Giving no method keyword preserves the original
+compiler default and reports only `BONFERRONI`, `HOLM`, and `FDR`; the
+new methods are opt-in. When several methods are requested, both the
+printed columns and `OUT=` columns use the fixed canonical order
+`bonferroni`, `sidak`, `holm`, `hochberg`, `fdr`, independent of the
+order in which options appeared in source. Scope cuts: SAS's other
+adjustment, combination, adaptive, and resampling methods (including
+`STEPSID`, `HOMMEL`, `BOOTSTRAP`, and `PERMUTATION`) are not implemented;
+unsupported methods/options and raw-test `TEST`/`CLASS`/`STRATA` statements
+raise clear compile errors instead of being silently ignored. Prints "The
+MULTTEST Procedure" with a Raw p-value column plus one column per requested
+method for each `VAR` variable's section; an optional `OUT=` dataset holds
+the same information long-form — one row per (variable, test) pair, with
+columns `_VAR_`, `_TEST_` (1-based position within its own `VAR` column),
+`raw_p`, and one column per requested method
+(`bonferroni`/`sidak`/`holm`/`hochberg`/`fdr`) — this compiler's own OUT=
 column layout, not an attempt to reproduce real SAS MULTTEST's own OUT=
 dataset columns), and `POWER` (statistical power / sample-size analysis, with no `DATA=`
 input at all -- it takes a single analysis statement whose options are

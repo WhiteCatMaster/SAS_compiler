@@ -1937,11 +1937,10 @@ class Parser:
         var_seen_options: set[str] = set()
         hpmixed_seen_options: set[str] = set()
         candisc_seen_options: set[str] = set()
-        # PROC FTEST, PROC SCORE, PROC VAR, PROC HPMIXED, and PROC CANDISC
-        # have deliberately small option grammars. Keep unexpected option
-        # tokens for those procedures so code generation can reject malformed
-        # input instead of silently discarding it. Other PROCs retain their
-        # historical permissive option parsing.
+        # Focused statistical PROCs have deliberately small option grammars.
+        # Keep unexpected option tokens for those procedures so code generation
+        # can reject malformed input instead of silently discarding it. Other
+        # PROCs retain their historical permissive option parsing.
         proc_option_extras = []
         while self.peek().type not in (TokType.SEMI, TokType.EOF):
             if self.peek().type == TokType.IDENT and self.peek(1).type == TokType.OP and self.peek(1).value == "=":
@@ -2210,11 +2209,11 @@ class Parser:
                     options[flag.lower()] = True
             else:
                 extra_tok = self.advance()
-                if name in {"score", "spectra", "catmod", "var", "hpmixed", "candisc"} or (
+                if name in {"score", "spectra", "catmod", "var", "hpmixed", "candisc", "multtest"} or (
                     name == "ftest" and extra_tok.value not in ("(", ")", ",")
                 ):
                     proc_option_extras.append(str(extra_tok.value))
-        if name in {"ftest", "score", "spectra", "var", "hpmixed", "candisc"} and proc_option_extras:
+        if name in {"ftest", "score", "spectra", "var", "hpmixed", "candisc", "multtest"} and proc_option_extras:
             options["_extra"] = proc_option_extras
         self.skip_to_semi()
 

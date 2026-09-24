@@ -3628,21 +3628,79 @@ class CodeGen:
             self._store_out(proc_out, normalize_dsname(proc_out), "_ftest_result")
 
     def _gen_proc_multtest(self, proc: A.ProcStep):
-        """Multiple-testing p-value adjustment (Bonferroni/Holm/FDR-BH via
-        statsmodels `multipletests`) -- a large scope cut from real SAS
-        MULTTEST, which also *computes* raw p-values itself (permutation/
-        bootstrap tests against a TEST/CLASS design, bump-hunting,
-        bio-assay-specific tests, ...); none of that is implemented here.
-        This only adjusts pre-computed raw p-values already sitting in a
-        dataset column, named via VAR -- real SAS MULTTEST's own most
-        common practical use (feeding it p-values computed elsewhere).
+        """Adjust pre-computed p-values with a bounded set of SAS methods.
 
-        Real SAS MULTTEST's raw-p-value-input option is PDATA= (DATA= is
-        for the raw-data/TEST-statement mode, which isn't supported here);
-        both PDATA= and this compiler's usual DATA= are accepted as
-        synonyms, resolved the normal DATA=/last-dataset way once either
-        one is normalized into `data` above.
+        Real SAS MULTTEST can also compute raw p-values from TEST/CLASS
+        designs with bootstrap, permutation, bump-hunting, and bio-assay
+        engines.  None of that is implemented here: this focused path only
+        adjusts numeric p-value columns named by VAR.  Unsupported PROC
+        methods and raw-test statements are therefore rejected rather than
+        being mistaken for the supported p-value-input subset.
+
+        Both PDATA= and this compiler's usual DATA= name the p-value input
+        dataset.  Multiple selected methods always use the documented
+        canonical method order for both the listing and OUT= columns, not
+        their order of appearance in PROC source.  Omitting all method
+        flags keeps the historical three-method default.
         """
+        method_order = tuple(_rt.MULTTEST_METHOD_SPECS)
+        if proc.options.get("_extra"):
+            raise CodegenError(
+                "PROC MULTTEST: unsupported or malformed PROC option token(s): "
+                f"{proc.options['_extra']!r}; adjustment methods are bare keywords"
+            )
+
+        allowed_options = {"data", "pdata", "out", *method_order}
+        unknown = [key for key in proc.options if key not in allowed_options]
+        if unknown:
+            rendered = []
+            for key in unknown:
+                value = proc.options[key]
+                rendered.append(
+                    key.upper() if value is True else f"{key.upper()}={value!r}"
+                )
+            supported = ", ".join(method.upper() for method in method_order)
+            raise CodegenError(
+                "PROC MULTTEST: unsupported PROC option(s): "
+                + ", ".join(rendered)
+                + "; supported options are DATA=, PDATA=, OUT=, and bare "
+                + f"adjustment-method flags ({supported})"
+            )
+
+        for key in ("data", "pdata", "out"):
+            if key in proc.options and (
+                not isinstance(proc.options[key], str)
+                or not proc.options[key].strip()
+            ):
+                raise CodegenError(
+                    f"PROC MULTTEST {key.upper()}= requires a dataset name"
+                )
+        if "data" in proc.options and "pdata" in proc.options:
+            raise CodegenError(
+                "PROC MULTTEST: DATA= and PDATA= cannot both be specified"
+            )
+        malformed_flags = [
+            method.upper()
+            for method in method_order
+            if method in proc.options and proc.options[method] is not True
+        ]
+        if malformed_flags:
+            raise CodegenError(
+                "PROC MULTTEST adjustment method(s) are flags and do not take "
+                f"values: {', '.join(malformed_flags)}"
+            )
+
+        # VAR and WHERE are the complete statement surface for pre-computed
+        # p-values.  In particular, reject TEST/CLASS/CONTRAST/FREQ/STRATA
+        # rather than silently running the default adjustment as though those
+        # raw-test engines had been honored.
+        self._validate_proc_clauses(
+            proc,
+            ("var", "where"),
+            "MULTTEST",
+            "VAR and WHERE for pre-computed p-value input",
+        )
+
         if "data" not in proc.options and isinstance(proc.options.get("pdata"), str):
             proc.options["data"] = proc.options["pdata"]
         dsname = self._resolve_ds(proc)
@@ -3653,18 +3711,13 @@ class CodeGen:
                 "p-value column(s) to adjust"
             )
         var_names = [n for n, _ in var_clause]
-        methods = []
-        if proc.options.get("bonferroni"):
-            methods.append("bonferroni")
-        if proc.options.get("holm"):
-            methods.append("holm")
-        if proc.options.get("fdr"):
-            methods.append("fdr")
+        methods = [
+            method for method in method_order if proc.options.get(method) is True
+        ]
         if not methods:
-            # Real SAS MULTTEST requires at least one method keyword and
-            # prints nothing without one; here, no method keyword given
-            # means "report all three implemented methods" instead.
-            methods = ["bonferroni", "holm", "fdr"]
+            # Preserve the original compiler default: the two new methods
+            # are opt-in and do not silently change no-method output.
+            methods = list(_rt.MULTTEST_DEFAULT_METHODS)
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         self.w(f"_multtest_out = _r.proc_multtest_report(_df, {var_names!r}, {methods!r})")
