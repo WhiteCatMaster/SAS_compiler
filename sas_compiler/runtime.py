@@ -395,8 +395,35 @@ def ge(a, b):
     return _cmp(a, b) >= 0
 
 
+def _in_character_text(v) -> str:
+    """Return the character value used by SAS IN comparisons.
+
+    SAS character comparisons ignore *trailing* blanks (the shorter value is
+    conceptually blank-padded), while leading and embedded blanks remain
+    significant.  ``is_missing`` treats a blank string as missing in this
+    runtime, so handle that representation explicitly instead of letting
+    ``sas_str`` turn it into a literal dot.
+    """
+    if is_missing(v):
+        return ""
+    return sas_text(v)
+
+
+def _in_equal(a, b) -> bool:
+    """SAS-like equality for one IN-list item.
+
+    Character comparisons are case-sensitive and ignore trailing blanks.  The
+    ordinary ``eq`` helper intentionally retains the compiler's historical
+    exact-string behavior for general comparisons; IN gets the documented SAS
+    character-padding rule without changing unrelated operators.
+    """
+    if isinstance(a, str) or isinstance(b, str):
+        return _in_character_text(a).rstrip(" ") == _in_character_text(b).rstrip(" ")
+    return eq(a, b)
+
+
 def sas_in(v, items) -> bool:
-    return any(eq(v, it) for it in items)
+    return any(_in_equal(v, it) for it in items)
 
 
 def contains(haystack, needle) -> bool:
@@ -668,6 +695,156 @@ def findw(s, word, delims=None, modifiers=None, start=None):
     if not m:
         return 0
     return pos + m.start()
+
+
+def _char_argument(value):
+    """Convert a runtime value to text, preserving an explicit empty string.
+
+    ``sas_text`` is used for most existing character functions and renders a
+    numeric missing value as ``.``.  The padding/token functions need to
+    distinguish that from a real blank/empty character value, so they use
+    this small wrapper and propagate a non-string missing value explicitly.
+    """
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return MISSING
+    return sas_text(value)
+
+
+def _pad_width(value, function_name: str) -> int | None:
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{function_name.upper()} length must be numeric")
+    if not math.isfinite(number) or number < 0:
+        raise ValueError(f"{function_name.upper()} length must be a non-negative finite number")
+    width = int(number)
+    if width > 32767:
+        raise ValueError(f"{function_name.upper()} length exceeds the supported 32767-character limit")
+    return width
+
+
+def _pad_common(source, length, pad, function_name: str, *, left: bool) -> str:
+    """Shared implementation for LPAD/RPAD.
+
+    The supported form is the common SQL-style one: a non-empty pad *pattern*
+    is repeated and truncated to the requested width.  An omitted pad is one
+    blank; an explicitly empty pad inserts nothing.  Source text is never
+    trimmed, and an overlong source is truncated to its leftmost ``length``
+    characters for either function.
+    """
+    source_text = _char_argument(source)
+    width = _pad_width(length, function_name)
+    pad_text = " " if pad is None else _char_argument(pad)
+    if source_text is MISSING or width is None or pad_text is MISSING:
+        return MISSING
+    if width == 0:
+        return ""
+    if len(source_text) >= width:
+        return source_text[:width]
+    if not pad_text:
+        return source_text
+    needed = width - len(source_text)
+    repeated = (pad_text * ((needed + len(pad_text) - 1) // len(pad_text)))[:needed]
+    return repeated + source_text if left else source_text + repeated
+
+
+def lpad(source, length, pad=None):
+    """Return ``source`` left-padded/truncated to ``length`` characters."""
+    return _pad_common(source, length, pad, "lpad", left=True)
+
+
+def rpad(source, length, pad=None):
+    """Return ``source`` right-padded/truncated to ``length`` characters."""
+    return _pad_common(source, length, pad, "rpad", left=False)
+
+
+def _strip_delimiters(text: str, delimiters: str) -> str:
+    if not delimiters:
+        return text
+    start = 0
+    end = len(text)
+    while start < end and text[start] in delimiters:
+        start += 1
+    while end > start and text[end - 1] in delimiters:
+        end -= 1
+    return text[start:end]
+
+
+def indexw(source, word, delimiters=None):
+    """SAS ``INDEXW``: 1-based position of a delimiter-bounded word.
+
+    The default delimiter is a single blank (not the compiler's broader SCAN
+    default).  SAS removes leading/trailing delimiters from ``word`` before
+    searching, and the search is case-sensitive.  ``0`` means not found.
+    """
+    source_text = _char_argument(source)
+    word_text = _char_argument(word)
+    delim_text = " " if delimiters is None else _char_argument(delimiters)
+    if source_text is MISSING or word_text is MISSING or delim_text is MISSING:
+        return MISSING
+    word_text = _strip_delimiters(word_text, delim_text)
+    if not word_text:
+        # SAS's documented blank/zero-length excerpt behavior.
+        return 1.0 if all(ch in delim_text for ch in source_text) else 0.0
+    for start in range(0, len(source_text) - len(word_text) + 1):
+        if not source_text.startswith(word_text, start):
+            continue
+        before_ok = start == 0 or not delim_text or source_text[start - 1] in delim_text
+        after = start + len(word_text)
+        after_ok = after == len(source_text) or not delim_text or source_text[after] in delim_text
+        if before_ok and after_ok:
+            return float(start + 1)
+    return 0.0
+
+
+def _strtok_part_number(value) -> int:
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        raise ValueError("STRTOK part number must be a positive integer")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("STRTOK part number must be a positive integer")
+    if not math.isfinite(number):
+        raise ValueError("STRTOK part number must be a finite integer")
+    part = int(number)
+    if part < 1:
+        raise ValueError("STRTOK part number must be a positive integer")
+    return part
+
+
+def strtok(source, delimiters=None, part=1):
+    """Return a 1-based token from a delimiter-separated string.
+
+    This is a stateless expression implementation rather than C's stateful
+    ``strtok(NULL, ...)`` convention.  Every character in ``delimiters`` is a
+    separator, repeated separators are ignored, and the default separator is
+    one blank.  ``part`` is optional and defaults to 1; an out-of-range part
+    returns a blank character value.
+    """
+    source_text = _char_argument(source)
+    delim_text = " " if delimiters is None else _char_argument(delimiters)
+    if source_text is MISSING or delim_text is MISSING:
+        return MISSING
+    part_number = _strtok_part_number(part)
+    if not delim_text:
+        tokens = [source_text] if source_text else []
+    else:
+        tokens = []
+        start = None
+        for index, char in enumerate(source_text):
+            if char in delim_text:
+                if start is not None:
+                    tokens.append(source_text[start:index])
+                    start = None
+            elif start is None:
+                start = index
+        if start is not None:
+            tokens.append(source_text[start:])
+    if 1 <= part_number <= len(tokens):
+        return tokens[part_number - 1]
+    return ""
 
 
 # ---------------- numeric functions ----------------

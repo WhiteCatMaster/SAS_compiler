@@ -40,6 +40,7 @@ _DISTANCE_STD_METHODS = {"std"}
 CHAR_FUNCS = {
     "upcase", "lowcase", "propcase", "substr", "scan", "put", "strip", "trim",
     "left", "compress", "cats", "catx", "cat", "tranwrd", "ifc", "coalescec",
+    "lpad", "rpad", "strtok",
 }
 
 _FUNC_MAP = {
@@ -60,8 +61,8 @@ _DIRECT_FUNCS = {
     "compress", "length", "lengthn", "scan", "countw", "cat", "catx",
     "cats", "tranwrd", "translate", "verify", "prxmatch",
     "compbl", "findc", "findw", "dequote",
-    "indexc", "today", "intck", "intnx", "coalesce",
-    "coalescec", "ifn", "ifc", "put", "sas_date",
+    "indexc", "indexw", "lpad", "rpad", "strtok", "today", "intck",
+    "intnx", "coalesce", "coalescec", "ifn", "ifc", "put", "sas_date",
     "sas_time", "sas_datetime", "datepart", "timepart", "dhms", "hms",
 }
 
@@ -389,11 +390,26 @@ class CodeGen:
         self.last_ds_name = ds_arg
 
     def _gen_binop(self, e: A.BinOp, varmap: str) -> str:
-        if e.op == "in":
-            items = e.right.args  # A.Call('__list__', items)
+        if e.op in ("in", "not in"):
+            if (
+                not isinstance(e.right, A.Call)
+                or e.right.name.lower() != "__list__"
+                or not e.right.args
+            ):
+                raise CodegenError(
+                    f"{e.op.upper()} requires a non-empty parenthesized value list"
+                )
+            items = e.right.args
+            for item in items:
+                if isinstance(item, A.BinOp) and item.op in ("in", "not in"):
+                    raise CodegenError(
+                        f"nested {item.op.upper()} expressions are not supported in an "
+                        f"{e.op.upper()} list"
+                    )
             item_codes = ", ".join(self.gen_expr(it, varmap) for it in items)
             left = self.gen_expr(e.left, varmap)
-            return f"_r.sas_in({left}, [{item_codes}])"
+            result = f"_r.sas_in({left}, [{item_codes}])"
+            return f"(not {result})" if e.op == "not in" else result
         left = self.gen_expr(e.left, varmap)
         right = self.gen_expr(e.right, varmap)
         if e.op in ("+", "-", "*"):
@@ -510,6 +526,32 @@ class CodeGen:
                 )
             args_code = self._fcmp_call_args_code(name, e.args, varmap)
             return f"_fcmp_{name}({args_code})"
+
+        # These are deliberately checked at code-generation time.  Letting a
+        # missing registry-backed function reach runtime.unsupported() would
+        # make a source program compile and fail only when the offending row
+        # is evaluated, which is especially easy to miss in a DATA step.
+        if name in ("inputn", "putn"):
+            raise CodegenError(
+                f"{name.upper()}() is not supported in DATA-step expressions: "
+                "this compiler has no persistent informat/format registry"
+            )
+        if name in ("lpad", "rpad"):
+            if len(e.args) not in (2, 3):
+                raise CodegenError(
+                    f"{name.upper()}() requires source and length, with an optional pad argument"
+                )
+        elif name == "indexw":
+            if len(e.args) not in (2, 3):
+                raise CodegenError(
+                    "INDEXW() requires source and word, with an optional delimiter argument"
+                )
+        elif name == "strtok":
+            if len(e.args) not in (1, 2, 3):
+                raise CodegenError(
+                    "STRTOK() requires source, with optional delimiter and part-number arguments"
+                )
+
         args_code = ", ".join(self.gen_expr(a, varmap) for a in e.args)
         if name in _FUNC_MAP:
             return f"_r.{_FUNC_MAP[name]}({args_code})"
