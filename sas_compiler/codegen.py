@@ -1456,6 +1456,8 @@ class CodeGen:
             self._gen_proc_mi(proc)
         elif name == "plan":
             self._gen_proc_plan(proc)
+        elif name == "score":
+            self._gen_proc_score(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -7064,6 +7066,169 @@ class CodeGen:
             f"seed={seed_val!r})"
         )
         self._store_out(output_clause.get("out_raw"), out, "_df")
+
+    def _gen_proc_score(self, proc: A.ProcStep):
+        """Generate the focused, metadata-aware PROC SCORE subset.
+
+        The public grammar is intentionally small: ``DATA=``, ``SCORE=`` and
+        ``OUT=`` are required; ``TYPE=`` may select ``SCORE``, ``USCORE`` or
+        ``PARMS``; ``NOSTD`` suppresses the standard coefficient metadata
+        preprocessing; and ``VAR`` plus an optional ``ID`` statement name the
+        numeric predictors and copied identifiers.  In particular, this is
+        not the permissive historical implementation that treated every row
+        of an arbitrary coefficient table as a score: standard SAS OUTSTAT
+        rows are selected by ``_TYPE_`` and named by ``_NAME_``/``_MODEL_``
+        in the runtime.
+
+        ``WHERE`` and the usual ``OBS=``/``FIRSTOBS=`` DATA= filters remain
+        available because they are part of this compiler's common PROC
+        surface.  Every other statement/option is rejected at compile time
+        rather than being silently ignored.
+        """
+        var_clauses = [payload for kind, payload in proc.clauses if kind == "var"]
+        id_clauses = [payload for kind, payload in proc.clauses if kind == "id"]
+        where_clauses = [payload for kind, payload in proc.clauses if kind == "where"]
+
+        # Validate the complete clause surface first.  This is intentionally
+        # done before resolving DATA= so a malformed step reports the useful
+        # PROC SCORE diagnostic instead of a secondary dataset lookup error.
+        for kind, _payload in proc.clauses:
+            if kind == "by":
+                raise CodegenError(
+                    "PROC SCORE does not support the BY statement; this focused "
+                    "subset scores the complete DATA= rows with one coefficient set"
+                )
+            if kind not in {"var", "id", "where"}:
+                if kind == "unsupported":
+                    raise CodegenError(
+                        "PROC SCORE received unsupported VAR/ID syntax; only "
+                        "one or more numeric variable names are supported"
+                    )
+                raise CodegenError(
+                    f"PROC SCORE does not support the {kind.upper()} statement; "
+                    "supported statements are VAR, ID, and WHERE"
+                )
+        if len(var_clauses) != 1 or not var_clauses[0]:
+            raise CodegenError("PROC SCORE requires one nonempty VAR statement")
+        if len(id_clauses) > 1:
+            raise CodegenError("PROC SCORE supports at most one ID statement")
+        if len(where_clauses) > 1:
+            raise CodegenError("PROC SCORE supports at most one WHERE statement")
+
+        var_names = [str(name).lower() for name, _descending in var_clauses[0]]
+        if any(descending for _name, descending in var_clauses[0]):
+            raise CodegenError("PROC SCORE VAR does not support DESCENDING")
+        if len(set(var_names)) != len(var_names):
+            raise CodegenError("PROC SCORE VAR statement contains a duplicate variable")
+        if any(name in {"_type_", "_name_", "_model_"} for name in var_names):
+            raise CodegenError(
+                "PROC SCORE VAR may not name coefficient-dataset metadata variables"
+            )
+
+        id_vars: list[str] = []
+        if id_clauses:
+            id_vars = [str(name).lower() for name, _descending in id_clauses[0]]
+            if any(descending for _name, descending in id_clauses[0]):
+                raise CodegenError("PROC SCORE ID does not support DESCENDING")
+            if not id_vars:
+                raise CodegenError("PROC SCORE ID statement may not be empty")
+            if len(set(id_vars)) != len(id_vars):
+                raise CodegenError("PROC SCORE ID statement contains a duplicate variable")
+
+        allowed_options = {
+            "data", "score", "out", "type", "nostd", "obs", "firstobs",
+            "_data_where", "_data_options", "_extra", "_duplicate_options",
+        }
+        unknown_options = [key for key in proc.options if key not in allowed_options]
+        if unknown_options:
+            key = unknown_options[0]
+            detail = " (unsupported DATA= option)" if key == "_data_options" else ""
+            if key == "_extra":
+                detail = " (unexpected PROC option token)"
+            raise CodegenError(
+                f"PROC SCORE does not support option {key.upper()}{detail}; "
+                "supported options are DATA=, SCORE=, OUT=, TYPE=, NOSTD, "
+                "OBS=, and FIRSTOBS="
+            )
+        if proc.options.get("_extra"):
+            raise CodegenError(
+                "PROC SCORE received unsupported or malformed PROC option "
+                f"token(s): {proc.options['_extra']!r}"
+            )
+        if proc.options.get("_duplicate_options"):
+            duplicates = ", ".join(
+                sorted({str(key).upper() for key in proc.options["_duplicate_options"]})
+            )
+            raise CodegenError(
+                f"PROC SCORE option(s) may be specified only once: {duplicates}"
+            )
+        if proc.options.get("_data_options"):
+            raise CodegenError(
+                "PROC SCORE supports only WHERE=, OBS=, and FIRSTOBS= inside "
+                "DATA=; other DATA= options are not supported"
+            )
+
+        required_options = ("data", "score", "out")
+        for key in required_options:
+            value = proc.options.get(key)
+            if not isinstance(value, str) or not value.strip() or value.strip() == ";":
+                raise CodegenError(f"PROC SCORE requires {key.upper()}=<dataset>")
+
+        out_raw = proc.options["out"].strip()
+        out = normalize_dsname(out_raw)
+
+        type_raw = proc.options.get("type")
+        if type_raw is None:
+            type_filter = None
+        elif isinstance(type_raw, str) and type_raw.strip():
+            type_filter = type_raw.strip().upper()
+            if type_filter not in {"SCORE", "USCORE", "PARMS"}:
+                raise CodegenError(
+                    f"PROC SCORE does not support TYPE={type_filter}; supported "
+                    "types are SCORE, USCORE, and PARMS"
+                )
+        else:
+            raise CodegenError("PROC SCORE TYPE= must name SCORE, USCORE, or PARMS")
+
+        nostd = proc.options.get("nostd", False)
+        if nostd not in (True, False):
+            raise CodegenError("PROC SCORE NOSTD is a flag and does not take a value")
+
+        # Validate numeric-looking OBS/FIRSTOBS values before emitting Python;
+        # this mirrors the focused FTEST/GAM handlers and avoids a later int()
+        # traceback for malformed source.
+        for key in ("obs", "firstobs"):
+            raw = proc.options.get(key)
+            if raw is None:
+                continue
+            if isinstance(raw, bool):
+                raise CodegenError(f"PROC SCORE {key.upper()}= must be a positive integer")
+            try:
+                numeric = float(raw)
+                if not numeric.is_integer() or numeric < 1:
+                    raise ValueError
+                proc.options[key] = str(int(numeric))
+            except (TypeError, ValueError, OverflowError):
+                raise CodegenError(
+                    f"PROC SCORE {key.upper()}= must be a positive integer"
+                ) from None
+
+        dsname = self._resolve_ds(proc)
+        score_expr, _score_flat = self._src_for_option(proc, "score")
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        data_where = proc.options.get("_data_where")
+        if data_where is not None:
+            self.w(
+                "_df = _r.apply_ds_opts(_df, where=(lambda row: "
+                f"_r.truthy({self.gen_expr(data_where, varmap='row')})))"
+            )
+        self._gen_proc_filters(proc)
+        self.w(f"_score_df = {score_expr}")
+        self.w(
+            f"_df = _r.proc_score(_df, _score_df, {var_names!r}, {id_vars!r}, "
+            f"type_filter={type_filter!r}, nostd={nostd!r})"
+        )
+        self._store_out(out_raw, out, "_df")
 
     def _gen_proc_surveyselect(self, proc: A.ProcStep):
         dsname = self._resolve_ds(proc)

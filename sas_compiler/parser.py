@@ -1922,15 +1922,21 @@ class Parser:
         self.advance()  # 'proc'
         name = self.advance().value.lower()
         options = {}
-        # PROC FTEST has a deliberately small, numeric option grammar.  Keep
-        # unexpected option tokens for that procedure so code generation can
-        # reject malformed input instead of silently discarding it.  Other
+        score_seen_options: set[str] = set()
+        # PROC FTEST and PROC SCORE have deliberately small option grammars.
+        # Keep unexpected option tokens for those procedures so code generation
+        # can reject malformed input instead of silently discarding it.  Other
         # PROCs retain their historical permissive option parsing.
         proc_option_extras = []
         while self.peek().type not in (TokType.SEMI, TokType.EOF):
             if self.peek().type == TokType.IDENT and self.peek(1).type == TokType.OP and self.peek(1).value == "=":
                 key = self.advance().value.lower()
                 self.advance()
+                if name == "score":
+                    if key in score_seen_options:
+                        options.setdefault("_duplicate_options", []).append(key)
+                    else:
+                        score_seen_options.add(key)
                 if name == "ftest" and key in ("h0", "alpha"):
                     if key in options:
                         raise self._err(
@@ -1952,7 +1958,7 @@ class Parser:
                         options[key] = self.advance().value
                     else:
                         options[key] = ""
-                elif name in {"ftest", "gam", "tobit", "gee"} and key == "data":
+                elif name in {"ftest", "gam", "tobit", "gee", "score"} and key == "data":
                     # Parse DATA= observation options explicitly for the
                     # focused statistical PROCs so their contents cannot
                     # masquerade as PROC options.  Code generation applies
@@ -2040,11 +2046,22 @@ class Parser:
                     options[key] = self._read_expand_option_value(key)
                 elif name == "gam":
                     options[key] = self._read_gam_proc_option(key)
+                elif name == "score" and self.peek().type in (TokType.SEMI, TokType.EOF):
+                    # Do not consume the PROC terminator for a malformed
+                    # `SCORE=;`/`OUT=;`/`TYPE=;`; CodeGen will issue the
+                    # focused required-value diagnostic below.
+                    options[key] = ""
                 else:
                     val = self._read_dotted_name() if self.peek().type == TokType.IDENT else self.advance().value
                     options[key] = val
             elif self.peek().type == TokType.IDENT:
                 flag = self.advance().value
+                if name == "score":
+                    flag_key = flag.lower()
+                    if flag_key in score_seen_options:
+                        options.setdefault("_duplicate_options", []).append(flag_key)
+                    else:
+                        score_seen_options.add(flag_key)
                 if flag.lower() == "data":
                     raise self._err(
                         f"PROC {name.upper()} has bare 'DATA' with no '=' "
@@ -2058,9 +2075,11 @@ class Parser:
                     options[flag.lower()] = True
             else:
                 extra_tok = self.advance()
-                if name == "ftest" and extra_tok.value not in ("(", ")", ","):
+                if name == "score" or (
+                    name == "ftest" and extra_tok.value not in ("(", ")", ",")
+                ):
                     proc_option_extras.append(str(extra_tok.value))
-        if name == "ftest" and proc_option_extras:
+        if name in {"ftest", "score"} and proc_option_extras:
             options["_extra"] = proc_option_extras
         self.skip_to_semi()
 
@@ -2366,6 +2385,32 @@ class Parser:
                 clauses.append(("var", names))
                 if self.peek().type == TokType.SEMI:
                     self.advance()
+            elif name == "score" and ckw in ("var", "id"):
+                # PROC SCORE's focused grammar accepts a bare, comma- or
+                # whitespace-separated list of variable names.  Keep malformed
+                # tokens ($, DESCENDING, operators, ...) visible to CodeGen
+                # instead of letting the permissive generic clause parser
+                # discard them and change the requested score variables.
+                self.advance()
+                names = []
+                invalid = []
+                while (self.peek().type not in (TokType.SEMI, TokType.EOF)
+                       and not self.is_kw_any({"run", "quit", "data", "proc"})):
+                    if self.peek().type == TokType.COMMA:
+                        self.advance()
+                        continue
+                    if self.peek().type == TokType.IDENT:
+                        if self.is_kw("descending"):
+                            invalid.append("DESCENDING")
+                            self.advance()
+                            continue
+                        names.append((self.advance().value.lower(), False))
+                        continue
+                    invalid.append(str(self.advance().value))
+                clauses.append((ckw, names))
+                if invalid:
+                    clauses.append(("unsupported", invalid))
+                self.skip_to_semi()
             elif ckw in ("var", "by", "class", "id", "freq", "with", "strata", "weight",
                          "modeleffects", "stderr"):
                 self.advance()
