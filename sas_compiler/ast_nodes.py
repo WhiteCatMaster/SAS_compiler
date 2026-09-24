@@ -175,6 +175,10 @@ class PutStmt(Stmt):
 class CallStmt(Stmt):
     name: str
     args: list
+    # Source offset of the CALL keyword (or routine name) when parsed from
+    # source.  Kept optional so hand-built ASTs remain compatible while code
+    # generation can report a useful source line for unsupported routines.
+    pos: int | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass
@@ -410,3 +414,6 @@ class OdsStmt:
 @dataclass
 class Program:
     steps: list
+    # The macro-expanded source is retained for source-aware diagnostics
+    # raised during code generation (for example an unknown CALL routine).
+    source: str | None = field(default=None, compare=False, repr=False)

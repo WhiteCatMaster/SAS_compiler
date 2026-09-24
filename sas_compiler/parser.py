@@ -14,6 +14,26 @@ class ParseError(Exception):
 
 _CMP_WORDS = {"eq": "=", "ne": "^=", "lt": "<", "gt": ">", "le": "<=", "ge": ">="}
 
+# The parser is intentionally strict at the DATA-step boundary: an option
+# which is not in one of these small grammars must not disappear during
+# tokenization.  The PROC-specific parsers have their own focused option
+# validation, so they pass ``strict=False`` where a CodegenError is the
+# established convention.
+_DATA_OUTPUT_OPTIONS = frozenset({"drop", "keep", "rename", "where", "in"})
+_SET_DATASET_OPTIONS = frozenset(
+    _DATA_OUTPUT_OPTIONS | {"point", "nobs", "firstobs", "obs", "end", "key"}
+)
+_SET_STATEMENT_OPTIONS = frozenset({"point", "nobs", "end", "firstobs", "obs", "key"})
+_INFILE_OPTIONS = frozenset(
+    {"dlm", "delimiter", "firstobs", "obs", "lastobs"}
+)
+_INFILE_FLAGS = frozenset({"dsd", "truncover", "missover"})
+
+# ``OPTIONS CMPLIB=...`` is a documented, deliberately harmless global used by
+# the PROC FCMP examples.  It is consumed by the parser and has no run-time
+# effect; other OPTIONS names are not silently accepted.
+_GLOBAL_OPTIONS = frozenset({"cmplib"})
+
 # SAS epoch: date literals ('01JAN2010'd) count days since 1960-01-01.
 _SAS_EPOCH_ORD = _date(1960, 1, 1).toordinal()
 _MONTH_ABBR = {
@@ -172,6 +192,25 @@ class Parser:
                 stmt = self.parse_ods()
                 if stmt is not None:
                     steps.append(stmt)
+            elif self.is_kw("options"):
+                # OPTIONS CMPLIB= is a documented no-op needed by the FCMP
+                # examples.  Parse it explicitly instead of falling through
+                # to the old "skip an unknown statement" path, and reject
+                # every other global option rather than losing it.
+                self.parse_global_options()
+            elif self.is_kw_any({"run", "quit"}):
+                # Batch SAS files sometimes carry a standalone RUN/QUIT
+                # terminator after an interactive-style PROC (notably PROC
+                # DATASETS).  It is a harmless global boundary, not an
+                # unknown statement to silently discard.
+                terminator = self.advance()
+                if self.peek().type not in (TokType.SEMI, TokType.EOF):
+                    raise self._err(
+                        f"unexpected token {self.peek().value!r} after global "
+                        f"{terminator.value.upper()}",
+                        self.peek().pos,
+                    )
+                self.skip_to_semi()
             elif self.peek().type == TokType.IDENT and re.match(
                 r"^(title|footnote)\d*$", self.peek().value.lower()
             ):
@@ -179,11 +218,56 @@ class Parser:
             elif self.peek().type == TokType.SEMI:
                 self.advance()
             else:
-                # stray token (e.g. leftover libname/options statement) -
-                # skip the whole statement
-                self.skip_to_semi()
+                token = self.peek()
+                raise self._err(
+                    f"unsupported top-level statement {token.value.upper()}; "
+                    "only DATA, PROC, LIBNAME, ODS, TITLE/FOOTNOTE, and "
+                    "OPTIONS CMPLIB= globals are supported",
+                    token.pos,
+                )
             self.skip_semis()
-        return A.Program(steps=steps)
+        return A.Program(steps=steps, source=self.source)
+
+    def parse_global_options(self) -> None:
+        """Consume the small documented set of harmless global OPTIONS.
+
+        ``OPTIONS CMPLIB=...`` is intentionally a no-op: PROC FCMP routines
+        live in the generated program namespace and do not require a SAS
+        CMPLIB library.  Keeping the no-op explicit preserves that documented
+        syntax while making misspelled/unsupported global options fail closed.
+        """
+        self.advance()  # OPTIONS
+        while self.peek().type not in (TokType.SEMI, TokType.EOF):
+            token = self.peek()
+            if token.type != TokType.IDENT:
+                raise self._err(
+                    f"unsupported global option token {token.value!r}; "
+                    "only OPTIONS CMPLIB= is supported",
+                    token.pos,
+                )
+            if self.peek(1).type != TokType.OP or self.peek(1).value != "=":
+                raise self._err(
+                    f"unsupported global option {token.value.upper()}; "
+                    "only OPTIONS CMPLIB= is supported",
+                    token.pos,
+                )
+            key = self.advance().value.lower()
+            self.advance()  # '='
+            if key not in _GLOBAL_OPTIONS:
+                raise self._err(
+                    f"unsupported global option {key.upper()}=; "
+                    "only OPTIONS CMPLIB= is supported",
+                    token.pos,
+                )
+            if self.peek().type in (TokType.SEMI, TokType.EOF):
+                raise self._err(
+                    f"global option {key.upper()}= requires a value", token.pos
+                )
+            if self.peek().type == TokType.IDENT:
+                self._read_dotted_name()
+            else:
+                self.advance()
+        self.skip_to_semi()
 
     def parse_title(self) -> A.TitleStmt:
         raw = self.advance().value.lower()
@@ -283,7 +367,22 @@ class Parser:
                     is_null = True
                 options = {}
                 if self.peek().type == TokType.LPAREN:
-                    options = self._parse_dataset_options()
+                    options = self._parse_dataset_options(
+                        strict=True,
+                        context="DATA output",
+                        allowed=_DATA_OUTPUT_OPTIONS,
+                    )
+                if (
+                    self.peek().type == TokType.IDENT
+                    and self.peek(1).type == TokType.OP
+                    and self.peek(1).value == "="
+                ):
+                    key_token = self.peek()
+                    raise self._err(
+                        f"unsupported DATA output option {key_token.value.upper()}=; "
+                        "dataset options must be parenthesized",
+                        key_token.pos,
+                    )
                 outputs.append((dsname, options, db_info))
                 if self.peek().type == TokType.COMMA:
                     self.advance()
@@ -297,12 +396,34 @@ class Parser:
             self.skip_to_semi()
         return A.DataStep(outputs=outputs, statements=statements, is_null=is_null)
 
-    def _parse_dataset_options(self) -> dict:
+    def _parse_dataset_options(
+        self,
+        *,
+        strict: bool = False,
+        context: str = "dataset",
+        allowed: set[str] | frozenset[str] | None = None,
+    ) -> dict:
+        """Parse dataset options without losing unsupported names.
+
+        ``strict`` is used for DATA-step source/output options, where the
+        parser has enough information to reject an unknown option at compile
+        time.  PROC-specific parsers deliberately retain their historical
+        permissive behavior here because their CodeGen paths issue the
+        established procedure-specific diagnostics.
+        """
         self.expect(TokType.LPAREN)
         opts = {"drop": [], "keep": [], "rename": {}, "where": None, "in_flag": None}
+        allowed_set = set(allowed) if allowed is not None else None
         while self.peek().type != TokType.RPAREN and self.peek().type != TokType.EOF:
             if self.peek().type == TokType.IDENT and self.peek(1).type == TokType.OP and self.peek(1).value == "=":
-                key = self.advance().value.lower()
+                key_token = self.advance()
+                key = key_token.value.lower()
+                if strict and allowed_set is not None and key not in allowed_set:
+                    raise self._err(
+                        f"unsupported {context} option {key.upper()}=; "
+                        f"supported options are {', '.join(sorted(x.upper() for x in allowed_set))}",
+                        key_token.pos,
+                    )
                 self.advance()  # '='
                 if key in ("drop", "keep"):
                     names = []
@@ -313,32 +434,73 @@ class Parser:
                     if self.peek().type == TokType.LPAREN:
                         self.advance()
                         while self.peek().type != TokType.RPAREN and self.peek().type != TokType.EOF:
-                            old = self.advance().value.lower()
+                            old_token = self.advance()
+                            old = old_token.value.lower()
                             if self.peek().type == TokType.OP and self.peek().value == "=":
                                 self.advance()
+                            if self.peek().type in (TokType.RPAREN, TokType.EOF) and strict:
+                                raise self._err(
+                                    f"{context} option RENAME= requires a new name for {old!r}",
+                                    old_token.pos,
+                                )
                             new = self.advance().value.lower()
                             opts["rename"][old] = new
                         if self.peek().type == TokType.RPAREN:
                             self.advance()
+                    elif strict:
+                        raise self._err(
+                            f"{context} option RENAME= requires a parenthesized name list",
+                            key_token.pos,
+                        )
                 elif key == "where":
                     if self.peek().type == TokType.LPAREN:
                         self.advance()
+                        if self.peek().type == TokType.RPAREN and strict:
+                            raise self._err(
+                                f"{context} option WHERE= requires an expression",
+                                key_token.pos,
+                            )
                         cond = self.parse_expr()
                         if self.peek().type == TokType.RPAREN:
                             self.advance()
                         opts["where"] = cond
                     else:
+                        if self.peek().type in (TokType.RPAREN, TokType.EOF) and strict:
+                            raise self._err(
+                                f"{context} option WHERE= requires an expression",
+                                key_token.pos,
+                            )
                         opts["where"] = self.parse_expr()
                 elif key == "in":
+                    if self.peek().type in (TokType.RPAREN, TokType.EOF) and strict:
+                        raise self._err(
+                            f"{context} option IN= requires a variable name",
+                            key_token.pos,
+                        )
                     opts["in_flag"] = self.advance().value.lower()
                 elif key in ("point", "nobs", "firstobs", "obs"):
-                    if self.peek().type not in (TokType.RPAREN,):
-                        opts[key] = self.advance().value
+                    if self.peek().type in (TokType.RPAREN, TokType.EOF) and strict:
+                        raise self._err(
+                            f"{context} option {key.upper()}= requires a value",
+                            key_token.pos,
+                        )
+                    opts[key] = self.advance().value
                 else:
-                    # unknown option: consume one value token and ignore
+                    # Non-strict PROC paths retain the old behavior: consume
+                    # one value token and let the procedure's CodeGen report
+                    # its own focused diagnostic.
                     if self.peek().type not in (TokType.RPAREN,):
                         self.advance()
+            elif self.peek().type == TokType.COMMA:
+                # Commas are harmless separators in a few teaching-file
+                # spellings; retain them in both modes.
+                self.advance()
             else:
+                if strict:
+                    raise self._err(
+                        f"unexpected token {self.peek().value!r} in {context} options",
+                        self.peek().pos,
+                    )
                 self.advance()
         if self.peek().type == TokType.RPAREN:
             self.advance()
@@ -483,8 +645,9 @@ class Parser:
 
     # ---- individual statement parsers ----
     # SET-statement-level options (valid with or without parens, e.g.
-    # `set s point=p nobs=n end=eof`); other key= tokens end the list.
-    _SET_STMT_OPTS = ("point", "nobs", "end", "firstobs", "obs", "key")
+    # `set s point=p nobs=n end=eof`); other key= tokens are rejected rather
+    # than making the rest of the statement disappear.
+    _SET_STMT_OPTS = tuple(sorted(_SET_STATEMENT_OPTIONS))
 
     def _parse_set(self):
         self.advance()
@@ -495,47 +658,131 @@ class Parser:
             name = self._read_dotted_name()
             opts = {}
             if self.peek().type == TokType.LPAREN:
-                opts = self._parse_dataset_options()
+                opts = self._parse_dataset_options(
+                    strict=True,
+                    context="SET",
+                    allowed=_SET_DATASET_OPTIONS,
+                )
             flat, db_info = self._resolve_ds_ref(name)
             datasets.append((flat, opts, db_info))
-        # bare SET-statement options attach to the last dataset read
+        if not datasets:
+            if (
+                self.peek().type == TokType.IDENT
+                and self.peek(1).type == TokType.OP
+                and self.peek(1).value == "="
+            ):
+                key_token = self.peek()
+                raise self._err(
+                    f"unsupported SET option {key_token.value.upper()}=; "
+                    "SET requires a dataset name before its options",
+                    key_token.pos,
+                )
+            raise self._err("SET requires at least one dataset name")
+
+        # Bare SET-statement options attach to the last dataset read.
         while (
             self.peek().type == TokType.IDENT
             and self.peek(1).type == TokType.OP
             and self.peek(1).value == "="
-            and self.peek().value.lower() in self._SET_STMT_OPTS
-            and datasets
         ):
-            key = self.advance().value.lower()
+            key_token = self.peek()
+            key = key_token.value.lower()
+            if key not in _SET_STATEMENT_OPTIONS:
+                raise self._err(
+                    f"unsupported SET option {key.upper()}=; "
+                    "supported SET options are "
+                    + ", ".join(x.upper() for x in self._SET_STMT_OPTS),
+                    key_token.pos,
+                )
+            self.advance()
             self.advance()  # '='
+            if self.peek().type in (TokType.SEMI, TokType.EOF):
+                raise self._err(
+                    f"SET option {key.upper()}= requires a value", key_token.pos
+                )
             datasets[-1][1][key] = self.advance().value
-        self.skip_to_semi()
+
+        if self.peek().type not in (TokType.SEMI, TokType.EOF) and not self.is_kw_any(
+            {"run", "data", "proc"}
+        ):
+            raise self._err(
+                f"unexpected token {self.peek().value!r} in SET statement",
+                self.peek().pos,
+            )
+        if self.peek().type == TokType.SEMI:
+            self.advance()
         return A.SetStmt(datasets=datasets)
 
     def _parse_merge(self):
         self.advance()
         datasets = []
-        while self.peek().type == TokType.IDENT:
+        while self.peek().type == TokType.IDENT and not (
+            self.peek(1).type == TokType.OP and self.peek(1).value == "="
+        ):
             name = self._read_dotted_name()
             opts = {}
             if self.peek().type == TokType.LPAREN:
-                opts = self._parse_dataset_options()
+                opts = self._parse_dataset_options(
+                    strict=True,
+                    context="MERGE",
+                    allowed=_SET_DATASET_OPTIONS,
+                )
             flat, db_info = self._resolve_ds_ref(name)
             datasets.append((flat, opts, db_info))
-        self.skip_to_semi()
+        if not datasets:
+            raise self._err("MERGE requires at least one dataset name")
+        if self.peek().type == TokType.IDENT and self.peek(1).type == TokType.OP and self.peek(1).value == "=":
+            key_token = self.peek()
+            raise self._err(
+                f"unsupported MERGE option {key_token.value.upper()}=; "
+                "dataset options must be parenthesized",
+                key_token.pos,
+            )
+        if self.peek().type not in (TokType.SEMI, TokType.EOF) and not self.is_kw_any(
+            {"run", "data", "proc"}
+        ):
+            raise self._err(
+                f"unexpected token {self.peek().value!r} in MERGE statement",
+                self.peek().pos,
+            )
+        if self.peek().type == TokType.SEMI:
+            self.advance()
         return A.MergeStmt(datasets=datasets, by=[])
 
     def _parse_update(self):
         self.advance()
         datasets = []
-        while self.peek().type == TokType.IDENT:
+        while self.peek().type == TokType.IDENT and not (
+            self.peek(1).type == TokType.OP and self.peek(1).value == "="
+        ):
             name = self._read_dotted_name()
             opts = {}
             if self.peek().type == TokType.LPAREN:
-                opts = self._parse_dataset_options()
+                opts = self._parse_dataset_options(
+                    strict=True,
+                    context="UPDATE",
+                    allowed=_SET_DATASET_OPTIONS,
+                )
             flat, db_info = self._resolve_ds_ref(name)
             datasets.append((flat, opts, db_info))
-        self.skip_to_semi()
+        if not datasets:
+            raise self._err("UPDATE requires at least one dataset name")
+        if self.peek().type == TokType.IDENT and self.peek(1).type == TokType.OP and self.peek(1).value == "=":
+            key_token = self.peek()
+            raise self._err(
+                f"unsupported UPDATE option {key_token.value.upper()}=; "
+                "dataset options must be parenthesized",
+                key_token.pos,
+            )
+        if self.peek().type not in (TokType.SEMI, TokType.EOF) and not self.is_kw_any(
+            {"run", "data", "proc"}
+        ):
+            raise self._err(
+                f"unexpected token {self.peek().value!r} in UPDATE statement",
+                self.peek().pos,
+            )
+        if self.peek().type == TokType.SEMI:
+            self.advance()
         return A.UpdateStmt(datasets=datasets, by=[])
 
     def _parse_stop(self):
@@ -1065,7 +1312,13 @@ class Parser:
         return A.PutStmt(args=args)
 
     def _parse_call(self):
-        self.advance()
+        call_token = self.peek()
+        self.advance()  # 'call'
+        if self.peek().type != TokType.IDENT:
+            raise self._err(
+                "CALL requires a routine name", call_token.pos
+            )
+        routine_token = self.peek()
         name = self.advance().value.lower()
         args = []
         if self.peek().type == TokType.LPAREN:
@@ -1077,7 +1330,7 @@ class Parser:
             if self.peek().type == TokType.RPAREN:
                 self.advance()
         self.skip_to_semi()
-        return A.CallStmt(name=name, args=args)
+        return A.CallStmt(name=name, args=args, pos=routine_token.pos)
 
     def _parse_input(self):
         self.advance()
@@ -1192,52 +1445,78 @@ class Parser:
         return A.InputStmt(vars=varlist, items=items if has_control else None)
 
     def _parse_infile(self):
+        infile_token = self.peek()
         self.advance()  # 'infile'
         if self.peek().type == TokType.STRING:
             path = self.advance().value
         elif self.peek().type == TokType.IDENT:
             path = self.advance().value
         else:
-            path = ""
+            raise self._err("INFILE requires a file name or fileref", infile_token.pos)
         dlm = None
         dsd = False
         firstobs = 1
         obs = None
         truncover = False
         while self.peek().type not in (TokType.SEMI, TokType.EOF):
-            if self.peek().type == TokType.IDENT:
-                key = self.advance().value.lower()
-                if self.peek().type == TokType.OP and self.peek().value == "=":
-                    self.advance()
-                    if key in ("dlm", "delimiter"):
-                        if self.peek().type == TokType.STRING:
-                            v = self.advance().value
-                            dlm = v[0] if v else None
-                        elif self.peek().type != TokType.SEMI:
-                            v = self.advance().value
-                            dlm = v[0] if v else None
-                    elif key in ("firstobs",):
-                        if self.peek().type == TokType.NUMBER:
-                            firstobs = max(int(float(self.advance().value)), 1)
-                        else:
-                            self.advance()
-                    elif key in ("obs", "lastobs"):
-                        if self.peek().type == TokType.NUMBER:
-                            obs = int(float(self.advance().value))
-                        else:
-                            self.advance()
-                    else:
-                        # lrecl=, etc: consume one value token and ignore
-                        if self.peek().type not in (TokType.SEMI,):
-                            self.advance()
-                else:
-                    if key == "dsd":
-                        dsd = True
-                    elif key in ("truncover", "missover"):
-                        truncover = True
-                    # pad/flowover/lastobs n without '=' and friends: ignore
-            else:
+            key_token = self.peek()
+            if key_token.type != TokType.IDENT:
+                raise self._err(
+                    f"unexpected token {key_token.value!r} in INFILE statement",
+                    key_token.pos,
+                )
+            key = self.advance().value.lower()
+            if self.peek().type == TokType.OP and self.peek().value == "=":
                 self.advance()
+                if key not in _INFILE_OPTIONS:
+                    raise self._err(
+                        f"unsupported INFILE option {key.upper()}=; "
+                        "supported options are DLM/DELIMITER=, FIRSTOBS=, "
+                        "OBS=/LASTOBS=",
+                        key_token.pos,
+                    )
+                if self.peek().type in (TokType.SEMI, TokType.EOF):
+                    raise self._err(
+                        f"INFILE option {key.upper()}= requires a value",
+                        key_token.pos,
+                    )
+                value_token = self.advance()
+                if key in ("dlm", "delimiter"):
+                    if value_token.type not in (TokType.STRING, TokType.IDENT, TokType.NUMBER):
+                        raise self._err(
+                            f"INFILE option {key.upper()}= requires a delimiter value",
+                            key_token.pos,
+                        )
+                    value = value_token.value
+                    dlm = value[0] if value else None
+                elif key == "firstobs":
+                    if value_token.type != TokType.NUMBER:
+                        raise self._err(
+                            "INFILE option FIRSTOBS= requires a numeric value",
+                            key_token.pos,
+                        )
+                    firstobs = max(int(float(value_token.value)), 1)
+                elif key in ("obs", "lastobs"):
+                    if value_token.type != TokType.NUMBER:
+                        raise self._err(
+                            f"INFILE option {key.upper()}= requires a numeric value",
+                            key_token.pos,
+                        )
+                    obs = int(float(value_token.value))
+            elif key in _INFILE_FLAGS:
+                if key == "dsd":
+                    dsd = True
+                else:
+                    # Both spellings are accepted; the runtime pads short
+                    # records in the same documented MISSOVER-style way.
+                    truncover = True
+            else:
+                raise self._err(
+                    f"unsupported INFILE option {key.upper()}; "
+                    "supported options are DLM/DELIMITER=, DSD, FIRSTOBS=, "
+                    "OBS=/LASTOBS=, TRUNCOVER, and MISSOVER",
+                    key_token.pos,
+                )
         self.skip_to_semi()
         return A.InfileStmt(path=path, dlm=dlm, dsd=dsd, firstobs=firstobs,
                             obs=obs, truncover=truncover)

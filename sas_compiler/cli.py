@@ -26,7 +26,11 @@ def main(argv=None) -> int:
         help="suppress the default SAS-style LOG messages on stdout",
     )
     ap.add_argument("--emit-macro", action="store_true", help="print macro-expanded SAS and exit (no compile)")
-    ap.add_argument("--check", action="store_true", help="parse only; report errors without generating/running code")
+    ap.add_argument(
+        "--check",
+        action="store_true",
+        help="parse and validate code generation; report errors without running code",
+    )
     ap.add_argument("--version", action="version", version=f"sasc {__version__}")
     args = ap.parse_args(argv)
 
@@ -43,7 +47,12 @@ def main(argv=None) -> int:
 
         if args.check:
             expanded = MacroProcessor().expand(source)
-            parse(expanded)
+            prog = parse(expanded)
+            # Some focused validation lives in CodeGen (for example unknown
+            # CALL routines and procedure-specific options), so --check must
+            # run the generator as well as the parser.  No generated module is
+            # written or executed.
+            generate(prog)
             print(f"{args.input}: OK")
             return 0
 
