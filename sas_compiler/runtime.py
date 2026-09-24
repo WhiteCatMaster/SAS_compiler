@@ -1685,6 +1685,267 @@ def proc_ttest_report(df: pd.DataFrame, var_names: list, class_var: str | None,
     return None
 
 
+# ---------------- PROC FTEST ----------------
+_FTEST_OUTPUT_COLUMNS = [
+    "Variable", "Test", "H0", "Alpha", "N", "NMissing", "N1", "N2",
+    "Level1", "Level2", "Variance1", "Variance2", "VarianceRatio",
+    "FValue", "DF1", "DF2", "PValue", "PValueUpper", "LowerCL", "UpperCL",
+    "RejectH0",
+]
+
+
+def _ftest_numeric_values(df: pd.DataFrame, var: str) -> tuple[pd.Series, int]:
+    """Validate one FTEST VAR column and return observed values plus missing count."""
+    if var not in df.columns:
+        raise ValueError(f"PROC FTEST: VAR variable {var!r} was not found in DATA=")
+    raw = df[var]
+    if isinstance(raw, pd.DataFrame):
+        raise ValueError(f"PROC FTEST: VAR variable {var!r} is duplicated in DATA=")
+    missing = _stat_missing_mask(raw)
+    converted = pd.to_numeric(raw.mask(missing), errors="coerce")
+    invalid = (~missing) & converted.isna()
+    if bool(invalid.any()):
+        examples = raw.loc[invalid].head(3).tolist()
+        raise ValueError(
+            f"PROC FTEST: VAR variable {var!r} must be numeric; "
+            f"non-numeric value(s) include {examples!r}"
+        )
+    observed = converted.dropna()
+    try:
+        finite = np.isfinite(observed.to_numpy(dtype=float))
+    except (TypeError, ValueError):
+        finite = np.array([], dtype=bool)
+    if len(finite) != len(observed) or not bool(np.all(finite)):
+        raise ValueError(f"PROC FTEST: VAR variable {var!r} contains a non-finite value")
+    return observed.astype(float), int(missing.sum())
+
+
+def _ftest_aligned_numeric(df: pd.DataFrame, var: str) -> tuple[np.ndarray, np.ndarray]:
+    """Return a row-aligned missing mask and validated numeric values."""
+    _ftest_numeric_values(df, var)
+    missing = _stat_missing_mask(df[var]).to_numpy(dtype=bool)
+    numeric = pd.to_numeric(
+        df[var].mask(pd.Series(missing, index=df.index)), errors="coerce"
+    ).to_numpy(dtype=float)
+    return missing, numeric
+
+
+def _ftest_class_levels(df: pd.DataFrame, class_var: str) -> tuple[pd.Series, list]:
+    """Return a missing mask and levels in first-appearance row order."""
+    if class_var not in df.columns:
+        raise ValueError(
+            f"PROC FTEST: CLASS variable {class_var!r} was not found in DATA="
+        )
+    raw = df[class_var]
+    if isinstance(raw, pd.DataFrame):
+        raise ValueError(
+            f"PROC FTEST: CLASS variable {class_var!r} is duplicated in DATA="
+        )
+    missing = _stat_missing_mask(raw)
+    levels = []
+    for value, is_missing in zip(raw.tolist(), missing.tolist()):
+        if is_missing:
+            continue
+        seen = False
+        for prior in levels:
+            try:
+                seen = bool(value == prior)
+            except (TypeError, ValueError):
+                seen = False
+            if seen:
+                break
+        if not seen:
+            levels.append(value)
+    return missing, levels
+
+
+def _ftest_pvalues(f_value: float, df1: int, df2: float) -> tuple[float, float]:
+    """Return (upper-tail, two-sided) p-values for an F statistic."""
+    from scipy import stats as _stats
+
+    if math.isinf(df2):
+        # F(df1, infinity) is a scaled chi-square(df1); scipy's generic F
+        # implementation returns NaN for an infinite denominator df.
+        scaled = float(f_value) * float(df1)
+        upper = float(_stats.chi2.sf(scaled, df1))
+        lower = float(_stats.chi2.cdf(scaled, df1))
+    else:
+        upper = float(_stats.f.sf(f_value, df1, df2))
+        lower = float(_stats.f.cdf(f_value, df1, df2))
+    return upper, min(1.0, max(0.0, 2.0 * min(upper, lower)))
+
+
+def proc_ftest_report(df: pd.DataFrame, var_names: list, class_var: str | None = None,
+                      h0: float = 1.0, alpha: float = 0.05) -> pd.DataFrame:
+    """Print and compute the supported PROC FTEST variance tests.
+
+    With no CLASS statement, each VAR is tested against
+    ``H0: variance = h0`` (default H0=1).  With one CLASS statement, each VAR
+    is tested for ``H0: variance(level 1) / variance(level 2) = h0``; CLASS
+    must have exactly two non-missing levels.  Missing response values are
+    omitted per VAR, and missing CLASS values are omitted for a two-sample
+    test.  Fewer than two usable values or a zero sample variance is rejected
+    as degenerate.
+
+    The F statistic uses the unbiased sample variance (ddof=1).  The report
+    includes the conventional upper-tail ``Pr > F`` and the two-sided p-value
+    for the equality-of-variances null.  ALPHA controls confidence limits and
+    the reject decision; it does not change p-values.  The returned long-form
+    DataFrame is the compiler's documented shape for OUTPUT OUT=/OUT=.
+    """
+    from scipy import stats as _stats
+
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("PROC FTEST runtime input must be a pandas DataFrame")
+    if isinstance(var_names, str):
+        var_names = [var_names]
+    var_names = list(var_names or [])
+    if not var_names:
+        raise ValueError("PROC FTEST requires at least one VAR variable")
+    if len(set(var_names)) != len(var_names):
+        raise ValueError("PROC FTEST VAR statement contains a duplicate variable")
+    try:
+        h0 = float(h0)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"PROC FTEST H0 must be numeric, got {h0!r}") from None
+    try:
+        alpha = float(alpha)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"PROC FTEST ALPHA must be numeric, got {alpha!r}") from None
+    if not math.isfinite(h0) or h0 <= 0:
+        raise ValueError("PROC FTEST H0 must be a finite positive constant")
+    if not math.isfinite(alpha) or not 0.0 < alpha < 1.0:
+        raise ValueError("PROC FTEST ALPHA must be finite and strictly between 0 and 1")
+
+    print("The FTEST Procedure")
+    print()
+    print(f"Alpha: {alpha:.4f}")
+    if class_var is None:
+        print("H0: Variance = " + f"{h0:.4f}")
+    else:
+        print(f"Class: {class_var}")
+        print("H0: Variance Ratio = " + f"{h0:.4f}")
+    print()
+
+    rows = []
+    if class_var is None:
+        for var in var_names:
+            values, n_missing = _ftest_numeric_values(df, var)
+            n = len(values)
+            if n < 2:
+                raise ValueError(
+                    f"PROC FTEST: VAR variable {var!r} needs at least 2 "
+                    f"non-missing observations, found {n}"
+                )
+            variance = float(values.var(ddof=1))
+            if not math.isfinite(variance) or variance <= 0:
+                raise ValueError(
+                    f"PROC FTEST: VAR variable {var!r} has zero or non-finite "
+                    "sample variance; the F test is undefined"
+                )
+            f_value = variance / h0
+            if not math.isfinite(f_value):
+                raise ValueError(
+                    f"PROC FTEST: F statistic for VAR variable {var!r} is non-finite"
+                )
+            df1, df2 = n - 1, float("inf")
+            upper_p, two_sided_p = _ftest_pvalues(f_value, df1, df2)
+            lower_cl = (n - 1) * variance / float(_stats.chi2.ppf(1 - alpha / 2, df1))
+            upper_cl = (n - 1) * variance / float(_stats.chi2.ppf(alpha / 2, df1))
+            reject = bool(two_sided_p < alpha)
+            rows.append({
+                "Variable": var, "Test": "One-Sample Variance", "H0": h0,
+                "Alpha": alpha, "N": n, "NMissing": n_missing, "N1": n,
+                "N2": 0, "Level1": "", "Level2": "", "Variance1": variance,
+                "Variance2": float("nan"), "VarianceRatio": float("nan"),
+                "FValue": f_value, "DF1": df1, "DF2": df2,
+                "PValue": two_sided_p, "PValueUpper": upper_p,
+                "LowerCL": lower_cl, "UpperCL": upper_cl, "RejectH0": reject,
+            })
+            print(f"Variable: {var}")
+            print(f"  N          {n}")
+            print(f"  N Missing  {n_missing}")
+            print(f"  Mean       {values.mean():.4f}")
+            print(f"  Variance   {variance:.4f}")
+            print(f"  F Value    {f_value:.4f}")
+            print(f"  DF Numerator   {df1}")
+            print("  DF Denominator .")
+            print(f"  Pr > F     {upper_p:.4f}")
+            print(f"  Two-sided p-value {two_sided_p:.4f}")
+            print(f"  LowerCL    {lower_cl:.4f}")
+            print(f"  UpperCL    {upper_cl:.4f}")
+            print(f"  Reject H0  {'Yes' if reject else 'No'}")
+            print()
+        return pd.DataFrame(rows, columns=_FTEST_OUTPUT_COLUMNS)
+
+    class_missing, levels = _ftest_class_levels(df, class_var)
+    if len(levels) != 2:
+        raise ValueError(
+            f"PROC FTEST: CLASS variable {class_var!r} must have exactly 2 "
+            f"non-missing levels, found {len(levels)}: {levels!r}"
+        )
+    class_values = df[class_var]
+    class_missing_values = class_missing.to_numpy(dtype=bool)
+    for var in var_names:
+        value_missing_values, numeric_values = _ftest_aligned_numeric(df, var)
+        group_values, group_n = [], []
+        for level in levels:
+            level_mask = class_values.eq(level).fillna(False).to_numpy(dtype=bool)
+            usable = level_mask & ~class_missing_values & ~pd.isna(numeric_values)
+            group_values.append(pd.Series(numeric_values[usable], dtype=float))
+            group_n.append(int(usable.sum()))
+        n1, n2 = group_n
+        if n1 < 2 or n2 < 2:
+            raise ValueError(
+                "PROC FTEST: each CLASS level needs at least 2 non-missing "
+                f"observations for VAR {var!r}; found {levels[0]}={n1}, "
+                f"{levels[1]}={n2}"
+            )
+        v1 = float(group_values[0].var(ddof=1))
+        v2 = float(group_values[1].var(ddof=1))
+        if not all(math.isfinite(v) and v > 0 for v in (v1, v2)):
+            raise ValueError(
+                f"PROC FTEST: VAR variable {var!r} has a zero or non-finite "
+                "sample variance in one or more CLASS levels; the F test is undefined"
+            )
+        ratio = v1 / v2
+        f_value = ratio / h0
+        if not math.isfinite(f_value):
+            raise ValueError(f"PROC FTEST: F statistic for VAR variable {var!r} is non-finite")
+        df1, df2 = n1 - 1, n2 - 1
+        upper_p, two_sided_p = _ftest_pvalues(f_value, df1, df2)
+        lower_cl = h0 * f_value / float(_stats.f.ppf(1 - alpha / 2, df1, df2))
+        upper_cl = h0 * f_value / float(_stats.f.ppf(alpha / 2, df1, df2))
+        reject = bool(two_sided_p < alpha)
+        n_missing = int(np.logical_or(class_missing_values, value_missing_values).sum())
+        rows.append({
+            "Variable": var, "Test": "Two-Sample Variance", "H0": h0,
+            "Alpha": alpha, "N": n1 + n2, "NMissing": n_missing, "N1": n1,
+            "N2": n2, "Level1": levels[0], "Level2": levels[1],
+            "Variance1": v1, "Variance2": v2, "VarianceRatio": ratio,
+            "FValue": f_value, "DF1": df1, "DF2": df2,
+            "PValue": two_sided_p, "PValueUpper": upper_p,
+            "LowerCL": lower_cl, "UpperCL": upper_cl, "RejectH0": reject,
+        })
+        print(f"Variable: {var}")
+        for level, group, n_i in zip(levels, group_values, group_n):
+            print(
+                f"  {str(level):<12} N={n_i:<6} Mean={group.mean():.4f}  "
+                f"Variance={group.var(ddof=1):.4f}"
+            )
+        print(f"  F Value    {f_value:.4f}")
+        print(f"  Variance Ratio {ratio:.4f}")
+        print(f"  DF Numerator   {df1}")
+        print(f"  DF Denominator {df2}")
+        print(f"  Pr > F     {upper_p:.4f}")
+        print(f"  Two-sided p-value {two_sided_p:.4f}")
+        print(f"  LowerCL    {lower_cl:.4f}")
+        print(f"  UpperCL    {upper_cl:.4f}")
+        print(f"  Reject H0  {'Yes' if reject else 'No'}")
+        print()
+    return pd.DataFrame(rows, columns=_FTEST_OUTPUT_COLUMNS)
+
+
 # ---------------- PROC NPVAR ----------------
 _NPVAR_OUTPUT_COLUMNS = [
     "Variable", "Test", "H0", "N", "NMissing", "NZero", "NNonzero",
@@ -1692,8 +1953,8 @@ _NPVAR_OUTPUT_COLUMNS = [
 ]
 
 
-def _npvar_missing_mask(values: pd.Series) -> pd.Series:
-    """Return SAS-like missing-value flags for a PROC NPVAR input column.
+def _stat_missing_mask(values: pd.Series) -> pd.Series:
+    """Return SAS-like missing-value flags for a statistical PROC input column.
 
     Numeric DATA-step values already arrive as NaN, but datasets can also
     come from CSV/import paths where a missing number is represented by an
@@ -1730,7 +1991,7 @@ def _npvar_numeric_values(df: pd.DataFrame, var: str) -> tuple[pd.Series, int]:
     if isinstance(raw, pd.DataFrame):
         raise ValueError(f"PROC NPVAR: VAR variable {var!r} is duplicated in DATA=")
 
-    missing = _npvar_missing_mask(raw)
+    missing = _stat_missing_mask(raw)
     converted = pd.to_numeric(raw.mask(missing), errors="coerce")
     invalid = (~missing) & converted.isna()
     if bool(invalid.any()):
