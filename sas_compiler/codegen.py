@@ -1366,6 +1366,8 @@ class CodeGen:
             self._gen_proc_lifetest(proc)
         elif name == "genmod":
             self._gen_proc_genmod(proc)
+        elif name == "gee":
+            self._gen_proc_gee(proc)
         elif name == "discrim":
             self._gen_proc_discrim(proc)
         elif name == "hpsplit":
@@ -3731,6 +3733,315 @@ class CodeGen:
         self.w(
             f"_r.proc_genmod_fit(_df, {y!r}, {xs!r}, dist={dist!r}, link={link!r})"
         )
+
+    def _gen_proc_gee(self, proc: A.ProcStep):
+        """Generate the focused repeated-measures PROC GEE subset.
+
+        The supported SAS-facing shape is deliberately narrow::
+
+            PROC GEE DATA=work.long;
+                CLASS subject;
+                MODEL response = x1 x2 / DIST=NORMAL LINK=IDENTITY;
+                REPEATED SUBJECT=subject / TYPE=EXCH;
+                OUTPUT OUT=work.scored P=pred RESIDUAL=resid;
+            RUN;
+
+        Numeric predictors and an explicitly declared single subject identity
+        are handled by ``statsmodels.GEE``.  Distribution/link/correlation
+        compatibility and every unsupported statement or option are checked
+        here so they cannot be silently accepted by the compiler's generic PROC
+        parser.
+        """
+        allowed_proc_options = {
+            "data", "obs", "firstobs", "_data_where", "_data_options",
+        }
+        unknown_proc = sorted(set(proc.options) - allowed_proc_options)
+        if unknown_proc:
+            raise CodegenError(
+                "PROC GEE: unsupported PROC option(s): "
+                + ", ".join(name.upper() for name in unknown_proc)
+            )
+        if proc.options.get("_data_options"):
+            raise CodegenError(
+                "PROC GEE: DATA= options support only WHERE=, OBS=, and "
+                "FIRSTOBS=; other dataset options are not supported"
+            )
+
+        allowed_clauses = {"class", "model", "repeated", "output", "where"}
+        for key, _value in proc.clauses:
+            if key not in allowed_clauses:
+                raise CodegenError(
+                    f"PROC GEE: {key.upper()} statement is not supported; "
+                    "the focused subset supports CLASS (subject only), MODEL, "
+                    "REPEATED SUBJECT=, OUTPUT, and WHERE"
+                )
+        for statement in ("class", "model", "repeated", "output", "where"):
+            if sum(kind == statement for kind, _payload in proc.clauses) > 1:
+                raise CodegenError(
+                    f"PROC GEE: specify at most one {statement.upper()} statement"
+                )
+
+        model_raw = self._clause(proc, "model")
+        if not isinstance(model_raw, str) or not model_raw.strip():
+            raise CodegenError("PROC GEE requires a MODEL statement")
+        y, xs, dist, link = self._parse_gee_model(model_raw)
+
+        repeated_raw = self._clause(proc, "repeated")
+        if not isinstance(repeated_raw, str) or not repeated_raw.strip():
+            raise CodegenError(
+                "PROC GEE requires REPEATED SUBJECT=<variable> / TYPE=...;"
+                " an explicit repeated/subject identity is required"
+            )
+        subject_var, corr = self._parse_gee_repeated(repeated_raw)
+
+        class_clause = self._clause(proc, "class")
+        class_vars = [name for name, _descending in (class_clause or [])]
+        if not class_vars:
+            raise CodegenError(
+                "PROC GEE requires CLASS <subject>; listing the SUBJECT= "
+                "variable in CLASS is required"
+            )
+        if class_vars != [subject_var]:
+            raise CodegenError(
+                "PROC GEE's focused subset supports only "
+                f"CLASS {subject_var}; categorical model effects and other "
+                "CLASS variables are not supported"
+            )
+        if subject_var == y or subject_var in xs:
+            raise CodegenError(
+                "PROC GEE: the REPEATED SUBJECT= variable must be distinct "
+                "from the response and model predictors"
+            )
+
+        output_clause = self._clause(proc, "output")
+        out = None
+        out_raw = None
+        out_stats_lit = "None"
+        if output_clause is not None:
+            if output_clause.get("unsupported_tokens"):
+                raise CodegenError(
+                    "PROC GEE: unsupported OUTPUT statistic(s): "
+                    + ", ".join(output_clause["unsupported_tokens"])
+                )
+            if any(var is not None for _stat, var, _names in output_clause.get("stats", [])):
+                raise CodegenError(
+                    "PROC GEE OUTPUT uses the single-response form "
+                    "P=name / PREDICTED=name / RESIDUAL=name / R=name"
+                )
+            if not output_clause.get("out"):
+                raise CodegenError("PROC GEE OUTPUT requires OUT=<dataset>")
+            supported_output_stats = {"p", "pred", "predicted", "residual", "r"}
+            bad_stats = sorted({
+                stat for stat, _var, _names in output_clause.get("stats", [])
+                if stat not in supported_output_stats
+            })
+            if bad_stats:
+                raise CodegenError(
+                    "PROC GEE: unsupported OUTPUT statistic(s): "
+                    + ", ".join(bad_stats)
+                )
+            out_stats = self._output_stat_dict(output_clause)
+            empty_names = [
+                stat for stat, names in out_stats.items() if not names
+            ]
+            if empty_names:
+                raise CodegenError(
+                    "PROC GEE: OUTPUT statistic(s) require at least one output "
+                    "variable name: " + ", ".join(sorted(empty_names))
+                )
+            if not out_stats:
+                raise CodegenError(
+                    "PROC GEE OUTPUT requires at least one of P=, PREDICTED=, "
+                    "RESIDUAL=, or R="
+                )
+            out = output_clause["out"]
+            out_raw = output_clause.get("out_raw")
+            out_stats_lit = repr(out_stats)
+
+        # Resolve DATA= only after all syntax validation, ensuring a malformed
+        # GEE program reports its own diagnostic rather than a secondary
+        # "no prior dataset" error.
+        dsname = self._resolve_ds(proc)
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        data_where = proc.options.get("_data_where")
+        if data_where is not None:
+            self.w(
+                "_df = _r.apply_ds_opts(_df, where=(lambda row: "
+                f"_r.truthy({self.gen_expr(data_where, varmap='row')})))"
+            )
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_scored = _r.proc_gee_fit(_df, {y!r}, {xs!r}, "
+            f"subject_var={subject_var!r}, dist={dist!r}, link={link!r}, "
+            f"corr={corr!r}, out_stats={out_stats_lit})"
+        )
+        if out:
+            self._store_out(out_raw, out, "_scored")
+
+    @staticmethod
+    def _parse_gee_keyword_options(text: str, context: str) -> dict:
+        """Parse the simple KEY=VALUE options in MODEL/REPEATED text.
+
+        Supported values are identifiers, with the additional ``AR(1)``
+        spelling accepted in a REPEATED statement.  Any unmatched text is an
+        error instead of being silently discarded.
+        """
+        source = str(text or "").strip()
+        if not source:
+            return {}
+        pattern = re.compile(
+            r"\b([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*(?:\s*\(\s*1\s*\))?)",
+            re.I,
+        )
+        options: dict = {}
+        for match in pattern.finditer(source):
+            key = match.group(1).lower()
+            value = re.sub(r"\s+", "", match.group(2)).lower()
+            if key in options:
+                raise CodegenError(
+                    f"PROC GEE: {context} option {key.upper()}= was "
+                    "specified more than once"
+                )
+            options[key] = value
+        residue = pattern.sub("", source).strip()
+        if residue:
+            raise CodegenError(
+                f"PROC GEE: unsupported {context} option syntax {residue!r}"
+            )
+        return options
+
+    @classmethod
+    def _parse_gee_model(cls, raw: str):
+        """Parse the plain numeric single-response GEE MODEL statement."""
+        if "=" not in raw:
+            raise CodegenError(f"PROC GEE: could not parse MODEL statement: {raw!r}")
+        lhs, rhs_and_options = raw.split("=", 1)
+        if "/" in rhs_and_options:
+            rhs, option_text = rhs_and_options.split("/", 1)
+        else:
+            rhs, option_text = rhs_and_options, ""
+        response_match = re.fullmatch(r"\s*([A-Za-z_]\w*)\s*", lhs)
+        if not response_match:
+            raise CodegenError(
+                "PROC GEE MODEL requires one numeric response variable; "
+                "event/trial and character-response forms are not supported"
+            )
+        y = response_match.group(1).lower()
+        predictors = [
+            token.lower()
+            for token in re.split(r"[\s,+]+", rhs.strip())
+            if token
+        ]
+        if predictors and not all(re.fullmatch(r"[A-Za-z_]\w*", p) for p in predictors):
+            raise CodegenError(
+                "PROC GEE MODEL predictors must be plain numeric variable "
+                f"names; got {rhs.strip()!r}"
+            )
+        if len(predictors) != len(set(predictors)):
+            raise CodegenError("PROC GEE: MODEL predictor names must be unique")
+
+        options = cls._parse_gee_keyword_options(option_text, "MODEL")
+        unknown = sorted(set(options) - {"dist", "d", "error", "err", "link"})
+        if unknown:
+            raise CodegenError(
+                "PROC GEE: unsupported MODEL option(s): "
+                + ", ".join(name.upper() for name in unknown)
+            )
+        dist_entries = [
+            options[name] for name in ("dist", "d", "error", "err")
+            if name in options
+        ]
+        if len(dist_entries) > 1:
+            raise CodegenError(
+                "PROC GEE: specify only one DIST= option (D=/ERROR=/ERR= are synonyms)"
+            )
+        dist_raw = dist_entries[0] if dist_entries else "normal"
+        dist_aliases = {
+            "normal": "normal", "nor": "normal", "n": "normal",
+            "gaussian": "normal",
+            "binomial": "binomial", "bin": "binomial", "b": "binomial",
+        }
+        if dist_raw not in dist_aliases:
+            raise CodegenError(
+                f"PROC GEE: unsupported DIST={dist_raw.upper()!r}; supported "
+                "distributions are NORMAL and BINOMIAL"
+            )
+        dist = dist_aliases[dist_raw]
+
+        link_raw = options.get("link")
+        if link_raw is None:
+            link = "identity" if dist == "normal" else "logit"
+        else:
+            link_aliases = {
+                "identity": "identity", "id": "identity",
+                "logit": "logit", "probit": "probit",
+                "cloglog": "cloglog", "cll": "cloglog",
+            }
+            if link_raw not in link_aliases:
+                raise CodegenError(
+                    f"PROC GEE: unsupported LINK={link_raw.upper()!r}; supported "
+                    "combinations are NORMAL/IDENTITY and "
+                    "BINOMIAL/LOGIT, PROBIT, or CLOGLOG"
+                )
+            link = link_aliases[link_raw]
+        if dist == "normal" and link != "identity":
+            raise CodegenError(
+                "PROC GEE: the NORMAL distribution supports only LINK=IDENTITY"
+            )
+        if dist == "binomial" and link == "identity":
+            raise CodegenError(
+                "PROC GEE: the BINOMIAL distribution supports LOGIT, PROBIT, "
+                "or CLOGLOG links, not IDENTITY"
+            )
+        return y, predictors, dist, link
+
+    @classmethod
+    def _parse_gee_repeated(cls, raw: str):
+        """Parse ``REPEATED SUBJECT=var / TYPE=...`` and return canonical keys."""
+        # The generic PROC-clause parser retains the statement keyword and a
+        # trailing semicolon in this raw payload.  Normalize those lexical
+        # edges here; everything between them is still validated strictly.
+        source = re.sub(r"^\s*repeated\b", "", str(raw), count=1, flags=re.I)
+        source = source.strip().rstrip(";").strip()
+        if "/" in source:
+            subject_text, option_text = source.split("/", 1)
+        else:
+            subject_text, option_text = source, ""
+        subject_match = re.fullmatch(
+            r"\s*subject\s*=\s*([A-Za-z_]\w*)\s*", subject_text, re.I
+        )
+        if not subject_match:
+            raise CodegenError(
+                "PROC GEE REPEATED requires one simple "
+                "SUBJECT=<variable> identity; compound effects and "
+                "WITHIN= ordering are not supported"
+            )
+        subject_var = subject_match.group(1).lower()
+
+        options = cls._parse_gee_keyword_options(option_text, "REPEATED")
+        unknown = sorted(set(options) - {"type", "corr"})
+        if unknown:
+            raise CodegenError(
+                "PROC GEE: unsupported REPEATED option(s): "
+                + ", ".join(name.upper() for name in unknown)
+            )
+        corr_entries = [options[name] for name in ("type", "corr") if name in options]
+        if len(corr_entries) > 1:
+            raise CodegenError(
+                "PROC GEE: specify only one TYPE= option (CORR= is a synonym)"
+            )
+        corr_raw = corr_entries[0] if corr_entries else "ind"
+        corr_aliases = {
+            "ind": "independent", "independent": "independent",
+            "exch": "exchangeable", "exchangeable": "exchangeable", "cs": "exchangeable",
+            "ar": "ar1", "ar1": "ar1", "ar(1)": "ar1",
+        }
+        if corr_raw not in corr_aliases:
+            raise CodegenError(
+                f"PROC GEE: unsupported working correlation {corr_raw.upper()!r}; "
+                "supported TYPE=/CORR= values are IND, EXCH, and AR/AR(1)"
+            )
+        return subject_var, corr_aliases[corr_raw]
 
     def _gen_proc_mixed(self, proc: A.ProcStep):
         """PROC MIXED, scoped down hard to a single random-intercept model:

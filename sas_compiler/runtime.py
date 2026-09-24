@@ -4695,6 +4695,357 @@ def proc_genmod_fit(df: pd.DataFrame, y: str, xs: list, dist: str = "normal",
     return None
 
 
+# Canonical PROC GEE model and working-correlation values emitted by code
+# generation.  Keeping the guards here as well gives the public runtime helper
+# the same clear validation when it is called directly.
+GEE_DIST_NAMES = frozenset({"normal", "binomial"})
+GEE_LINK_NAMES = frozenset({"identity", "logit", "probit", "cloglog"})
+GEE_CORR_NAMES = frozenset({"independent", "exchangeable", "ar1"})
+
+
+def proc_gee_fit(df: pd.DataFrame, y: str, xs: list, subject_var: str,
+                 dist: str = "normal", link: str | None = None,
+                 corr: str = "independent",
+                 out_stats: dict | None = None):
+    """Fit a focused repeated-measures GEE with empirical/robust inference.
+
+    The estimator is ``statsmodels.GEE`` with one of three deliberately
+    supported working-correlation structures: independent, exchangeable, or
+    AR(1).  The response is either a finite numeric Gaussian response with an
+    identity link, or a numeric 0/1 Binomial response with a logit, probit, or
+    complementary-log-log link.  Predictors are ordinary finite numeric model
+    variables and the repeated/subject identity is explicit.
+
+    Incomplete rows (response, any predictor, or subject missing) are deleted
+    jointly.  The remaining observations retain input order, including order
+    within each subject.  For AR(1), that retained order is the measurement
+    order; the compiler-level subset does not implement SAS's WITHIN= effect
+    for reordering a partially observed profile.
+
+    Standard errors and Wald p-values use statsmodels' empirical sandwich
+    covariance estimator, matching GEE's robust/marginal emphasis rather than
+    pretending observations are independent.  ``OUTPUT OUT=`` is a documented
+    compiler extension, not a claim that every SAS release accepts that
+    statement.  Requested prediction columns are fitted values on the response
+    scale (including Binomial probabilities); residuals are ``y - fitted``.
+
+    The public subset is validated by ``CodeGen._gen_proc_gee`` and documented
+    in README.md.  CLASS effects, event/trial responses, alternative families,
+    offsets, scale controls, weights, BY/FREQ, MDEP/UN/fixed working
+    correlations, and inference from a non-sandwich covariance are outside
+    this focused implementation.
+    """
+    import warnings
+
+    import statsmodels.api as sm
+    from scipy.stats import chi2
+    from statsmodels.genmod.families import links as sm_links
+    from statsmodels.genmod.cov_struct import (
+        Autoregressive,
+        Exchangeable,
+        Independence,
+    )
+
+    if not isinstance(df, pd.DataFrame):
+        raise RuntimeError("PROC GEE: input must be a pandas DataFrame")
+    y = str(y or "").lower()
+    xs = [str(name).lower() for name in (xs or [])]
+    subject_var = str(subject_var or "").lower()
+    if not y:
+        raise RuntimeError("PROC GEE: a response variable is required")
+    if not subject_var:
+        raise RuntimeError("PROC GEE: a REPEATED SUBJECT= variable is required")
+    if len(xs) != len(set(xs)):
+        raise RuntimeError("PROC GEE: MODEL predictor names must be unique")
+    if subject_var in [y] + xs:
+        raise RuntimeError(
+            "PROC GEE: the REPEATED SUBJECT= variable must be distinct from "
+            "the response and model predictors"
+        )
+
+    dist_key = str(dist or "normal").lower()
+    if dist_key not in GEE_DIST_NAMES:
+        raise RuntimeError(
+            f"PROC GEE: unsupported DIST={dist!r}; supported distributions "
+            "are NORMAL and BINOMIAL"
+        )
+    link_key = str(link or ("identity" if dist_key == "normal" else "logit")).lower()
+    if link_key not in GEE_LINK_NAMES:
+        raise RuntimeError(
+            f"PROC GEE: unsupported LINK={link!r}; supported combinations "
+            "are NORMAL/IDENTITY and BINOMIAL/LOGIT, PROBIT, or CLOGLOG"
+        )
+    if dist_key == "normal" and link_key != "identity":
+        raise RuntimeError(
+            "PROC GEE: the NORMAL distribution supports only LINK=IDENTITY"
+        )
+    if dist_key == "binomial" and link_key not in {"logit", "probit", "cloglog"}:
+        raise RuntimeError(
+            "PROC GEE: the BINOMIAL distribution supports LOGIT, PROBIT, or "
+            "CLOGLOG links, not IDENTITY"
+        )
+
+    corr_key = str(corr or "independent").lower()
+    if corr_key not in GEE_CORR_NAMES:
+        raise RuntimeError(
+            f"PROC GEE: unsupported working correlation {corr!r}; supported "
+            "structures are INDEPENDENT, EXCHANGEABLE, and AR1"
+        )
+
+    required = [y] + xs + [subject_var]
+    missing = [name for name in dict.fromkeys(required) if name not in df.columns]
+    if missing:
+        raise RuntimeError(
+            "PROC GEE: variable(s) not found in input data: "
+            + ", ".join(repr(name) for name in missing)
+        )
+
+    work = df[list(dict.fromkeys(required))].copy()
+    for name in [y] + xs:
+        if not pd.api.types.is_numeric_dtype(work[name]):
+            raise RuntimeError(
+                f"PROC GEE: MODEL variable {name!r} must be numeric; character "
+                "values are not valid responses or predictors"
+            )
+        converted = pd.to_numeric(work[name], errors="coerce")
+        observed = converted.notna().to_numpy()
+        if np.any(observed):
+            values = converted[observed].to_numpy(dtype=float)
+            if not np.all(np.isfinite(values)):
+                raise RuntimeError(
+                    f"PROC GEE: MODEL variable {name!r} contains a non-finite value"
+                )
+        work[name] = converted
+
+    if pd.api.types.is_numeric_dtype(work[subject_var]):
+        subject_values = pd.to_numeric(work[subject_var], errors="coerce")
+        observed_subject = subject_values.notna().to_numpy()
+        if np.any(observed_subject):
+            numeric_subjects = subject_values[observed_subject].to_numpy(dtype=float)
+            if not np.all(np.isfinite(numeric_subjects)):
+                raise RuntimeError(
+                    "PROC GEE: REPEATED SUBJECT= variable "
+                    f"{subject_var!r} contains a non-finite value"
+                )
+        work[subject_var] = subject_values
+    elif (
+        pd.api.types.is_string_dtype(work[subject_var])
+        or pd.api.types.is_object_dtype(work[subject_var])
+        or isinstance(work[subject_var].dtype, pd.CategoricalDtype)
+    ):
+        # Character/categorical IDs are legitimate cluster labels.  Missing
+        # labels are handled by the joint complete-case mask below; strings
+        # are never coerced into model predictors.
+        work[subject_var] = work[subject_var]
+    else:
+        raise RuntimeError(
+            f"PROC GEE: SUBJECT= variable {subject_var!r} must be a numeric "
+            "or character cluster identifier"
+        )
+
+    complete_mask = work[[y] + xs + [subject_var]].notna().all(axis=1)
+    keep_positions = np.flatnonzero(complete_mask.to_numpy())
+    sub = work.iloc[keep_positions].copy()
+    if sub.empty:
+        raise RuntimeError(
+            "PROC GEE: no complete observations remain after dropping missing "
+            "response, predictor, or subject values"
+        )
+
+    n = len(sub)
+    p = len(xs) + 1  # intercept plus predictors
+    if n <= p:
+        raise RuntimeError(
+            f"PROC GEE: too few complete observations ({n}) to fit "
+            f"{p} regression parameter(s)"
+        )
+    cluster_sizes = sub.groupby(
+        subject_var, sort=False, dropna=False, observed=True
+    ).size()
+    n_clusters = len(cluster_sizes)
+    if n_clusters < 2:
+        raise RuntimeError(
+            "PROC GEE: the SUBJECT= variable has fewer than 2 distinct "
+            f"complete groups; got {n_clusters}"
+        )
+    if n_clusters <= p:
+        raise RuntimeError(
+            "PROC GEE: too few complete subject clusters "
+            f"({n_clusters}) for {p} regression parameter(s); empirical "
+            "sandwich inference requires more clusters than parameters"
+        )
+
+    X_df = sm.add_constant(sub[xs].astype(float), has_constant="add")
+    X = X_df.to_numpy(dtype=float)
+    if np.linalg.matrix_rank(X) < p:
+        raise RuntimeError(
+            "PROC GEE: the design matrix is rank deficient; predictors must "
+            "not be constant or perfectly collinear"
+        )
+
+    if dist_key == "normal":
+        family = sm.families.Gaussian(link=sm_links.Identity())
+        dist_label = "Normal"
+    else:
+        response_values = sub[y].to_numpy(dtype=float)
+        levels = set(np.unique(response_values).tolist())
+        if levels != {0.0, 1.0}:
+            raise RuntimeError(
+                "PROC GEE: a BINOMIAL response must contain only numeric 0/1 "
+                f"values with both levels present; got {sorted(levels)!r}"
+            )
+        link_obj = {
+            "logit": sm_links.Logit(),
+            "probit": sm_links.Probit(),
+            "cloglog": sm_links.CLogLog(),
+        }[link_key]
+        family = sm.families.Binomial(link=link_obj)
+        dist_label = "Binomial"
+
+    if corr_key == "exchangeable":
+        cov_struct = Exchangeable()
+        corr_label = "Exchangeable"
+    elif corr_key == "ar1":
+        # Explicit grid=True avoids statsmodels' future-default warning and
+        # keeps the association optimization deterministic across the
+        # supported 0.14+ dependency range.
+        cov_struct = Autoregressive(grid=True)
+        corr_label = "Autoregressive(1)"
+    else:
+        cov_struct = Independence()
+        corr_label = "Independent"
+
+    model = sm.GEE(
+        sub[y].to_numpy(dtype=float),
+        X,
+        groups=sub[subject_var].to_numpy(),
+        family=family,
+        cov_struct=cov_struct,
+    )
+    caught: list[warnings.WarningMessage] = []
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = model.fit(maxiter=100, ctol=1e-8, cov_type="robust")
+    except Exception as exc:
+        raise RuntimeError(f"PROC GEE: model fit failed: {exc}") from exc
+    if result is None:
+        details = "; ".join(str(item.message) for item in caught)
+        suffix = f" ({details})" if details else ""
+        raise RuntimeError(f"PROC GEE: model fit did not produce estimates{suffix}")
+    if not bool(getattr(result, "converged", False)):
+        score_norm = getattr(result, "score_norm", float("nan"))
+        details = "; ".join(str(item.message) for item in caught)
+        suffix = f": {details}" if details else ""
+        raise RuntimeError(
+            "PROC GEE: maximum-likelihood estimating equations did not converge "
+            f"(score norm={float(score_norm):.3g}){suffix}"
+        )
+
+    params = np.asarray(result.params, dtype=float)
+    std_errors = np.asarray(result.bse, dtype=float)
+    wald_chi2 = np.full(p, np.nan, dtype=float)
+    p_values = np.full(p, np.nan, dtype=float)
+    valid_se = np.isfinite(std_errors) & (std_errors > 0.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        z_values = params / std_errors
+    wald_chi2[valid_se] = np.square(z_values[valid_se])
+    p_values[valid_se] = chi2.sf(wald_chi2[valid_se], 1)
+    if not np.all(np.isfinite(params)) or not np.all(valid_se):
+        raise RuntimeError(
+            "PROC GEE: the fitted model produced invalid parameter estimates or "
+            "empirical standard errors (the response may be separated or degenerate)"
+        )
+    scale = float(getattr(result, "scale", float("nan")))
+    if not np.isfinite(scale) or scale <= 0.0:
+        raise RuntimeError(
+            "PROC GEE: the fitted model produced a non-positive or non-finite "
+            "scale estimate"
+        )
+    dep_value = float("nan")
+    if corr_key != "independent":
+        try:
+            dep_value = float(
+                np.asarray(result.cov_struct.dep_params).reshape(-1)[0]
+            )
+        except (TypeError, ValueError, IndexError):
+            pass
+        if not np.isfinite(dep_value) or abs(dep_value) > 1.0 + 1e-10:
+            raise RuntimeError(
+                "PROC GEE: the estimated working-correlation parameter is "
+                f"not valid (got {dep_value}); the fit is degenerate or the "
+                "data do not identify the requested working structure"
+            )
+
+    def _format(value: float) -> str:
+        if not np.isfinite(value):
+            return "."
+        if value != 0.0 and (abs(value) >= 1.0e5 or abs(value) < 1.0e-4):
+            return f"{value:.4e}"
+        return f"{value:.6g}"
+
+    print("The GEE Procedure")
+    print()
+    print("GEE Model Information")
+    print(f"  Distribution: {dist_label}")
+    print(f"  Link Function: {link_key.title() if link_key != 'cloglog' else 'CLogLog'}")
+    print(f"  Dependent Variable: {y}")
+    print(f"  Working Correlation: {corr_label}")
+    print(f"  Subject Effect: {subject_var} ({n_clusters} clusters)")
+    print(f"  Number of Observations Used: {n}")
+    print(f"  Observations Excluded: {len(df) - n}")
+    print(f"  Minimum Cluster Size: {int(cluster_sizes.min())}")
+    print(f"  Maximum Cluster Size: {int(cluster_sizes.max())}")
+    if corr_key == "independent":
+        print("  Working Correlation Estimate: not applicable")
+    else:
+        print(f"  Working Correlation Estimate: {_format(dep_value)}")
+    print(f"  Scale: {_format(scale)}")
+    print()
+    print(
+        "Parameter Estimates for Response Model with Empirical Standard Error"
+    )
+    print(
+        f"{'Parameter':<24}{'Estimate':>16}{'Std Error':>16}"
+        f"{'Wald Chi-Sq':>16}{'Pr > ChiSq':>16}"
+    )
+    parameter_names = ["Intercept"] + xs
+    for i, name in enumerate(parameter_names):
+        print(
+            f"{name:<24}{_format(params[i]):>16}"
+            f"{_format(std_errors[i]):>16}{_format(wald_chi2[i]):>16}"
+            f"{_format(p_values[i]):>16}"
+        )
+    print()
+    print("Inference uses empirical (sandwich) standard errors.")
+    if corr_key == "ar1":
+        print(
+            "AR(1) measurement order is the retained input order within each subject."
+        )
+    print()
+
+    if out_stats is None:
+        return None
+
+    fitted = np.asarray(result.fittedvalues, dtype=float)
+    residual = sub[y].to_numpy(dtype=float) - fitted
+    aliases = {
+        "p": fitted,
+        "pred": fitted,
+        "predicted": fitted,
+        "residual": residual,
+        "r": residual,
+    }
+    result_df = df.iloc[keep_positions].copy()
+    for stat, names in out_stats.items():
+        values = aliases.get(str(stat).lower())
+        if values is None:
+            continue
+        for name in names:
+            result_df[str(name).lower()] = values
+    return result_df
+
+
 def proc_mixed_fit(df: pd.DataFrame, y: str, xs: list, subject_var: str):
     """Fit a linear mixed-effects model with a single random intercept
     (statsmodels MixedLM via the formula API) and print its summary.
