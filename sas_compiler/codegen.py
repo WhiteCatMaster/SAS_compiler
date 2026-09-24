@@ -4207,17 +4207,20 @@ class CodeGen:
 
             PROC TOBIT DATA=work.credit;
                 MODEL amount = income age;
-                OUTPUT OUT=work.scored P=fit PREDICTED=fit XBETA=xb;
+                OUTPUT OUT=work.scored P=fit PREDICTED=pred XBETA=xb;
             RUN;
 
         With no explicit censoring clause, every complete observation is
         treated as uncensored (the ordinary normal-regression case).  Fixed
         bounds are requested explicitly with ``CENSOR LOWER=...``/``UPPER=...``
-        (or the MODEL option forms), and the standard-looking
-        ``MODEL response*censor(1) = ...`` status-variable form requests
-        right censoring.  The runtime helper does the actual maximum-
-        likelihood fit; this method only validates the SAS-facing surface
-        and emits the call.
+        (or the MODEL option forms), while
+        ``MODEL response*censor(1) = ... [SIDE=LEFT]`` requests status-based
+        censoring and ``MODEL (lower, response) = ...`` uses a variable lower
+        endpoint (a missing lower endpoint is left censoring).  Legacy
+        ``OUTCOME``/``VAR`` and ``ENDOGENOUS response ~ CENSORED(...)``
+        spellings are validated here as well.  The runtime helper does the
+        actual maximum-likelihood fit; this method only validates the
+        SAS-facing surface and emits the call.
         """
         allowed_clauses = {
             "model", "output", "censor", "censored", "endogenous",
@@ -4286,44 +4289,12 @@ class CodeGen:
             "censor_var": None,
             "censor_value": None,
             "censor_side": "right",
+            "side_seen": False,
             "lower_var": None,
             "bound_seen": False,
             "converge": 1e-7,
             "maxiter": 1000,
         }
-
-        if model_raw:
-            y, xs, model_lhs = self._parse_tobit_model(model_raw)
-            model_options = model_lhs.pop("model_options", "")
-            spec.update(model_lhs)
-            if model_options:
-                self._apply_tobit_options(spec, model_options, "MODEL")
-        else:
-            if isinstance(outcome_raw, str):
-                m = re.match(r"^\s*([A-Za-z_]\w*)\s*$", outcome_raw)
-                if not m:
-                    raise CodegenError(
-                        f"PROC TOBIT: could not parse OUTCOME statement: {outcome_raw!r}"
-                    )
-                y = m.group(1).lower()
-            else:
-                raise CodegenError(
-                    "PROC TOBIT requires a MODEL statement (or legacy "
-                    "OUTCOME response; VAR predictors; syntax)"
-                )
-            xs = [name for name, _descending in (var_clause or [])]
-
-        if not xs:
-            # An intercept-only model is mathematically meaningful, but is
-            # rarely what a caller intended and is especially fragile for a
-            # censored likelihood.  Keep it explicit and useful rather than
-            # silently treating an empty RHS as a typo.
-            raise CodegenError(
-                "PROC TOBIT: MODEL/legacy VAR syntax must name at least one "
-                "predictor"
-            )
-        if len(set(xs)) != len(xs):
-            raise CodegenError("PROC TOBIT: predictor names must be unique")
 
         # PROC-level LOWER=/UPPER= are accepted as a compact spelling of the
         # same fixed bounds available after MODEL/CENSOR.  Parse them before
@@ -4357,10 +4328,75 @@ class CodeGen:
             if option_name == "maxiter" and numeric_value != int(numeric_value):
                 raise CodegenError("PROC TOBIT: MAXITER= must be an integer")
 
+        model_y = None
+        xs = []
+        if model_raw:
+            model_y, xs, model_lhs = self._parse_tobit_model(model_raw)
+            model_options = model_lhs.pop("model_options", "")
+            spec.update(model_lhs)
+            if model_options:
+                self._apply_tobit_options(spec, model_options, "MODEL")
+
+        # CENSOR/CENSORED and ENDOGENOUS ... ~ CENSORED are alternative
+        # censoring declarations.  Keeping both would make it unclear which
+        # declaration owns the active bounds, so reject it rather than let one
+        # silently overwrite the other.
+        if censor_raw_values and endogenous_raw_values:
+            raise CodegenError(
+                "PROC TOBIT: use either CENSOR/CENSORED or ENDOGENOUS "
+                "response ~ CENSORED(...), not both"
+            )
         if censor_raw_values:
             self._parse_tobit_censor_clause(censor_raw_values[0], spec)
+        endogenous_y = None
         if endogenous_raw_values:
-            self._parse_tobit_endogenous_clause(endogenous_raw_values[0], spec)
+            endogenous_y = self._parse_tobit_endogenous_clause(
+                endogenous_raw_values[0], spec
+            )
+
+        if model_y is not None:
+            y = model_y
+        elif isinstance(outcome_raw, str):
+            outcome_match = re.fullmatch(
+                r"\s*([A-Za-z_]\w*)\s*", outcome_raw
+            )
+            if not outcome_match:
+                raise CodegenError(
+                    f"PROC TOBIT: could not parse OUTCOME statement: {outcome_raw!r}"
+                )
+            y = outcome_match.group(1).lower()
+        elif endogenous_y is not None:
+            # ENDOGENOUS is a response declaration as well as a censoring
+            # declaration.  In the legacy spelling its response may therefore
+            # be the sole source of the modeled variable, with predictors in a
+            # following VAR statement.
+            y = endogenous_y
+        else:
+            raise CodegenError(
+                "PROC TOBIT requires MODEL response = predictors, legacy "
+                "OUTCOME response with VAR predictors, or ENDOGENOUS "
+                "response ~ CENSORED(...) with VAR predictors"
+            )
+
+        if endogenous_y is not None and endogenous_y != y:
+            raise CodegenError(
+                "PROC TOBIT: ENDOGENOUS response "
+                f"{endogenous_y!r} does not match the modeled response {y!r}"
+            )
+        if model_y is None:
+            xs = [name for name, _descending in (var_clause or [])]
+
+        if not xs:
+            # An intercept-only model is mathematically meaningful, but is
+            # rarely what a caller intended and is especially fragile for a
+            # censored likelihood.  Keep it explicit and useful rather than
+            # silently treating an empty RHS as a typo.
+            raise CodegenError(
+                "PROC TOBIT: MODEL/legacy VAR syntax must name at least one "
+                "predictor"
+            )
+        if len(set(xs)) != len(xs):
+            raise CodegenError("PROC TOBIT: predictor names must be unique")
         if spec["lower_var"] is not None and spec["censor_var"] is not None:
             raise CodegenError(
                 "PROC TOBIT: the endpoint MODEL form cannot also use a "
@@ -4370,6 +4406,10 @@ class CodeGen:
             raise CodegenError(
                 "PROC TOBIT: the endpoint MODEL form cannot also use fixed "
                 "LOWER/UPPER bounds"
+            )
+        if spec["lower_var"] is not None and spec["side_seen"]:
+            raise CodegenError(
+                "PROC TOBIT: SIDE= is not valid with the endpoint MODEL form"
             )
 
         # No boundary means an uncensored normal regression.  Do not invent
@@ -4383,6 +4423,10 @@ class CodeGen:
             raise CodegenError(
                 "PROC TOBIT: a censoring value was supplied without a censoring "
                 "status variable"
+            )
+        if spec["censor_var"] is None and spec["side_seen"]:
+            raise CodegenError(
+                "PROC TOBIT: SIDE= is only valid with a censoring status variable"
             )
         if spec["censor_var"] is not None:
             # Status-variable censoring uses the observed response as the
@@ -4475,6 +4519,11 @@ class CodeGen:
                     "MODEL (lower_endpoint, response) = ...;"
                 )
             lower_var, y = (part.lower() for part in endpoints)
+            if lower_var == y:
+                raise CodegenError(
+                    "PROC TOBIT: the lower endpoint and response variables "
+                    "must be different"
+                )
         else:
             status_match = re.fullmatch(
                 r"([A-Za-z_]\w*)\s*\*\s*([A-Za-z_]\w*)\s*\(\s*([^)]*)\s*\)",
@@ -4482,7 +4531,7 @@ class CodeGen:
             )
             if status_match:
                 y, status_var, value_text = status_match.groups()
-                status_var = status_var.lower()
+                y, status_var = y.lower(), status_var.lower()
                 status_value = CodeGen._parse_tobit_constant(
                     value_text, "censoring value"
                 )
@@ -4578,6 +4627,46 @@ class CodeGen:
         spec[key] = number
         spec["bound_seen"] = True
 
+    @staticmethod
+    def _set_tobit_censor_var(spec: dict, value):
+        if not re.fullmatch(r"[A-Za-z_]\w*", str(value)):
+            raise CodegenError(
+                "PROC TOBIT: censoring status variable must be a plain "
+                f"identifier; got {value!r}"
+            )
+        name = str(value).lower()
+        if spec["censor_var"] is not None and spec["censor_var"] != name:
+            raise CodegenError(
+                "PROC TOBIT: conflicting censoring status variables "
+                f"{spec['censor_var']!r} and {name!r}"
+            )
+        spec["censor_var"] = name
+
+    @staticmethod
+    def _set_tobit_censor_value(spec: dict, value):
+        number = CodeGen._parse_tobit_constant(value, "censoring value")
+        if (spec["censor_value"] is not None
+                and spec["censor_value"] != number):
+            raise CodegenError(
+                "PROC TOBIT: conflicting censoring values "
+                f"{spec['censor_value']:g} and {number:g} were specified"
+            )
+        spec["censor_value"] = number
+
+    @staticmethod
+    def _set_tobit_censor_side(spec: dict, value):
+        side = str(value).lower()
+        if side not in {"left", "right"}:
+            raise CodegenError(
+                f"PROC TOBIT: censoring side must be LEFT or RIGHT; got {value!r}"
+            )
+        if spec["side_seen"] and spec["censor_side"] != side:
+            raise CodegenError(
+                "PROC TOBIT: conflicting LEFT and RIGHT censoring sides were specified"
+            )
+        spec["censor_side"] = side
+        spec["side_seen"] = True
+
     @classmethod
     def _apply_tobit_options(cls, spec: dict, text: str, context: str):
         options = cls._parse_tobit_key_values(text, context)
@@ -4599,35 +4688,15 @@ class CodeGen:
                 # ``CENSOR=0`` is a compact left-cutoff spelling; an
                 # identifier instead names a status variable.
                 if re.fullmatch(r"[A-Za-z_]\w*", value):
-                    if spec["censor_var"] is not None and spec["censor_var"] != value.lower():
-                        raise CodegenError(
-                            "PROC TOBIT: conflicting censoring status variables"
-                        )
-                    spec["censor_var"] = value.lower()
+                    cls._set_tobit_censor_var(spec, value)
                 else:
                     cls._set_tobit_bound(spec, "lower", value)
             elif key in {"censorvar", "status", "statusvar"}:
-                if not re.fullmatch(r"[A-Za-z_]\w*", value):
-                    raise CodegenError(
-                        f"PROC TOBIT: {key.upper()} must name a censoring "
-                        f"status variable; got {value!r}"
-                    )
-                if spec["censor_var"] is not None and spec["censor_var"] != value.lower():
-                    raise CodegenError(
-                        "PROC TOBIT: conflicting censoring status variables"
-                    )
-                spec["censor_var"] = value.lower()
+                cls._set_tobit_censor_var(spec, value)
             elif key in {"value", "censored_value", "censor_value"}:
-                spec["censor_value"] = cls._parse_tobit_constant(
-                    value, "censoring value"
-                )
+                cls._set_tobit_censor_value(spec, value)
             elif key in {"side", "direction"}:
-                side = value.lower()
-                if side not in {"left", "right"}:
-                    raise CodegenError(
-                        f"PROC TOBIT: censoring side must be LEFT or RIGHT; got {value!r}"
-                    )
-                spec["censor_side"] = side
+                cls._set_tobit_censor_side(spec, value)
             elif key in {"converge", "maxiter"}:
                 try:
                     numeric_value = float(value)
@@ -4655,10 +4724,8 @@ class CodeGen:
         text = (raw or "").strip().rstrip(";").strip()
         text = re.sub(r"(?i)^(?:censor|censored)\b", "", text).strip()
         if not text:
-            # Bare CENSOR; is a useful, explicit spelling of the default
-            # left-at-zero model.
-            spec["lower_bound"] = 0.0
-            spec["bound_seen"] = True
+            # Bare CENSOR/CENSORED is the explicit default left-at-zero model.
+            cls._set_tobit_bound(spec, "lower", "0")
             return
 
         # CENSOR(0) is accepted as a compact fixed-left-bound spelling.
@@ -4683,23 +4750,21 @@ class CodeGen:
         }
         if status and (status.group(2) is not None
                        or status.group(1).lower() not in reserved):
-            name = status.group(1).lower()
+            cls._set_tobit_censor_var(spec, status.group(1))
             value_text = status.group(2)
-            spec["censor_var"] = name
             if value_text is not None:
-                spec["censor_value"] = cls._parse_tobit_constant(
-                    value_text, "censoring value"
-                )
-            else:
+                cls._set_tobit_censor_value(spec, value_text)
+            elif spec["censor_value"] is None:
                 spec["censor_value"] = 1.0
-            text = status.group(3).strip()
-            if text:
-                cls._apply_tobit_options(spec, text, "CENSOR")
+            trailing = status.group(3).strip()
+            if trailing:
+                cls._apply_tobit_options(spec, trailing, "CENSOR")
             return
 
         if "=" not in text and re.fullmatch(r"[A-Za-z_]\w*", text):
-            spec["censor_var"] = text.lower()
-            spec["censor_value"] = 1.0
+            cls._set_tobit_censor_var(spec, text)
+            if spec["censor_value"] is None:
+                spec["censor_value"] = 1.0
             return
         cls._apply_tobit_options(spec, text, "CENSOR")
 
@@ -4707,18 +4772,31 @@ class CodeGen:
     def _parse_tobit_endogenous_clause(cls, raw: str, spec: dict):
         text = (raw or "").strip().rstrip(";").strip()
         match = re.fullmatch(
-            r"(?is).*?\s*~\s*censored(?:\s*\((.*)\))?", text
+            r"(?is)\s*([A-Za-z_]\w*)\s*~\s*censored"
+            r"(?:\s*\((.*)\))?\s*",
+            text,
         )
         if not match:
             raise CodegenError(
-                f"PROC TOBIT: could not parse ENDOGENOUS/CENSORED statement: {raw!r}"
+                "PROC TOBIT ENDOGENOUS syntax requires exactly "
+                f"ENDOGENOUS response ~ CENSORED(...); got {raw!r}"
             )
-        cls._apply_tobit_options(spec, match.group(1) or "", "ENDOGENOUS")
+        response, options = match.group(1).lower(), match.group(2)
+        cls._apply_tobit_options(spec, options or "", "ENDOGENOUS")
+        if spec["censor_var"] is not None:
+            raise CodegenError(
+                "PROC TOBIT: ENDOGENOUS ... ~ CENSORED accepts fixed numeric "
+                "bounds, not a status variable"
+            )
+        if spec["side_seen"]:
+            raise CodegenError(
+                "PROC TOBIT: SIDE= is only valid with a censoring status variable"
+            )
         if not spec["bound_seen"]:
             # CENSORED without an explicit bound is the classic left-censored
             # model; make that implicit default visible to the caller.
-            spec["lower_bound"] = 0.0
-            spec["bound_seen"] = True
+            cls._set_tobit_bound(spec, "lower", "0")
+        return response
 
     @staticmethod
     def _tobit_output_stats(output_clause: dict) -> dict:
@@ -4733,8 +4811,10 @@ class CodeGen:
             if key not in allowed:
                 raise CodegenError(
                     f"PROC TOBIT: unsupported OUTPUT statistic {statkw.upper()!r}; "
-                    "supported statistics are P/PREDICTED/XBETA/MEAN/EXPECTED/"
-                    "RESIDUAL/PROB/CENSORED/LOWER/UPPER/SCALE"
+                    "supported statistics are P/PRED/PREDICTED, "
+                    "XBETA/ETA, MEAN/EXPECTED, RESIDUAL/R, "
+                    "PROB/PROBABILITY, CENSORED/CENSOR, LOWER, UPPER, "
+                    "SCALE/SIGMA"
                 )
             if not isinstance(names, list):
                 names = [names]

@@ -330,31 +330,67 @@ statement; only the default normal/probit link is supported — real SAS
 PROBIT's `LINK=` option (`LOGISTIC`, `CLOGLOG` and its variants) is not
 implemented, so a probit model is always fit regardless of any `LINK=`
 given), `TOBIT` (normal-latent censored regression via a deterministic
-SciPy maximum-likelihood fit — the supported core is
-`PROC TOBIT DATA=...;` plus a plain numeric `MODEL y = x1 x2 ...;`
-statement). With no `LOWER=`/`UPPER=` bound, every complete row is
-uncensored and the fit is ordinary maximum-likelihood normal regression.
-`MODEL y = x1 x2 / LOWER=bound;`, `UPPER=bound`, or both may be used
-(the same finite constants are also accepted as PROC options); responses
-at/beyond a lower or upper limit contribute the corresponding one-sided
-censored-normal probability, responses strictly inside the limits are
-uncensored, and both limits together support left-, right-, and two-sided
-censoring. `CONVERGE=` and `MAXITER=` control the deterministic optimizer.
-The report includes coefficient estimates, observed-information standard
-errors, Wald z/p-values, the latent `Scale`, observation/censoring counts,
-and the log likelihood. `OUTPUT OUT=ds P=fit
-RESIDUAL=resid` writes the complete-case rows in input order; `P=` is the
-latent linear predictor `X*beta` (including for censored rows) and
-`RESIDUAL=` is observed `y - P`, matching the regression PROCs. Rows with
-missing response or predictor values are dropped SAS-style; nonnumeric
-model values are rejected instead of being silently coerced to missing.
-The implementation additionally accepts a small status/endpoint spelling
-(`MODEL y*status(value) = ...` and `MODEL (lower, y) = ...`) and common
-`CENSOR`/`CENSORED`/`ENDOGENOUS` forms, but these are extensions rather
-than required for the core subset. Scope cuts: no `CLASS`/`STRATA`/`WEIGHT`,
-no alternative distribution or `LINK=` forms, no interactions/transformations,
-and no model-selection/`NOINT` options; unsupported statements/options
-raise a clear compile error rather than being silently ignored), `GEE`
+SciPy maximum-likelihood fit; the supported forms are summarized below).
+`PROC TOBIT DATA=...;` requires a numeric response and at least
+one plain numeric predictor. With no censoring declaration,
+`MODEL y = x1 x2 ...;` is ordinary maximum-likelihood normal regression and
+negative responses remain ordinary observations. Fixed finite bounds can be
+written as `MODEL y = x1 x2 ... / LOWER=bound;`, `UPPER=bound`, or both
+(the same values are accepted as PROC-level `LOWER=`/`UPPER=` options);
+responses at or beyond a limit are treated as one-sided censored using the
+configured limit as the likelihood bound, while responses strictly inside
+are uncensored. `D=NORMAL`, `CONVERGE=`, and `MAXITER=` are the only
+model/optimizer controls retained.
+
+The response can also carry an explicit status variable:
+`MODEL y*status(value) = x1 x2 ... / SIDE=RIGHT|LEFT;` (the default side is
+`RIGHT`). Values equal to `value` are right- or left-censored according to
+`SIDE=`; the status value is compared numerically for equality, must contain
+both censored and uncensored rows, and missing status rows are dropped. The
+compact legacy statement forms are also retained:
+`CENSOR;`/`CENSORED;` (equivalent to a left bound of zero),
+`CENSOR(0);` (a compact lower bound),
+`CENSOR(lower=... upper=...);` or `CENSORED(lb=... ub=...);`, and
+`CENSOR status(value) SIDE=...;` (or the equivalent
+`CENSOR(censor=status value=value side=...);`; `CENSORED` is accepted as a
+synonym). A bare status name defaults to censoring value 1. The old
+`OUTCOME response; VAR x1 x2 ...;` spelling supplies the response and
+predictor list and may be combined with these censoring statements.
+
+`MODEL (lower_endpoint, response) = x1 x2 ... / D=NORMAL;` is the
+interval/endpoint form. A missing lower endpoint is retained as a
+left-censored row at the observed response; `lower_endpoint = response` is
+an exact observation; and a lower endpoint below the response is an
+interval-censored row with likelihood `Phi((y-mu)/sigma) -
+Phi((lower-mu)/sigma)`. A lower endpoint above the response is rejected.
+`ENDOGENOUS response ~ CENSORED(lb=... [ub=...]);` is also supported as a
+fixed-bound declaration: its response is extracted and must agree with a
+`MODEL`/`OUTCOME` response when one is present; with `VAR` alone it supplies
+the response. Bare `CENSORED` in that statement defaults to lower bound
+zero. Status variables, `SIDE=`, and `ENDOGENOUS` are not silently mixed with
+fixed bounds, and conflicting/ambiguous declarations raise compile errors.
+
+`OUTPUT OUT=ds` writes the complete rows in input order. `P=` (also
+`PRED=`, `XBETA=`, and `ETA=`) is the unadjusted latent linear predictor
+`X*beta`, matching the other regression PROCs in this compiler.
+`PREDICTED=` is the censoring-adjusted median/display prediction and is
+clipped to an active lower/upper support, so the two values intentionally
+differ when a bound is active. `MEAN=`/`EXPECTED=` is the
+probability-weighted expected observed response under the fitted censoring
+mechanism, `PROB=`/`PROBABILITY=` is the corresponding observation or
+interval probability, and `CENSORED=`/`CENSOR=` uses 0 (exact), 1 (right),
+2 (left), and 3 (interval). `LOWER=`/`UPPER=` report effective censoring
+endpoints, `SCALE=`/`SIGMA=` report the latent scale, and `RESIDUAL=`/`R=`
+is observed `y - P`. Rows missing the response, a predictor, or (for status
+forms) the status are dropped row-wise without reordering; a missing lower
+endpoint is not dropped. Numeric model variables are checked before coercion,
+and invalid bounds, endpoint ordering, non-finite values, rank deficiency,
+and degenerate/all-censored samples produce clear runtime or compile errors.
+Scope cuts are no `CLASS`/`STRATA`/`WEIGHT`, no alternative distributions or
+`LINK=`, no interactions/transformations, no intercept-only or `NOINT` model,
+and no variable-valued `LOWER=`/`UPPER=` options (the separate endpoint
+variable form is supported); unsupported statements/options are rejected
+rather than ignored), `GEE`
 (repeated-measures generalized estimating equations via statsmodels `GEE` —
 the focused core requires both a plain numeric `MODEL response = x1 x2 ...;`
 and an explicit cluster identity in standard SAS form:
