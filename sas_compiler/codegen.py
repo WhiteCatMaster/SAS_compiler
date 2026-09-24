@@ -278,14 +278,23 @@ class CodeGen:
                 proc_data = step.options.get("data")
                 label = f"PROC {step.name.upper()}"
                 if isinstance(proc_data, str):
-                    label += f" DATA={proc_data}"
+                    # SAS spells a WORK data set as WORK.NAME in the LOG even
+                    # when the source omitted the library qualifier.  Keep
+                    # external library references readable without pretending
+                    # they are WORK datasets.
+                    raw_data = proc_data.strip()
+                    if "." in raw_data and not raw_data.lower().startswith("work."):
+                        display_data = raw_data.upper()
+                    else:
+                        display_data = "WORK." + normalize_dsname(raw_data).upper()
+                    label += f" DATA={display_data}"
                 runnable_steps.append((fname, "PROC", label, ()))
             elif isinstance(step, A.LibnameStmt):
                 fname = self.gen_libname_step(step)
                 runnable_steps.append((fname, "LIBNAME", f"LIBNAME {step.libref}", ()))
             elif isinstance(step, A.TitleStmt):
                 fname = self.gen_title_step(step)
-                runnable_steps.append((fname, "TITLE", f"{step.kind.upper()}{step.number}", ()))
+                runnable_steps.append((fname, "TITLE", f"TITLE {step.number}", ()))
             elif isinstance(step, A.OdsStmt):
                 fname = self.gen_ods_step(step)
                 runnable_steps.append((fname, "ODS", f"ODS {step.destination.upper()}", ()))
