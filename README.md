@@ -315,7 +315,32 @@ giving the fitted probability Phi(X @ beta). Scope cuts: no `CLASS`
 statement; only the default normal/probit link is supported — real SAS
 PROBIT's `LINK=` option (`LOGISTIC`, `CLOGLOG` and its variants) is not
 implemented, so a probit model is always fit regardless of any `LINK=`
-given), `SURVEYLOGISTIC`
+given), `TOBIT` (normal-latent censored regression via a deterministic
+SciPy maximum-likelihood fit — the supported core is
+`PROC TOBIT DATA=...;` plus a plain numeric `MODEL y = x1 x2 ...;`
+statement). With no `LOWER=`/`UPPER=` bound, every complete row is
+uncensored and the fit is ordinary maximum-likelihood normal regression.
+`MODEL y = x1 x2 / LOWER=bound;`, `UPPER=bound`, or both may be used
+(the same finite constants are also accepted as PROC options); responses
+at/beyond a lower or upper limit contribute the corresponding one-sided
+censored-normal probability, responses strictly inside the limits are
+uncensored, and both limits together support left-, right-, and two-sided
+censoring. `CONVERGE=` and `MAXITER=` control the deterministic optimizer.
+The report includes coefficient estimates, observed-information standard
+errors, Wald z/p-values, the latent `Scale`, observation/censoring counts,
+and the log likelihood. `OUTPUT OUT=ds P=fit
+RESIDUAL=resid` writes the complete-case rows in input order; `P=` is the
+latent linear predictor `X*beta` (including for censored rows) and
+`RESIDUAL=` is observed `y - P`, matching the regression PROCs. Rows with
+missing response or predictor values are dropped SAS-style; nonnumeric
+model values are rejected instead of being silently coerced to missing.
+The implementation additionally accepts a small status/endpoint spelling
+(`MODEL y*status(value) = ...` and `MODEL (lower, y) = ...`) and common
+`CENSOR`/`CENSORED`/`ENDOGENOUS` forms, but these are extensions rather
+than required for the core subset. Scope cuts: no `CLASS`/`STRATA`/`WEIGHT`,
+no alternative distribution or `LINK=` forms, no interactions/transformations,
+and no model-selection/`NOINT` options; unsupported statements/options
+raise a clear compile error rather than being silently ignored), `SURVEYLOGISTIC`
 (survey-weighted binary logistic regression -- same `MODEL y = x1 x2
 ...;` parsing as `LOGISTIC`/`REG` (plain numeric predictors, no
 `CLASS` support) plus an optional `WEIGHT wtvar;` statement; fit via
@@ -1352,7 +1377,7 @@ like `SGPLOT`, not a data table) — `ANOM` is chart-/print-only, like
 `TTEST`/`ANOVA`/`CLUSTER`).
 `MODEL y = x1 x2
 ...;` is the shared syntax for `REG`, `LOGISTIC`, `GLM`, `ANOVA`,
-`GENMOD`, `ROBUSTREG`, `QUANTREG`, `COUNTREG`, `MIXED`, `PLS`,
+`GENMOD`, `ROBUSTREG`, `QUANTREG`, `COUNTREG`, `TOBIT`, `MIXED`, `PLS`,
 `GLMSELECT`, `RSREG`, `HPSPLIT`, `HPNEURAL`, and `LOESS` (scoped to a
 single predictor for `LOESS` only; `NLIN`
 uses its own `MODEL y = <expr>;` shape, described above, not this shared
@@ -1597,7 +1622,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   time).
 - PROC steps beyond `PRINT`/`CONTENTS`/`CATALOG`/`SORT`/`MEANS`/`SUMMARY`/`FREQ`/`APPEND`/
   `FORMAT`/`TRANSPOSE`/`IMPORT`/`EXPORT`/`DATASETS`/`UNIVARIATE`/`RANK`/
-  `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`SURVEYLOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/
+  `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`TOBIT`/`SURVEYLOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`NPVAR`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`SURVEYREG`/`ARIMA`/`LIFETEST`/`PHREG`/
   `DISCRIM`/`STEPDISC`/`MIXED`/`TIMESERIES`/`EXPAND`/`ESM`/`PLS`/`NLIN`/`CANCORR`/

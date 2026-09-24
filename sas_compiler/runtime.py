@@ -3251,6 +3251,621 @@ def proc_probit_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None =
     return result
 
 
+def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
+                   lower_bound: float | None = None,
+                   upper_bound: float | None = None,
+                   censor_var: str | None = None,
+                   censor_value: float | None = 1.0,
+                   censor_side: str = "right",
+                   lower_var: str | None = None,
+                   converge: float = 1e-7,
+                   maxiter: int = 1000,
+                   out_stats: dict | None = None):
+    """Fit the focused normal-latent Tobit/censored-regression model.
+
+    The model is ``y* = X beta + epsilon`` with ``epsilon ~ N(0, sigma^2)``.
+    An exact observation contributes the normal density.  A lower-censored
+    observation at ``L`` contributes ``Phi((L-mu)/sigma)``; an upper-
+    censored observation at ``U`` contributes ``1-Phi((U-mu)/sigma)``.  If
+    both finite bounds are supplied, observations strictly between them are
+    interval-censored and contribute the corresponding normal probability.
+
+    The canonical compiler syntax (``MODEL y = x1 x2;`` with no explicit
+    bound) is an uncensored normal regression.  ``lower_bound``/``upper_bound``
+    can set fixed bounds, ``censor_var`` supplies a numeric status column whose
+    value ``censor_value`` marks a right- (or, with ``censor_side='left'``,
+    left-) censored observation, and ``lower_var`` supports the endpoint
+    form ``MODEL (lower, y) = ...`` where a missing lower endpoint means
+    left censoring.  Missing y/predictor/status values are dropped row-wise;
+    a missing ``lower_var`` is retained because it is meaningful censoring
+    information.
+
+    MLE estimation is a small self-contained SciPy optimizer rather than a
+    black-box discrete regression estimator: it uses analytic likelihood
+    gradients, an OLS-based start, and a numerical observed-information
+    inverse for approximate coefficient standard errors.  The report is
+    deliberately compact but includes the parameter table, log likelihood,
+    observation/censoring counts, and the estimated latent scale.
+
+    Scope cuts: normal errors with a homoskedastic scale only; no
+    CLASS/STRATA/weights, variable censoring bounds, alternative
+    distributions, or explicit NOINT model option.  The public subset is
+    documented in README.md and validated by ``_gen_proc_tobit``.
+    """
+    from scipy.optimize import minimize
+    from scipy.special import log_ndtr, ndtr
+    from scipy.stats import norm
+
+    try:
+        converge = float(converge)
+        raw_maxiter = float(maxiter)
+        maxiter = int(raw_maxiter)
+    except (TypeError, ValueError, OverflowError):
+        raise RuntimeError("PROC TOBIT: convergence controls must be numeric") from None
+    if not np.isfinite(converge) or converge <= 0:
+        raise RuntimeError("PROC TOBIT: CONVERGE= must be a positive finite number")
+    if raw_maxiter != maxiter or maxiter <= 0:
+        raise RuntimeError("PROC TOBIT: MAXITER= must be a positive integer")
+
+    if not isinstance(df, pd.DataFrame):
+        raise RuntimeError("PROC TOBIT: input must be a pandas DataFrame")
+    xs = [str(name).lower() for name in (xs or [])]
+    if not xs:
+        raise RuntimeError("PROC TOBIT: at least one predictor is required")
+    if not y:
+        raise RuntimeError("PROC TOBIT: a response variable is required")
+    censor_side = str(censor_side).lower()
+    if censor_side not in {"left", "right"}:
+        raise RuntimeError(
+            f"PROC TOBIT: censoring side must be LEFT or RIGHT; got {censor_side!r}"
+        )
+
+    # Validate references before indexing so a typo gets a useful message,
+    # rather than pandas' generic KeyError.
+    required = [y] + xs
+    if censor_var:
+        required.append(censor_var)
+    if lower_var:
+        required.append(lower_var)
+    missing = [name for name in dict.fromkeys(required) if name not in df.columns]
+    if missing:
+        raise RuntimeError(
+            "PROC TOBIT: variable(s) not found in input data: "
+            + ", ".join(repr(name) for name in missing)
+        )
+
+    # SAS's numeric MODEL variables must really be numeric.  Coercing an
+    # arbitrary character column with errors='coerce' would silently turn a
+    # bad value into a missing observation, which is especially dangerous for
+    # a censoring bound.  Reject non-numeric dtypes up front, then distinguish
+    # genuine SAS missing values (NaN/NA) from non-finite numeric values.
+    work = df[list(dict.fromkeys(required))].copy()
+    for name in work.columns:
+        if not pd.api.types.is_numeric_dtype(work[name]):
+            raise RuntimeError(
+                f"PROC TOBIT: variable {name!r} must be numeric; character "
+                "values are not valid MODEL, bound, or censoring variables"
+            )
+        converted = pd.to_numeric(work[name], errors="coerce")
+        invalid_finite = converted.notna() & ~np.isfinite(converted.to_numpy(dtype=float))
+        if np.any(invalid_finite.to_numpy()):
+            raise RuntimeError(
+                f"PROC TOBIT: variable {name!r} contains a non-finite numeric value"
+            )
+        work[name] = converted
+
+    complete_cols = [y] + xs + ([censor_var] if censor_var else [])
+    complete_mask = work[complete_cols].notna().all(axis=1)
+    # lower_var is deliberately absent from complete_cols: a missing lower
+    # endpoint is meaningful left-censoring information in the endpoint form.
+    if lower_var:
+        lower_nonmissing = work[lower_var].notna()
+        if np.any(np.isinf(work.loc[lower_nonmissing, lower_var].to_numpy(dtype=float))):
+            raise RuntimeError(
+                f"PROC TOBIT: lower endpoint variable {lower_var!r} contains "
+                "a non-finite value"
+            )
+    sub = work.loc[complete_mask].copy()
+    if sub.empty:
+        raise RuntimeError(
+            "PROC TOBIT: no complete observations remain after dropping "
+            f"missing values in {', '.join(complete_cols)}"
+        )
+
+    n = len(sub)
+    p = len(xs) + 1  # intercept plus predictors
+    # The normal model estimates an intercept, every predictor coefficient,
+    # and a scale.  Require at least one residual degree of freedom so the
+    # reported uncertainty is not a pseudo-precision from an exactly
+    # saturated fit.
+    if n <= p + 1:
+        raise RuntimeError(
+            f"PROC TOBIT: too few complete observations ({n}) to fit a model "
+            f"with {len(xs)} predictor(s), an intercept, and a scale"
+        )
+
+    y_values = sub[y].to_numpy(dtype=float)
+    x_values = sub[xs].to_numpy(dtype=float)
+    X_original = np.column_stack((np.ones(n, dtype=float), x_values))
+    if np.linalg.matrix_rank(X_original) < p:
+        raise RuntimeError(
+            "PROC TOBIT: the design matrix is rank deficient; predictors must "
+            "not be constant or perfectly collinear"
+        )
+    # Optimize on centered/scaled predictors.  The transformation is undone
+    # before printing/OUTPUT so callers see coefficients on the original SAS
+    # variable scale, while large or differently scaled predictors do not make
+    # the likelihood line search ill-conditioned.
+    if p > 1:
+        x_center = X_original[:, 1:].mean(axis=0)
+        x_scale = X_original[:, 1:].std(axis=0)
+        x_scale = np.where(x_scale > 1e-12, x_scale, 1.0)
+        X = np.column_stack((np.ones(n, dtype=float),
+                             (X_original[:, 1:] - x_center) / x_scale))
+        transform = np.eye(p, dtype=float)
+        transform[0, 1:] = -x_center / x_scale
+        transform[1:, 1:] = np.diag(1.0 / x_scale)
+    else:
+        X = X_original.copy()
+        transform = np.eye(1, dtype=float)
+
+    # Build one common representation for all supported censoring forms.
+    # kind: 0 exact, 1 left, 2 right, 3 interval.
+    kind = np.zeros(n, dtype=np.int8)
+    lower = np.full(n, -np.inf, dtype=float)
+    upper = np.full(n, np.inf, dtype=float)
+    if censor_var is not None:
+        status = sub[censor_var].to_numpy(dtype=float)
+        try:
+            censor_value_num = float(censor_value)
+        except (TypeError, ValueError, OverflowError):
+            raise RuntimeError(
+                f"PROC TOBIT: censoring value must be finite; got {censor_value!r}"
+            ) from None
+        if not np.isfinite(censor_value_num):
+            raise RuntimeError("PROC TOBIT: censoring value must be finite")
+        censored = np.isclose(status, censor_value_num, rtol=0.0, atol=1e-12)
+        if not censored.any() or censored.all():
+            raise RuntimeError(
+                "PROC TOBIT: the censoring status variable must contain both "
+                "censored and uncensored observations"
+            )
+        if censor_side == "left":
+            lower[censored] = y_values[censored]
+            kind[censored] = 1
+        else:
+            upper[censored] = y_values[censored]
+            kind[censored] = 2
+    elif lower_var is not None:
+        lower_values = sub[lower_var].to_numpy(dtype=float)
+        if np.isinf(lower_values).any():
+            raise RuntimeError(
+                f"PROC TOBIT: lower endpoint variable {lower_var!r} contains "
+                "non-finite values"
+            )
+        is_left = np.isnan(lower_values)
+        kind[is_left] = 1
+        lower[is_left] = y_values[is_left]
+        observed_endpoint = ~is_left
+        if observed_endpoint.any():
+            gap = y_values[observed_endpoint] - lower_values[observed_endpoint]
+            if np.any(gap < -1e-12):
+                raise RuntimeError(
+                    f"PROC TOBIT: lower endpoint {lower_var!r} must not exceed "
+                    "the observed response"
+                )
+            is_interval = gap > 1e-12
+            interval_positions = np.flatnonzero(observed_endpoint)[is_interval]
+            kind[interval_positions] = 3
+            lower[interval_positions] = lower_values[interval_positions]
+            upper[interval_positions] = y_values[interval_positions]
+    else:
+        if lower_bound is not None:
+            try:
+                lower_value = float(lower_bound)
+            except (TypeError, ValueError):
+                raise RuntimeError(
+                    f"PROC TOBIT: invalid lower bound {lower_bound!r}"
+                ) from None
+            if not np.isfinite(lower_value):
+                raise RuntimeError("PROC TOBIT: lower bound must be finite")
+            lower[:] = lower_value
+        if upper_bound is not None:
+            try:
+                upper_value = float(upper_bound)
+            except (TypeError, ValueError):
+                raise RuntimeError(
+                    f"PROC TOBIT: invalid upper bound {upper_bound!r}"
+                ) from None
+            if not np.isfinite(upper_value):
+                raise RuntimeError("PROC TOBIT: upper bound must be finite")
+            upper[:] = upper_value
+        if np.isfinite(lower[0]) and np.isfinite(upper[0]) and lower[0] >= upper[0]:
+            raise RuntimeError(
+                f"PROC TOBIT: lower bound {lower[0]} must be less than upper "
+                f"bound {upper[0]}"
+            )
+        # A fixed lower/upper threshold is treated as a one-sided censoring
+        # limit: observations at or beyond the limit carry only the censored
+        # event (the observed value is the recorded bound), while observations
+        # strictly inside are uncensored.  This is the practical convention
+        # used by SAS-style floor/ceiling data and also makes lower/upper
+        # bounds robust to a data set containing values recorded on the wrong
+        # side of a rounded limit.
+        tol = 1e-10
+        if np.isfinite(lower[0]):
+            kind[y_values <= lower[0] + tol] = 1
+        if np.isfinite(upper[0]):
+            kind[y_values >= upper[0] - tol] = 2
+
+    if not np.any(kind == 0) and not np.any(kind == 3):
+        raise RuntimeError(
+            "PROC TOBIT: all observations are censored; there are no exact "
+            "responses to identify the latent regression"
+        )
+
+    exact = kind == 0
+    # OLS on exact rows is a useful start, but fall back to all rows for an
+    # interval-censored sample with too few exact observations.
+    try:
+        if int(exact.sum()) >= p:
+            beta0 = np.linalg.lstsq(X[exact], y_values[exact], rcond=None)[0]
+        else:
+            beta0 = np.linalg.lstsq(X, y_values, rcond=None)[0]
+    except np.linalg.LinAlgError as exc:
+        raise RuntimeError(f"PROC TOBIT: could not construct starting values: {exc}") from exc
+    residual0 = y_values - X @ beta0
+    scale0 = float(np.std(residual0, ddof=1)) if n > 1 else 0.0
+    if not np.isfinite(scale0) or scale0 < 1e-8:
+        scale0 = max(float(np.std(y_values, ddof=1)) if n > 1 else 0.0, 1.0) * 0.1
+    scale0 = max(scale0, 1e-6)
+    theta0 = np.r_[beta0, np.log(scale0)]
+
+    def _loglik_terms(theta):
+        beta = theta[:p]
+        log_sigma = float(theta[p])
+        if not np.isfinite(log_sigma):
+            return None, None, None
+        sigma = float(np.exp(log_sigma))
+        if not np.isfinite(sigma) or sigma <= 0.0:
+            return None, None, None
+        mu = X @ beta
+        ll = np.empty(n, dtype=float)
+        grad_beta = np.zeros((n, p), dtype=float)
+        grad_log_sigma = np.zeros(n, dtype=float)
+
+        exact = kind == 0
+        if np.any(exact):
+            z = np.clip((y_values[exact] - mu[exact]) / sigma, -1e6, 1e6)
+            ll[exact] = -0.5 * z * z - np.log(sigma) - 0.5 * np.log(2.0 * np.pi)
+            grad_beta[exact] = (z / sigma)[:, None] * X[exact]
+            grad_log_sigma[exact] = z * z - 1.0
+
+        left = kind == 1
+        if np.any(left):
+            z = np.clip((lower[left] - mu[left]) / sigma, -1e6, 1e6)
+            log_cdf = log_ndtr(z)
+            # The inverse-Mills term can grow rapidly during a trial step;
+            # capping it keeps rejected optimizer points finite without
+            # affecting any sensible MLE neighborhood.
+            mills = np.exp(np.clip(
+                -0.5 * z * z - 0.5 * np.log(2.0 * np.pi) - log_cdf,
+                -50.0, 50.0,
+            ))
+            ll[left] = log_cdf
+            grad_beta[left] = (-mills / sigma)[:, None] * X[left]
+            grad_log_sigma[left] = -z * mills
+
+        right = kind == 2
+        if np.any(right):
+            z = np.clip((mu[right] - upper[right]) / sigma, -1e6, 1e6)
+            log_cdf = log_ndtr(z)
+            mills = np.exp(np.clip(
+                -0.5 * z * z - 0.5 * np.log(2.0 * np.pi) - log_cdf,
+                -50.0, 50.0,
+            ))
+            ll[right] = log_cdf
+            grad_beta[right] = (mills / sigma)[:, None] * X[right]
+            # z = (mu - upper) / sigma and z' wrt log(sigma) = -z.
+            grad_log_sigma[right] = -z * mills
+
+        interval = kind == 3
+        if np.any(interval):
+            zl = np.clip((lower[interval] - mu[interval]) / sigma, -1e6, 1e6)
+            zu = np.clip((upper[interval] - mu[interval]) / sigma, -1e6, 1e6)
+            log_cl = log_ndtr(zl)
+            log_cu = log_ndtr(zu)
+            # log(Phi(zu)-Phi(zl)), evaluated without subtracting two tiny
+            # probabilities in the far tails.
+            delta = np.minimum(log_cl - log_cu, -1e-12)
+            ll[interval] = log_cu + np.log(-np.expm1(delta))
+            phi_l = np.exp(-0.5 * zl * zl) / np.sqrt(2.0 * np.pi)
+            phi_u = np.exp(-0.5 * zu * zu) / np.sqrt(2.0 * np.pi)
+            mass = np.maximum(ndtr(zu) - ndtr(zl), 1e-300)
+            grad_beta[interval] = (
+                (phi_l - phi_u) / mass / sigma
+            )[:, None] * X[interval]
+            grad_log_sigma[interval] = (-zu * phi_u + zl * phi_l) / mass
+
+        if not np.all(np.isfinite(ll)) or not np.all(np.isfinite(grad_beta)) \
+                or not np.all(np.isfinite(grad_log_sigma)):
+            return None, None, None
+        return ll, grad_beta, grad_log_sigma
+
+    def _objective(theta):
+        ll, grad_beta, grad_log_sigma = _loglik_terms(theta)
+        if ll is None:
+            return 1e100, np.zeros_like(theta, dtype=float)
+        return -float(np.sum(ll)), -np.r_[grad_beta.sum(axis=0), grad_log_sigma.sum()]
+
+    # Use several deterministic optimization paths.  L-BFGS-B is efficient
+    # for well-behaved samples; a derivative-free pass is a useful escape
+    # from a poor censored likelihood line search; and a final BFGS polish
+    # supplies a reliable gradient-based convergence check.  No random
+    # restarts are used, so repeated compilation of the same DATA= produces
+    # the same estimates.
+    bounds = [(None, None)] * p + [(-15.0, 15.0)]
+    candidates = []
+
+    def _record(result):
+        if (result is not None and np.isfinite(getattr(result, "fun", np.inf))
+                and np.all(np.isfinite(getattr(result, "x", [])))
+                and result.fun < 1e90):
+            candidates.append(result)
+
+    try:
+        _record(minimize(
+            _objective,
+            theta0,
+            jac=True,
+            method="L-BFGS-B",
+            bounds=bounds,
+            options={
+                "maxiter": maxiter,
+                "ftol": 1e-12,
+                "gtol": min(converge, 1e-7),
+                "maxls": 50,
+            },
+        ))
+        first = candidates[0] if candidates else None
+        start = first.x if first is not None else theta0
+        _record(minimize(
+            _objective,
+            start,
+            jac=True,
+            method="BFGS",
+            options={"maxiter": maxiter, "gtol": min(converge, 1e-8)},
+        ))
+        _record(minimize(
+            lambda value: _objective(value)[0],
+            theta0,
+            method="Nelder-Mead",
+            options={
+                "maxiter": max(2000, 2 * maxiter),
+                "xatol": 1e-8,
+                "fatol": 1e-8,
+            },
+        ))
+    except Exception as exc:
+        raise RuntimeError(f"PROC TOBIT: maximum-likelihood fit failed: {exc}") from exc
+
+    if not candidates:
+        raise RuntimeError("PROC TOBIT: maximum-likelihood fit did not converge")
+
+    # Prefer the lowest finite objective, then polish it with BFGS.  A BFGS
+    # result can report precision loss even when its gradient is already at
+    # machine-noise scale, so acceptance is based on both the objective and
+    # the analytic gradient rather than SciPy's status string alone.
+    chosen = min(candidates, key=lambda result: float(result.fun))
+    try:
+        polished = minimize(
+            _objective,
+            chosen.x,
+            jac=True,
+            method="BFGS",
+            options={"maxiter": maxiter, "gtol": min(converge, 1e-8)},
+        )
+        if (np.isfinite(polished.fun)
+                and np.all(np.isfinite(polished.x))
+                and polished.fun <= float(chosen.fun) + 1e-8):
+            chosen = polished
+    except Exception:
+        pass
+
+    fit = chosen
+    all_exact = bool(np.all(kind == 0))
+    # If an explicit bound happens to classify every row as exact, the
+    # likelihood is just the ordinary normal regression.  A perfectly linear
+    # teaching dataset then has a boundary MLE at sigma=0; use the OLS
+    # estimate and a small positive scale floor instead of reporting a
+    # meaningless optimizer-bound failure.
+    if all_exact:
+        exact_beta = np.linalg.lstsq(X, y_values, rcond=None)[0]
+        exact_resid = y_values - X @ exact_beta
+        # The normal likelihood's scale estimate uses the MLE divisor n,
+        # unlike the sample-standard-deviation convention used for REG's
+        # descriptive residual summaries.
+        exact_scale = float(np.sqrt(np.mean(exact_resid ** 2))) if n else 0.0
+        if not np.isfinite(exact_scale) or exact_scale < 1e-6:
+            exact_scale = 1e-6
+        fit.x[:p] = exact_beta
+        fit.x[p] = np.log(exact_scale)
+        fit.fun = _objective(fit.x)[0]
+    gradient = np.asarray(_objective(fit.x)[1], dtype=float)
+    gradient_norm = float(np.max(np.abs(gradient))) if gradient.size else float("inf")
+    # The gradient is a sum over observations, so scale the absolute stopping
+    # threshold modestly with sample size.  This still catches a stuck line
+    # search while avoiding false failures caused solely by a large N.
+    gradient_limit = max(100.0 * converge, 1e-4) * max(1.0, math.sqrt(float(n)))
+    if (not all_exact and
+            (not np.isfinite(fit.fun) or not np.all(np.isfinite(fit.x))
+             or not np.isfinite(gradient_norm) or gradient_norm > gradient_limit)):
+        raise RuntimeError(
+            "PROC TOBIT: maximum-likelihood optimization did not converge "
+            f"(gradient={gradient_norm:.3g}, tolerance={gradient_limit:.3g})"
+        )
+
+    beta_standardized = fit.x[:p]
+    beta = transform @ beta_standardized
+    sigma = float(np.exp(fit.x[p]))
+    if not np.isfinite(sigma) or sigma <= 0.0 or not np.all(np.isfinite(beta)):
+        raise RuntimeError("PROC TOBIT: maximum-likelihood fit produced invalid estimates")
+    if (not all_exact
+            and (fit.x[p] <= -15.0 + 1e-7 or fit.x[p] >= 15.0 - 1e-7)):
+        raise RuntimeError(
+            "PROC TOBIT: maximum-likelihood scale estimate hit its numerical "
+            "bound; the response may be degenerate"
+        )
+
+    covariance = None
+    try:
+        from statsmodels.tools.numdiff import approx_hess
+
+        hessian = np.asarray(
+            approx_hess(fit.x, lambda value: _objective(value)[0]), dtype=float
+        )
+        hessian = (hessian + hessian.T) / 2.0
+        eigenvalues = np.linalg.eigvalsh(hessian)
+        if (not np.all(np.isfinite(hessian))
+                or np.any(eigenvalues <= max(1e-10, 1e-10 * max(1.0, np.max(np.abs(eigenvalues)))))):
+            raise ValueError("observed information is not positive definite")
+        covariance = np.linalg.inv(hessian)
+        covariance = transform @ covariance @ transform.T
+        standard_errors = np.sqrt(np.maximum(np.diag(covariance), 0.0))
+    except Exception:
+        standard_errors = np.full(p + 1, np.nan, dtype=float)
+    if not np.all(np.isfinite(standard_errors)):
+        standard_errors = np.full(p + 1, np.nan, dtype=float)
+    # The optimizer parameterizes sigma as exp(log_sigma).
+    if np.isfinite(standard_errors[p]):
+        standard_errors[p] *= sigma
+
+    parameter_names = ["Intercept"] + xs
+    z_values = np.full(p, np.nan, dtype=float)
+    p_values = np.full(p, np.nan, dtype=float)
+    ci_low = np.full(p, np.nan, dtype=float)
+    ci_high = np.full(p, np.nan, dtype=float)
+    z_critical = float(norm.ppf(0.975))
+    for i in range(p):
+        if np.isfinite(standard_errors[i]) and standard_errors[i] > 0.0:
+            z_values[i] = beta[i] / standard_errors[i]
+            p_values[i] = 2.0 * norm.sf(abs(z_values[i]))
+            ci_low[i] = beta[i] - z_critical * standard_errors[i]
+            ci_high[i] = beta[i] + z_critical * standard_errors[i]
+
+    print("The TOBIT Procedure")
+    print()
+    if censor_var is not None:
+        print(f"Censoring variable: {censor_var} (value {float(censor_value):g})")
+    elif lower_var is not None:
+        print(f"Censoring form: lower endpoint variable {lower_var}")
+    elif lower_bound is not None or upper_bound is not None:
+        left_text = "none" if lower_bound is None else f"{float(lower_bound):g}"
+        right_text = "none" if upper_bound is None else f"{float(upper_bound):g}"
+        print(f"Censoring bounds: lower={left_text}, upper={right_text}")
+    else:
+        print("Censoring type: none (uncensored normal regression)")
+    print(f"Number of Observations: {n}")
+    print(f"Uncensored observations: {int(np.sum(kind == 0))}")
+    print(f"Left-censored observations: {int(np.sum(kind == 1))}")
+    print(f"Right-censored observations: {int(np.sum(kind == 2))}")
+    if np.any(kind == 3):
+        print(f"Interval-censored observations: {int(np.sum(kind == 3))}")
+    print(f"Censored observations: {int(np.sum(kind != 0))}")
+    print()
+    print("Parameter Estimates")
+    print(
+        f"{'Parameter':<20}{'Estimate':>14}{'Std Error':>14}{'Wald z':>14}"
+        f"{'Pr > |z|':>14}{'Lower 95%':>14}{'Upper 95%':>14}"
+    )
+    for i, name in enumerate(parameter_names):
+        se_text = f"{standard_errors[i]:.6g}" if np.isfinite(standard_errors[i]) else "."
+        z_text = f"{z_values[i]:.6g}" if np.isfinite(z_values[i]) else "."
+        p_text = f"{p_values[i]:.6g}" if np.isfinite(p_values[i]) else "."
+        lo_text = f"{ci_low[i]:.6g}" if np.isfinite(ci_low[i]) else "."
+        hi_text = f"{ci_high[i]:.6g}" if np.isfinite(ci_high[i]) else "."
+        print(
+            f"{name:<20}{beta[i]:>14.6g}{se_text:>14}{z_text:>14}"
+            f"{p_text:>14}{lo_text:>14}{hi_text:>14}"
+        )
+    scale_se = standard_errors[p]
+    scale_se_text = f"{scale_se:.6g}" if np.isfinite(scale_se) else "."
+    print(f"{'Scale':<20}{sigma:>14.6g}{scale_se_text:>14}")
+    print()
+    print(f"Log Likelihood: {-float(fit.fun):.6f}")
+    print(f"AIC: {2.0 * (-float(fit.fun) + p + 1):.6f}")
+    message = str(getattr(fit, "message", "converged"))
+    iterations = getattr(fit, "nit", None)
+    iteration_text = f", iterations={iterations}" if iterations is not None else ""
+    print(f"Convergence: {message} (gradient={gradient_norm:.3g}{iteration_text})")
+    print()
+
+    if out_stats is None:
+        return None
+
+    mu = X_original @ beta
+    # P= is the latent linear predictor (see aliases below).  PREDICTED is
+    # retained as a boundary-clipped display value for the optional extended
+    # output surface; it is deliberately not used for P= or RESIDUAL=.
+    predicted = mu.copy()
+    finite_lower = np.isfinite(lower)
+    finite_upper = np.isfinite(upper)
+    predicted[finite_lower] = np.maximum(predicted[finite_lower], lower[finite_lower])
+    predicted[finite_upper] = np.minimum(predicted[finite_upper], upper[finite_upper])
+
+    # Conditional expected observed response, including interval bounds.
+    zl = np.divide(lower - mu, sigma, out=np.full(n, -np.inf), where=finite_lower)
+    zu = np.divide(upper - mu, sigma, out=np.full(n, np.inf), where=finite_upper)
+    cdf_l = np.where(finite_lower, ndtr(zl), 0.0)
+    pdf_l = np.where(finite_lower, np.exp(-0.5 * zl * zl) / np.sqrt(2.0 * np.pi), 0.0)
+    cdf_u = np.where(finite_upper, ndtr(zu), 1.0)
+    pdf_u = np.where(finite_upper, np.exp(-0.5 * zu * zu) / np.sqrt(2.0 * np.pi), 0.0)
+    mass = np.maximum(cdf_u - cdf_l, 1e-300)
+    lower_contribution = np.zeros(n, dtype=float)
+    upper_contribution = np.zeros(n, dtype=float)
+    lower_contribution[finite_lower] = lower[finite_lower] * cdf_l[finite_lower]
+    upper_contribution[finite_upper] = upper[finite_upper] * (1.0 - cdf_u[finite_upper])
+    expected = lower_contribution + mu * mass + sigma * (pdf_l - pdf_u) + upper_contribution
+    probability = np.full(n, np.nan, dtype=float)
+    probability[kind == 0] = 1.0
+    probability[kind == 1] = cdf_l[kind == 1]
+    probability[kind == 2] = ndtr((mu[kind == 2] - upper[kind == 2]) / sigma)
+    probability[kind == 3] = 1.0
+
+    result = df.loc[sub.index].copy()
+    aliases = {
+        # P= follows the regression-PROCs in this compiler: it is the fitted
+        # latent linear predictor X*beta, including on censored rows.  Keep
+        # PREDICTED as an explicit extension for callers that want the
+        # boundary-clipped display value; it is not used to define P.
+        "p": mu,
+        "pred": mu,
+        "predicted": predicted,
+        "xb": mu,
+        "xbeta": mu,
+        "eta": mu,
+        "mean": expected,
+        "expected": expected,
+        "residual": y_values - mu,
+        "r": y_values - mu,
+        "prob": probability,
+        "probability": probability,
+        "censored": (kind != 0).astype(float),
+        "censor": (kind != 0).astype(float),
+        "lower": np.where(finite_lower, lower, np.nan),
+        "upper": np.where(finite_upper, upper, np.nan),
+        "scale": np.full(n, sigma),
+        "sigma": np.full(n, sigma),
+    }
+    for stat, names in (out_stats or {}).items():
+        values = aliases.get(str(stat).lower())
+        if values is None:
+            continue
+        for name in names:
+            result[str(name).lower()] = values
+    return result
+
+
 def proc_surveylogistic_fit(df: pd.DataFrame, y: str, xs: list, weight_var: str | None = None,
                              out_stats: dict | None = None):
     """Fit a survey-weighted binary logistic regression and print a
