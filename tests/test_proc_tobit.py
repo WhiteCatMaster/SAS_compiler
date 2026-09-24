@@ -124,6 +124,9 @@ run;
     assert coef(report, "x") < 1.35
     if expected_censored:
         assert int(re.search(r"Censored observations: (\d+)", report).group(1)) > 0
+    if name == "two":
+        assert int(re.search(r"Left-censored observations: (\d+)", report).group(1)) > 0
+        assert int(re.search(r"Right-censored observations: (\d+)", report).group(1)) > 0
 
 
 def test_output_p_is_latent_predictor_and_residual_is_y_minus_p():
@@ -143,6 +146,24 @@ run;
     # At least one latent prediction is below the observed floor; P= must not
     # be silently truncated to the censoring bound.
     assert (result.loc[y == 0, "xb"] < 0).any()
+
+
+def test_proc_level_signed_bounds_are_parsed_and_reported(capsys):
+    x = np.linspace(-1.0, 1.0, 20)
+    y = np.clip(0.2 + x + np.array([
+        0.02, -0.01, 0.03, -0.02, 0.01, -0.03, 0.02, -0.01, 0.03, -0.02,
+        0.01, -0.03, 0.02, -0.01, 0.03, -0.02, 0.01, -0.03, 0.02, -0.01,
+    ]), -0.5, 0.8)
+    source = source_with_rows(x, y) + """
+proc tobit data=src lower=-0.5 upper=0.8;
+  model y = x;
+run;
+"""
+    run_sas(source)
+    report = capsys.readouterr().out
+    assert "Censoring bounds: lower=-0.5, upper=0.8" in report
+    assert "Left-censored observations:" in report
+    assert "Right-censored observations:" in report
 
 
 def test_right_and_two_sided_output_boundaries_are_distinct():
@@ -246,6 +267,10 @@ def test_unsupported_class_link_distribution_and_model_constructs_are_rejected()
 
     with pytest.raises(CodegenError, match="OUT="):
         compile_only(base + "proc tobit data=src; model y = x; output p=fit; run;")
+
+    for option in ("lower=not_numeric", "lower=.", "lower=2 upper=1"):
+        with pytest.raises(CodegenError, match="LOWER|lower|bound"):
+            compile_only(base + f"proc tobit data=src; model y = x / {option}; run;")
 
     # A character DATA-step variable is rejected at runtime rather than being
     # coerced to missing and silently dropped.

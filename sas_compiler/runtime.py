@@ -4246,7 +4246,7 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
             theta0,
             method="Nelder-Mead",
             options={
-                "maxiter": max(2000, 2 * maxiter),
+                "maxiter": maxiter,
                 "xatol": 1e-8,
                 "fatol": 1e-8,
             },
@@ -4257,11 +4257,24 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
     if not candidates:
         raise RuntimeError("PROC TOBIT: maximum-likelihood fit did not converge")
 
-    # Prefer the lowest finite objective, then polish it with BFGS.  A BFGS
-    # result can report precision loss even when its gradient is already at
-    # machine-noise scale, so acceptance is based on both the objective and
+    # Prefer the lowest finite objective among candidates that actually meet
+    # the gradient criterion.  A line search can otherwise land at a very
+    # small scale with a lower objective but a huge derivative; choosing that
+    # point would turn a recoverable fit into a false convergence failure.
+    provisional_limit = max(100.0 * converge, 1e-4) * max(1.0, math.sqrt(float(n)))
+    def _candidate_gradient_ok(result):
+        try:
+            grad = np.asarray(_objective(result.x)[1], dtype=float)
+            return bool(np.all(np.isfinite(grad))
+                        and np.max(np.abs(grad)) <= provisional_limit)
+        except Exception:
+            return False
+
+    acceptable = [result for result in candidates if _candidate_gradient_ok(result)]
+    chosen = min(acceptable or candidates, key=lambda result: float(result.fun))
+    # A BFGS result can report precision loss even when its gradient is already
+    # at machine-noise scale, so acceptance is based on both the objective and
     # the analytic gradient rather than SciPy's status string alone.
-    chosen = min(candidates, key=lambda result: float(result.fun))
     try:
         polished = minimize(
             _objective,
@@ -4272,7 +4285,8 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
         )
         if (np.isfinite(polished.fun)
                 and np.all(np.isfinite(polished.x))
-                and polished.fun <= float(chosen.fun) + 1e-8):
+                and polished.fun <= float(chosen.fun) + 1e-8
+                and _candidate_gradient_ok(polished)):
             chosen = polished
     except Exception:
         pass

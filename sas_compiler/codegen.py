@@ -4071,6 +4071,11 @@ class CodeGen:
                 )
             spec["lower_bound"] = None
             spec["upper_bound"] = None
+        if (spec["lower_bound"] is not None and spec["upper_bound"] is not None
+                and spec["lower_bound"] >= spec["upper_bound"]):
+            raise CodegenError(
+                "PROC TOBIT: LOWER= must be less than UPPER="
+            )
 
         output_clause = self._clause(proc, "output")
         out_stats_lit = "None"
@@ -4183,7 +4188,9 @@ class CodeGen:
     def _parse_tobit_constant(value: str, what: str = "bound"):
         text = str(value).strip()
         if text in {".", ""}:
-            return None
+            raise CodegenError(
+                f"PROC TOBIT: {what} must be a finite numeric constant; got {value!r}"
+            )
         try:
             number = float(text)
         except (TypeError, ValueError):
