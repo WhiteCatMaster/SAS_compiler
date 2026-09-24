@@ -1103,7 +1103,30 @@ own default output shape, whether or not `OUT=` is given. Scope cuts: no
 cross-validated error rate (resubstitution/apparent error rate only), no
 `PRIORS=` (equal priors, scikit-learn's default), no `POOL=` (LDA always
 pools covariance across classes), and no quadratic discriminant analysis
-(real SAS's `METHOD=` option)),
+(real SAS's `METHOD=` option)), `CANDISC` (a focused pooled-covariance
+  linear discriminant classifier modeled on the existing `DISCRIM` runtime:
+  `DATA=` may name a WORK or registered-LIBNAME table (or default to the
+  prior WORK dataset), exactly one `CLASS group;` variable is required, and
+  `VAR x1 x2 ...;` accepts plain numeric predictors (including simple
+  `x1-x3` ranges). `OUT=` and `OUTPUT OUT=` return the complete-case rows in
+  original input order, augmented with the predicted class `_INTO_` and
+  posterior columns `prob_<class>`. The report prints observation counts, a
+  class frequency/prior/mean/standard-deviation summary, the pooled covariance
+  matrix, and a resubstitution confusion matrix/accuracy report. A
+  `PRIORS EQUAL;` statement or explicit `PRIORS class=value ...;` assignments
+  (and a documented positional numeric-prior form) are validated and actually
+  passed to the fitted model; supplied values must be positive and sum to one,
+  while unsupported forms such as `PROPORTIONAL` are rejected. Default priors
+  are equal. Missing class/predictor values are removed jointly before labels
+  are normalized, invalid/non-finite numeric predictors and insufficient data
+  fail clearly, and the retained row order is deterministic. The common
+  `WHERE`, `OBS=`, and `FIRSTOBS=` filters are supported before the analysis.
+  Unsupported CANDISC statements (`BY`, `FREQ`, `WEIGHT`, `TESTCLASS`, ...),
+  PROC options such as `METHOD=`, `POOL=`,
+  `ANOVA`, or `DISTANCE`, and OUTPUT statistic selections are rejected with
+  explicit compile errors rather than ignored. This focused implementation
+  does not add canonical-variate score columns or SAS hypothesis-test tables;
+  see `examples/proc_candisc.sas`),
 `STEPDISC` (stepwise discriminant variable selection via Wilks' Lambda,
 computed directly from the data with numpy/pandas -- `CLASS groupvar;`
 names the single grouping variable (required, mirroring `DISCRIM`'s own
@@ -1849,7 +1872,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`TOBIT`/`LIFEREG`/`CATMOD`/`GEE`/`SURVEYLOGISTIC`/`GLM`/`GAM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/`FTEST`/
   `ANOVA`/`NPAR1WAY`/`NPVAR`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`SURVEYREG`/`ARIMA`/`LIFETEST`/`PHREG`/
-  `DISCRIM`/`STEPDISC`/`MIXED`/`HPMIXED`/`TIMESERIES`/`SPECTRA`/`EXPAND`/`ESM`/`PLS`/`NLIN`/`CANCORR`/
+  `DISCRIM`/`CANDISC`/`STEPDISC`/`MIXED`/`HPMIXED`/`TIMESERIES`/`SPECTRA`/`EXPAND`/`ESM`/`PLS`/`NLIN`/`CANCORR`/
   `QUANTREG`/`HPSPLIT`/`HPFOREST`/`MDS`/`COUNTREG`/`VARCLUS`/`KDE`/
   `SURVEYMEANS`/`CORRESP`/`MULTTEST`/`POWER`/`GLMSELECT`/`SHEWHART`/
   `RSREG`/`MODECLUS`/`RELIABILITY`/`MIANALYZE`/`FMM`/`CAPABILITY`/`LOESS`/

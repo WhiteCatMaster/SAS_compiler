@@ -9209,6 +9209,404 @@ def proc_discrim_fit(df: pd.DataFrame, class_var: str, var_names: list) -> pd.Da
     return result
 
 
+def _candisc_missing_mask(series: pd.Series) -> np.ndarray:
+    """Return a row mask for SAS missing values without string coercion."""
+    try:
+        mask = series.isna()
+        if isinstance(mask, pd.Series):
+            mask = mask.to_numpy(dtype=bool, na_value=True)
+        else:
+            mask = np.asarray(mask, dtype=bool)
+    except (TypeError, ValueError):
+        mask = np.zeros(len(series), dtype=bool)
+    # pandas may expose a read-only boolean view for extension dtypes; the
+    # blank-character pass below (and callers' joint-mask updates) need a
+    # writable, independent array.
+    mask = np.asarray(mask, dtype=bool).copy()
+    values = list(series)
+    for pos, value in enumerate(values):
+        if mask[pos]:
+            continue
+        if isinstance(value, str) and value.strip() == "":
+            mask[pos] = True
+    return np.asarray(mask, dtype=bool)
+
+
+def _candisc_label(value) -> str:
+    """Convert one retained class value to a stable printable level label."""
+    import numbers
+
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bool, np.bool_)):
+        return "1" if bool(value) else "0"
+    if isinstance(value, numbers.Integral):
+        return str(int(value))
+    if isinstance(value, numbers.Real):
+        number = float(value)
+        if np.isfinite(number) and number.is_integer():
+            return str(int(number))
+        if np.isfinite(number):
+            return format(number, ".15g")
+    return str(value)
+
+
+def _candisc_level_order(labels: list[str]) -> list[str]:
+    """Order class labels deterministically, numerically when all are numeric."""
+    unique = list(dict.fromkeys(str(label) for label in labels))
+    numeric: list[tuple[float, str]] = []
+    for label in unique:
+        try:
+            value = float(label)
+        except (TypeError, ValueError, OverflowError):
+            numeric = []
+            break
+        if not np.isfinite(value):
+            numeric = []
+            break
+        numeric.append((value, label))
+    if numeric and len(numeric) == len(unique):
+        return [label for _value, label in sorted(numeric, key=lambda item: (item[0], item[1]))]
+    return sorted(unique)
+
+
+def _candisc_numeric_array(series: pd.Series, name: str) -> np.ndarray:
+    """Validate one VAR column and return finite-or-missing float values."""
+    if not pd.api.types.is_numeric_dtype(series):
+        raise RuntimeError(
+            f"PROC CANDISC: VAR variable {name!r} must be numeric; character "
+            "values are not valid predictors"
+        )
+    try:
+        converted = pd.to_numeric(series, errors="coerce")
+        try:
+            values = converted.to_numpy(dtype=float, na_value=np.nan)
+        except TypeError:  # pandas versions without ExtensionArray.to_numpy na_value
+            values = np.asarray(converted, dtype=float)
+    except (TypeError, ValueError, OverflowError):
+        raise RuntimeError(
+            f"PROC CANDISC: VAR variable {name!r} must be numeric"
+        ) from None
+    values = np.asarray(values, dtype=float)
+    if np.any(np.isinf(values)):
+        raise RuntimeError(
+            f"PROC CANDISC: VAR variable {name!r} contains a non-finite value"
+        )
+    return values
+
+
+def _candisc_prior_vector(priors, levels: list[str]) -> np.ndarray:
+    """Validate user priors and return them in deterministic class order."""
+    import numbers
+
+    if priors is None or (isinstance(priors, str) and priors.lower() == "equal"):
+        return np.full(len(levels), 1.0 / len(levels), dtype=float)
+    if isinstance(priors, dict):
+        supplied = {str(key): value for key, value in priors.items()}
+        values: list[float] = []
+        used: set[str] = set()
+        for level in levels:
+            if level in supplied:
+                raw_value = supplied[level]
+            else:
+                # Numeric class labels are commonly written as 1/2/3 in a
+                # PRIORS statement; normalize that spelling at the boundary.
+                numeric_match = next(
+                    (
+                        key for key in supplied
+                        if _candisc_label(key) == level
+                    ),
+                    None,
+                )
+                raw_value = supplied.get(numeric_match) if numeric_match is not None else None
+                if numeric_match is not None:
+                    used.add(numeric_match)
+            if level in supplied:
+                used.add(level)
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError, OverflowError):
+                value = float("nan")
+            values.append(value)
+        unknown = sorted(set(supplied) - used)
+        if unknown:
+            raise RuntimeError(
+                "PROC CANDISC: PRIORS names class level(s) not present in the "
+                "complete cases: " + ", ".join(repr(level) for level in unknown)
+            )
+    elif isinstance(priors, (list, tuple, np.ndarray)):
+        if len(priors) != len(levels):
+            raise RuntimeError(
+                f"PROC CANDISC: PRIORS has {len(priors)} values but the complete "
+                f"cases contain {len(levels)} classes"
+            )
+        try:
+            values = [float(value) for value in priors]
+        except (TypeError, ValueError, OverflowError):
+            values = []
+    else:
+        raise RuntimeError(
+            "PROC CANDISC: PRIORS must be EQUAL, a class=value mapping, or a "
+            "numeric list in class-level order"
+        )
+
+    if len(values) != len(levels) or not all(
+        isinstance(value, numbers.Real) for value in values
+    ):
+        raise RuntimeError("PROC CANDISC: PRIORS values must be finite numbers")
+    values_array = np.asarray(values, dtype=float)
+    if not np.all(np.isfinite(values_array)) or np.any(values_array <= 0):
+        raise RuntimeError(
+            "PROC CANDISC: every PRIORS value must be finite and greater than zero"
+        )
+    total = float(values_array.sum())
+    if not np.isclose(total, 1.0, rtol=0.0, atol=1e-6):
+        raise RuntimeError(
+            f"PROC CANDISC: PRIORS values must sum to 1 (got {total:.12g})"
+        )
+    return values_array
+
+
+def proc_candisc_fit(
+    df: pd.DataFrame,
+    class_var: str,
+    var_names: list,
+    priors=None,
+) -> pd.DataFrame:
+    """Fit the focused PROC CANDISC pooled-covariance LDA classifier.
+
+    ``class_var`` is the single grouping variable and ``var_names`` are plain
+    numeric predictors.  Complete-case filtering is performed jointly on the
+    class and every predictor *before* class labels are normalized, so a
+    missing value can never become a literal ``"nan"`` class.  The retained
+    rows and all output columns stay in their original input order.
+
+    The fitted model is scikit-learn's ``LinearDiscriminantAnalysis`` using its
+    SVD solver with no shrinkage.  That solver still uses the usual pooled
+    within-class covariance estimator; it is used here because it is
+    deterministic and remains defined for a rank-deficient predictor set.
+    Priors are equal by default (matching the SAS DISCRIM convention), and an
+    explicitly supplied ``PRIORS`` vector/mapping is passed to the model after
+    validation rather than being silently ignored.
+
+    The report contains observation counts, a per-class frequency/prior/mean/
+    standard-deviation summary, the pooled covariance matrix, and the
+    resubstitution classification summary.  The returned frame contains the
+    complete-case rows, a ``_INTO_`` predicted class, and one
+    ``prob_<class>`` posterior-probability column per class.  This focused
+    classifier intentionally does not add canonical-variate scores or SAS's
+    hypothesis-test tables.
+    """
+    from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+
+    if not isinstance(df, pd.DataFrame):
+        raise RuntimeError("PROC CANDISC: input must be a pandas DataFrame")
+    if not isinstance(class_var, str) or not class_var.strip():
+        raise RuntimeError("PROC CANDISC: a CLASS variable is required")
+    class_var = class_var.strip().lower()
+    if isinstance(var_names, str):
+        var_names = [var_names]
+    try:
+        predictors = [str(name).strip().lower() for name in var_names]
+    except TypeError:
+        raise RuntimeError("PROC CANDISC: VAR names must be supplied as a list") from None
+    if not predictors or any(not name for name in predictors):
+        raise RuntimeError("PROC CANDISC: at least one nonempty VAR variable is required")
+    if len(set(predictors)) != len(predictors):
+        raise RuntimeError("PROC CANDISC: VAR variable names must be unique")
+    if class_var in predictors:
+        raise RuntimeError("PROC CANDISC: the CLASS variable cannot also be a VAR predictor")
+
+    columns: dict[str, str] = {}
+    for column in df.columns:
+        key = str(column).lower()
+        if key in columns:
+            raise RuntimeError(
+                f"PROC CANDISC: input has more than one case-insensitive {key!r} column"
+            )
+        columns[key] = column
+    required = [class_var] + predictors
+    missing = [name for name in required if name not in columns]
+    if missing:
+        raise RuntimeError(
+            "PROC CANDISC: variable(s) not found in input data: "
+            + ", ".join(repr(name) for name in missing)
+        )
+    class_col = columns[class_var]
+    predictor_cols = {name: columns[name] for name in predictors}
+
+    n_read = len(df)
+    missing_mask = _candisc_missing_mask(df[class_col])
+    class_series = df[class_col]
+    if pd.api.types.is_numeric_dtype(class_series):
+        try:
+            converted_class = pd.to_numeric(class_series, errors="coerce")
+            try:
+                class_values = converted_class.to_numpy(dtype=float, na_value=np.nan)
+            except TypeError:
+                class_values = np.asarray(converted_class, dtype=float)
+        except (TypeError, ValueError, OverflowError):
+            raise RuntimeError(
+                f"PROC CANDISC: CLASS variable {class_var!r} contains invalid values"
+            ) from None
+        if np.any(np.isinf(class_values)):
+            raise RuntimeError(
+                f"PROC CANDISC: CLASS variable {class_var!r} contains a non-finite value"
+            )
+    else:
+        for value in class_series:
+            if isinstance(value, (float, np.floating)) and not np.isfinite(value):
+                raise RuntimeError(
+                    f"PROC CANDISC: CLASS variable {class_var!r} contains a non-finite value"
+                )
+
+    numeric_values: dict[str, np.ndarray] = {}
+    for name in predictors:
+        values = _candisc_numeric_array(df[predictor_cols[name]], name)
+        numeric_values[name] = values
+        missing_mask |= _candisc_missing_mask(df[predictor_cols[name]])
+        missing_mask |= np.isnan(values)
+
+    keep_positions = np.flatnonzero(~missing_mask)
+    if len(keep_positions) == 0:
+        required_text = ", ".join([class_var] + predictors)
+        raise RuntimeError(
+            "PROC CANDISC: no complete observations remain after dropping missing "
+            f"values in {required_text}"
+        )
+    sub = df.iloc[keep_positions].copy()
+    labels = [_candisc_label(value) for value in sub[class_col]]
+    levels = _candisc_level_order(labels)
+    if len(levels) < 2:
+        raise RuntimeError(
+            f"PROC CANDISC: CLASS variable {class_var!r} has fewer than 2 distinct "
+            f"non-missing levels ({len(levels)}); at least 2 classes are required"
+        )
+    n = len(sub)
+    p = len(predictors)
+    if n <= max(p, len(levels)):
+        raise RuntimeError(
+            f"PROC CANDISC: too few complete observations ({n}) to fit a pooled "
+            f"covariance model with {p} predictor(s) and {len(levels)} classes"
+        )
+
+    prior_values = _candisc_prior_vector(priors, levels)
+    X = np.column_stack([numeric_values[name][keep_positions] for name in predictors])
+    y = pd.Series(labels, index=sub.index, dtype=object)
+
+    # Compute the pooled within-class covariance up front.  The SVD solver
+    # can otherwise fail cryptically when every within-class spread is zero
+    # (for example, one constant value per class); that is a real lack of an
+    # estimable discriminant covariance, not a reason to guess a model.
+    covariance = np.zeros((p, p), dtype=float)
+    labels_array = np.asarray(labels, dtype=object)
+    for level in levels:
+        level_values = X[labels_array == level]
+        centered = level_values - level_values.mean(axis=0)
+        covariance += centered.T @ centered
+    covariance /= float(n - len(levels))
+    if not np.all(np.isfinite(covariance)):
+        raise RuntimeError("PROC CANDISC: pooled covariance estimate is non-finite")
+    if not np.any(np.abs(covariance) > np.finfo(float).eps):
+        raise RuntimeError(
+            "PROC CANDISC: pooled within-class covariance is zero; the VAR "
+            "variables have no within-class variation"
+        )
+    try:
+        lda = LinearDiscriminantAnalysis(
+            solver="svd",
+            shrinkage=None,
+            priors=prior_values,
+        )
+        lda.fit(X, y)
+        predicted = np.asarray(lda.predict(X), dtype=object)
+        probabilities = np.asarray(lda.predict_proba(X), dtype=float)
+    except Exception as exc:
+        raise RuntimeError(f"PROC CANDISC: pooled-covariance LDA fit failed: {exc}") from exc
+    if probabilities.ndim != 2 or probabilities.shape != (n, len(levels)):
+        raise RuntimeError("PROC CANDISC: LDA returned an invalid posterior-probability shape")
+    # Keep output columns in the same deterministic class order as the report,
+    # even if a future scikit-learn version changes its internal class sort.
+    fitted_classes = [str(level) for level in lda.classes_]
+    positions = [fitted_classes.index(level) for level in levels]
+    probabilities = probabilities[:, positions]
+    if predicted.ndim != 1 or len(predicted) != n:
+        raise RuntimeError("PROC CANDISC: LDA returned an invalid class prediction shape")
+    if (
+        not np.all(np.isfinite(probabilities))
+        or np.any(probabilities < -1e-10)
+        or np.any(probabilities > 1.0 + 1e-10)
+        or not np.allclose(probabilities.sum(axis=1), 1.0, atol=1e-7)
+    ):
+        raise RuntimeError("PROC CANDISC: LDA returned invalid posterior probabilities")
+
+    predicted_array = np.asarray(predicted, dtype=object)
+    counts = [int(np.sum(labels_array == level)) for level in levels]
+    summary_rows: list[dict[str, object]] = []
+    for level, count in zip(levels, counts):
+        row: dict[str, object] = {
+            "Frequency": count,
+            "Percent": 100.0 * count / n,
+            "Prior": float(prior_values[len(summary_rows)]),
+        }
+        level_mask = labels_array == level
+        for index, name in enumerate(predictors):
+            values = X[level_mask, index]
+            row[f"Mean_{name}"] = float(np.mean(values))
+            row[f"Std_{name}"] = float(np.std(values, ddof=1)) if len(values) > 1 else float("nan")
+        summary_rows.append(row)
+    class_summary = pd.DataFrame(summary_rows, index=levels)
+    class_summary.index.name = "Class"
+
+    # The SVD solver does not expose sklearn's internal ``covariance_``
+    # attribute, so the pooled estimator computed before fitting is also the
+    # report's covariance matrix.
+    covariance_table = pd.DataFrame(covariance, index=predictors, columns=predictors)
+    confusion = pd.crosstab(
+        pd.Series(labels_array, name="Actual Class"),
+        pd.Series(predicted_array, name="Predicted Class"),
+    ).reindex(index=levels, columns=levels, fill_value=0)
+    accuracy = float(np.mean(predicted_array == labels_array))
+
+    print("The CANDISC Procedure")
+    print()
+    print(f"Observations Read: {n_read}")
+    print(f"Observations Used: {n}")
+    print(f"Number of Observations Read: {n_read}")
+    print(f"Number of Observations Used: {n}")
+    print(f"Observations Excluded: {n_read - n}")
+    print(f"Number of Variables: {p}")
+    print(f"Number of Classes: {len(levels)}")
+    print("Prior Probabilities: " + ", ".join(
+        f"{level}={prior_values[index]:.6f}"
+        for index, level in enumerate(levels)
+    ))
+    print("Discriminant Analysis: Pooled Covariance LDA")
+    print("Class Summary")
+    print("Class Means and Standard Deviations")
+    print(class_summary.to_string(float_format=lambda value: f"{value:.6f}"))
+    print()
+    print("Pooled Covariance Matrix")
+    print(covariance_table.to_string(float_format=lambda value: f"{value:.6f}"))
+    print()
+    print("Classification Summary (Resubstitution)")
+    print(confusion.to_string())
+    print()
+    print("Posterior Probabilities")
+    print("Posterior Probability Columns: " + ", ".join(f"prob_{level}" for level in levels))
+    print("Predicted Class Column: _INTO_")
+    print()
+    print(f"Resubstitution Accuracy: {accuracy:.4f}")
+    print(f"Resubstitution Error Rate: {1.0 - accuracy:.4f}")
+    print()
+
+    result = sub.copy()
+    result["_INTO_"] = predicted_array
+    for index, level in enumerate(levels):
+        result[f"prob_{level}"] = probabilities[:, index]
+    return result
+
+
 def proc_stepdisc_fit(df: pd.DataFrame, class_var: str, var_names: list,
                        improvement_threshold: float = 0.0001) -> list:
     """PROC STEPDISC (stepwise discriminant variable selection via
