@@ -73,9 +73,10 @@ implementation never re-scans a function's result for further macro
 triggers — there's nothing extra for the "quoted" variant to suppress),
 and `%INCLUDE "file.sas"` to splice in another source file. `%SYSFUNC`
 supports `TODAY`, `TRIM`, `UPCASE`, `LOWCASE`, `COMPRESS`, `MDY`,
-`YEAR`/`MONTH`/`DAY`, `INTCK`/`INTNX` (day/week/month/year units), `PUTN`
-(a small format subset: `COMMAw.d`/`DOLLARw.d`/`PERCENTw.d`/`Zw.d`), and
-`INPUTN`.
+`YEAR`/`MONTH`/`DAY`, `INTCK`/`INTNX` (day/week/month/year units), and a
+legacy macro-only numeric helper for `PUTN`/`INPUTN` (the macro path's
+`COMMAw.d`/`DOLLARw.d`/`PERCENTw.d`/`Zw.d` subset); those names are not
+DATA-step expression functions and do not provide a format/informat registry.
 
 **DATA step:** `SET`/`MERGE` (with `BY`, including multi-level
 `first.`/`last.` group processing), dataset options (`DROP=`, `KEEP=`,
@@ -120,13 +121,49 @@ numeric, date, `LAG`, `DIF`, `IFN`/`IFC`, `COALESCE`,
 
 **Fail-closed non-PROC validation:** unknown top-level statements such as
 `ATTACH` are compile-time errors, as are unknown options on DATA outputs and
-DATA-step `SET`/`MERGE`/`UPDATE`/`INFILE` statements.  Unknown `CALL`
+DATA-step `SET`/`MERGE`/`UPDATE`/`INFILE` statements. Unknown `CALL`
 routines are rejected during code generation (rather than becoming a silent
 `pass`); `--check` runs that validation too and reports the source line and
-statement context.  The standalone `RUN`/`QUIT` terminators and the
+statement context. The standalone `RUN`/`QUIT` terminators and the
 documented no-op `OPTIONS CMPLIB=` global remain accepted, and the
 unsupported ODS destinations/options listed below remain safely ignored as
 documented.
+
+### Focused expression-function and operator scope
+
+The following common expression forms are supported end to end in DATA-step
+code:
+
+- `LPAD(source, length [, pad])` and `RPAD(source, length [, pad])` return a
+  character value of the requested width. An overlong source is truncated
+  from the right; an omitted pad is one blank; a non-empty multi-character pad
+  is repeated and truncated to the needed width. The runtime supports dynamic
+  lengths up to 32,767 characters, but does not model SAS character-column
+  descriptor lengths.
+- `INDEXW(source, word [, delimiters])` returns the 1-based position of a
+  delimiter-bounded word, or `0` when it is absent. The default delimiter is
+  one blank, leading/trailing delimiters are removed from `word`, and matching
+  is case-sensitive. It is not the broader `FINDW` modifier/start-position
+  interface.
+- `STRTOK(source [, delimiters [, part]])` returns a 1-based token. Every
+  character in `delimiters` is a separator (the default is one blank),
+  repeated separators are skipped, and an out-of-range part returns a blank
+  character value. This is deliberately stateless; C-style `strtok(NULL, ...)`
+  continuation is not part of the expression language.
+- `IN` and `NOT IN` accept a non-empty parenthesized list separated by commas
+  or whitespace. Character membership follows SAS comparison rules for this
+  operator: trailing blanks are ignored, while leading/embedded blanks and
+  character case remain significant. The unsupported SAS colon range/prefix
+  forms (for example `1:5`) and nested `IN` predicates are rejected during
+  parsing rather than silently truncated.
+
+`INPUTN()` and `PUTN()` are intentionally **not** supported as DATA-step
+expression functions in this focused change. They require a persistent
+informat/format registry, which this runtime does not have; calls to either
+name are rejected during code generation instead of being approximated. The
+existing `INPUT()`/`PUT()` functions and the separately implemented macro
+`%SYSFUNC` path have their own documented subsets and do not imply registry
+support for the `N` forms.
 
 **PROC steps:** `PRINT` (with an `Obs` column (or `ID` values) and
 `FORMAT`-aware display,

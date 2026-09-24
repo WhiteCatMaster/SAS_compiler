@@ -1663,6 +1663,119 @@ class Parser:
             return A.UnaryOp("not", self.parse_not())
         return self.parse_cmp()
 
+    def _in_value_can_start(self, tok: Token) -> bool:
+        """Whether ``tok`` can begin another value in an IN list.
+
+        SAS permits both commas and whitespace as IN-list separators.  The
+        expression parser deliberately stops before the next value, so this
+        small predicate lets us accept the common whitespace-separated form
+        without accidentally swallowing an operator or a statement keyword.
+        """
+        if tok.type in (TokType.NUMBER, TokType.STRING, TokType.LPAREN):
+            return True
+        if tok.type == TokType.OP:
+            return tok.value in {".", "+", "-"}
+        if tok.type != TokType.IDENT:
+            return False
+        return tok.value.lower() not in {
+            "and", "or", "in", "not", "contains", "like", "then", "else",
+            "do", "end", "run",
+        }
+
+    def _parse_in_list(self, operator_name: str) -> A.Call:
+        """Parse and validate the parenthesized value list for IN/NOT IN.
+
+        The AST uses a private ``__list__`` call for this node.  Keeping the
+        list construction in one place is important: the old parser accepted
+        an empty/malformed list and then silently discarded the remainder of
+        a statement.  This subset intentionally rejects SAS range/prefix
+        forms (``:``) and nested IN predicates rather than approximating them.
+        """
+        self.expect(TokType.LPAREN)
+        if self.peek().type == TokType.RPAREN:
+            raise self._err(f"{operator_name.upper()} list must contain at least one value")
+
+        items = []
+        while True:
+            if self.peek().type in (TokType.RPAREN, TokType.EOF):
+                raise self._err(f"{operator_name.upper()} list is missing a value or closing ')'")
+            if not self._in_value_can_start(self.peek()):
+                raise self._err(
+                    f"expected a value in {operator_name.upper()} list, found "
+                    f"{self.peek().value!r}"
+                )
+            before = self.i
+            item = self.parse_expr()
+            if self.i == before:
+                raise self._err(f"expected a value in {operator_name.upper()} list")
+            if isinstance(item, A.BinOp) and item.op in ("in", "not in"):
+                raise self._err(
+                    f"nested {item.op.upper()} expressions are not supported inside an "
+                    f"{operator_name.upper()} list"
+                )
+            items.append(item)
+
+            nxt = self.peek()
+            if nxt.type == TokType.COMMA:
+                self.advance()
+                if self.peek().type == TokType.RPAREN:
+                    raise self._err(
+                        f"trailing comma in {operator_name.upper()} list; remove it or add a value"
+                    )
+                continue
+            if nxt.type == TokType.RPAREN:
+                self.advance()
+                break
+            if nxt.type == TokType.OP and nxt.value == ":":
+                raise self._err(
+                    f"{operator_name.upper()} range/prefix syntax (':') is not supported; "
+                    "list each value explicitly"
+                )
+            if not self._in_value_can_start(nxt):
+                raise self._err(
+                    f"expected ',' or ')' after a value in {operator_name.upper()} list, "
+                    f"found {nxt.value!r}"
+                )
+            # No comma: SAS also accepts whitespace-separated IN values.  The
+            # next loop parses the following value as a separate item.
+
+        return A.Call("__list__", items)
+
+    def _validate_in_follow_token(self, operator_name: str):
+        """Reject a stray token after a complete IN predicate.
+
+        Statement parsing is intentionally permissive for legacy teaching
+        syntax, but silently accepting ``x in (1, 2) junk`` would make a
+        malformed membership test look valid.  Keep the allow-list limited to
+        operators/delimiters that can actually continue an expression.
+        """
+        tok = self.peek()
+        if tok.type in {
+            TokType.EOF, TokType.SEMI, TokType.RPAREN, TokType.COMMA,
+        }:
+            return
+        if tok.type == TokType.OP:
+            if tok.value in {
+                "+", "-", "*", "/", "**", "||", "!!", "=", "^=", "~=",
+                "<", ">", "<=", ">=", "?", "|", "]", "}",
+            }:
+                return
+            if tok.value == ":":
+                raise self._err(
+                    f"{operator_name.upper()} prefix/range modifier ':' is not supported"
+                )
+            raise self._err(
+                f"unexpected token {tok.value!r} after {operator_name.upper()} list"
+            )
+        if tok.type == TokType.IDENT and tok.value.lower() in {
+            "and", "or", "snd", "not", "in", "contains", "like", "eq", "ne",
+            "lt", "gt", "le", "ge", "then", "else", "do", "end", "run",
+        }:
+            return
+        raise self._err(
+            f"unexpected token {tok.value!r} after {operator_name.upper()} list"
+        )
+
     def parse_cmp(self):
         left = self.parse_concat()
         while True:
@@ -1683,16 +1796,21 @@ class Parser:
                 self.advance()
             elif t.type == TokType.IDENT and t.value.lower() == "in":
                 self.advance()
-                negate = False
-                items = []
-                self.expect(TokType.LPAREN)
-                while self.peek().type != TokType.RPAREN and self.peek().type != TokType.EOF:
-                    items.append(self.parse_expr())
-                    if self.peek().type == TokType.COMMA:
-                        self.advance()
-                if self.peek().type == TokType.RPAREN:
-                    self.advance()
-                left = A.BinOp("in", left, A.Call("__list__", items))
+                right = self._parse_in_list("IN")
+                self._validate_in_follow_token("IN")
+                left = A.BinOp("in", left, right)
+                continue
+            elif (
+                t.type == TokType.IDENT
+                and t.value.lower() == "not"
+                and self.peek(1).type == TokType.IDENT
+                and self.peek(1).value.lower() == "in"
+            ):
+                self.advance()  # NOT
+                self.advance()  # IN
+                right = self._parse_in_list("NOT IN")
+                self._validate_in_follow_token("NOT IN")
+                left = A.BinOp("not in", left, right)
                 continue
             else:
                 break
@@ -1741,6 +1859,39 @@ class Parser:
             return A.BinOp("**", left, right)
         return left
 
+    def _parse_strict_expression_call(self, name: str) -> A.Call:
+        """Parse a comma-separated call while preserving malformed syntax.
+
+        The focused expression functions have fixed signatures, so silently
+        accepting a trailing comma or an unterminated call would make the
+        generated Python differ from the source.  The legacy generic call
+        parser remains permissive for compatibility with older teaching
+        syntax; these functions use this stricter path.
+        """
+        self.advance()  # '('
+        args = []
+        while True:
+            if self.peek().type == TokType.EOF:
+                raise self._err(f"unterminated call to {name.upper()}(); expected ')'")
+            if self.peek().type == TokType.RPAREN:
+                if args:
+                    raise self._err(f"trailing comma in call to {name.upper()}()")
+                self.advance()
+                return A.Call(name=name, args=args)
+            args.append(self.parse_expr())
+            if self.peek().type == TokType.COMMA:
+                self.advance()
+                if self.peek().type == TokType.RPAREN:
+                    raise self._err(f"trailing comma in call to {name.upper()}()")
+                continue
+            if self.peek().type == TokType.RPAREN:
+                self.advance()
+                return A.Call(name=name, args=args)
+            raise self._err(
+                f"expected ',' or ')' in call to {name.upper()}(), "
+                f"found {self.peek().value!r}"
+            )
+
     def parse_atom(self):
         t = self.peek()
         if t.type == TokType.LPAREN:
@@ -1787,6 +1938,8 @@ class Parser:
                     and self.peek(1).type == TokType.IDENT and self.peek(2).type == TokType.LPAREN):
                 return self._parse_hash_call_tail(name_l)
             if self.peek().type == TokType.LPAREN:
+                if name_l in ("lpad", "rpad", "indexw", "strtok", "inputn", "putn"):
+                    return self._parse_strict_expression_call(name_l)
                 self.advance()
                 if name_l in ("put", "input"):
                     args = [self.parse_expr()]
