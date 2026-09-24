@@ -1385,6 +1385,8 @@ class CodeGen:
             self._gen_proc_quantreg(proc)
         elif name == "mixed":
             self._gen_proc_mixed(proc)
+        elif name == "hpmixed":
+            self._gen_proc_hpmixed(proc)
         elif name == "timeseries":
             self._gen_proc_timeseries(proc)
         elif name == "spectra":
@@ -4060,6 +4062,357 @@ class CodeGen:
                 "supported TYPE=/CORR= values are IND, EXCH, and AR/AR(1)"
             )
         return subject_var, corr_aliases[corr_raw]
+
+    @staticmethod
+    def _parse_hpmixed_model(raw):
+        """Parse HPMIXED's intentionally tiny MODEL grammar.
+
+        HPMIXED accepts only a response, an optional list of plain numeric
+        main-effect variable names, and no slash options.  Keeping this parser
+        separate from the permissive generic regression parser is important:
+        expressions such as ``x1*x2`` and options such as ``/DDFM=...`` must
+        fail rather than being reduced to a different, apparently supported
+        model.
+        """
+        if not isinstance(raw, str) or not raw.strip():
+            raise CodegenError("PROC HPMIXED requires a MODEL statement")
+        text = re.sub(r"/\*.*?\*/", " ", raw, flags=re.S).strip()
+        if text.endswith(";"):
+            text = text[:-1].rstrip()
+        if "*" in text or "|" in text:
+            raise CodegenError(
+                "PROC HPMIXED: interactions are not supported; MODEL accepts "
+                "plain numeric main effects only"
+            )
+        if "/" in text:
+            _, option_text = text.split("/", 1)
+            raise CodegenError(
+                "PROC HPMIXED: MODEL option(s) "
+                f"{option_text.strip()!r} are not supported; use plain numeric "
+                "main effects"
+            )
+        equal_at = text.find("=")
+        if equal_at < 0 or text.find("=", equal_at + 1) >= 0:
+            raise CodegenError(
+                "PROC HPMIXED: MODEL must have the form 'response = effect ...'"
+            )
+        lhs = text[:equal_at].strip()
+        if not re.fullmatch(r"[A-Za-z_]\w*", lhs):
+            raise CodegenError(
+                "PROC HPMIXED: MODEL response must be a plain numeric variable "
+                f"name; got {lhs!r}"
+            )
+        response = lhs.lower()
+        rhs = text[equal_at + 1:].strip()
+        if not rhs:
+            return response, []
+        # Permit whitespace, commas, and the harmless leading/trailing plus
+        # notation, but reject every other effect expression explicitly.
+        rhs = rhs.strip(" +, \t\r\n")
+        if not rhs:
+            return response, []
+        if not re.fullmatch(
+            r"[A-Za-z_]\w*(?:[\s,+]+[A-Za-z_]\w*)*", rhs
+        ):
+            if any(token in rhs for token in ("(", ")", "[", "]", ":", "^")):
+                raise CodegenError(
+                    "PROC HPMIXED: MODEL effects must be plain numeric variable "
+                    "names; transformations and compound effects are not supported"
+                )
+            raise CodegenError(
+                "PROC HPMIXED: MODEL effects must be plain numeric variable "
+                f"names; got {rhs!r}"
+            )
+        predictors = [token.lower() for token in re.findall(r"[A-Za-z_]\w*", rhs)]
+        if len(predictors) != len(set(predictors)):
+            raise CodegenError("PROC HPMIXED: MODEL contains a duplicate predictor")
+        if response in predictors:
+            raise CodegenError(
+                "PROC HPMIXED: the response variable cannot also be a MODEL "
+                "predictor"
+            )
+        return response, predictors
+
+    @staticmethod
+    def _parse_hpmixed_class(raw):
+        """Parse the one bare CLASS subject declaration used by HPMIXED."""
+        if isinstance(raw, list):
+            names = []
+            for item in raw:
+                if isinstance(item, (tuple, list)) and item:
+                    names.append(str(item[0]).lower())
+                else:
+                    names.append(str(item).lower())
+            if len(names) != 1:
+                raise CodegenError(
+                    "PROC HPMIXED: CLASS must contain exactly one subject variable"
+                )
+            return names[0]
+        if not isinstance(raw, str) or not raw.strip():
+            raise CodegenError(
+                "PROC HPMIXED requires one CLASS subject variable"
+            )
+        text = re.sub(r"/\*.*?\*/", " ", raw, flags=re.S).strip().rstrip(";").strip()
+        if "/" in text:
+            raise CodegenError(
+                "PROC HPMIXED: CLASS options and CLASS effects are not supported; "
+                "use one bare subject variable"
+            )
+        if not re.fullmatch(r"[A-Za-z_]\w*", text):
+            raise CodegenError(
+                "PROC HPMIXED: CLASS must name exactly one plain subject variable; "
+                f"got {text!r}"
+            )
+        return text.lower()
+
+    @staticmethod
+    def _parse_hpmixed_random(raw):
+        """Parse exactly ``INTERCEPT / SUBJECT=variable``."""
+        if not isinstance(raw, str) or not raw.strip():
+            raise CodegenError(
+                "PROC HPMIXED requires exactly one RANDOM INTERCEPT / "
+                "SUBJECT= statement"
+            )
+        text = re.sub(r"/\*.*?\*/", " ", raw, flags=re.S).strip().rstrip(";").strip()
+        match = re.fullmatch(
+            r"intercept\s*/\s*subject\s*=\s*([A-Za-z_]\w*)",
+            text,
+            flags=re.I,
+        )
+        if match:
+            return match.group(1).lower()
+        if "*" in text or (
+            not re.match(r"^\s*intercept\b", text, flags=re.I)
+            and re.match(r"^\s*[A-Za-z_]\w*", text)
+        ):
+            raise CodegenError(
+                "PROC HPMIXED: random slopes are not supported; use exactly "
+                "RANDOM INTERCEPT / SUBJECT=subject"
+            )
+        raise CodegenError(
+            "PROC HPMIXED: RANDOM must be exactly "
+            "'INTERCEPT / SUBJECT=subjectvar'; random slopes, repeated "
+            "structures, and random options are not supported"
+        )
+
+    @staticmethod
+    def _hpmixed_output_stats(output_clause):
+        """Validate and normalize HPMIXED OUTPUT statistics.
+
+        The focused output surface is intentionally just conditional fitted
+        values, residuals, and the random-intercept BLUP.  Every other real
+        PROC HPMIXED output statistic is rejected rather than silently
+        omitted from the generated dataset.
+        """
+        if output_clause.get("unsupported_tokens"):
+            tokens = ", ".join(
+                str(token).upper()
+                for token in output_clause.get("unsupported_tokens", [])
+            )
+            raise CodegenError(
+                f"PROC HPMIXED: unsupported OUTPUT option/statistic(s): {tokens}; "
+                "supported statistics are PREDICTED=/P=, RESIDUAL=/R=, and BLUP="
+            )
+        aliases = {
+            "p": "p",
+            "pred": "p",
+            "predicted": "p",
+            "prediction": "p",
+            "r": "r",
+            "resid": "r",
+            "residual": "r",
+            "blup": "blup",
+        }
+        defaults = {"p": "predicted", "r": "residual", "blup": "blup"}
+        result: dict[str, list[str]] = {}
+        used_names: set[str] = set()
+        for statkw, var, names in output_clause.get("stats", []):
+            key = str(statkw).lower()
+            canonical = aliases.get(key)
+            if canonical is None:
+                raise CodegenError(
+                    f"PROC HPMIXED: unsupported OUTPUT statistic {str(statkw).upper()!r}; "
+                    "supported statistics are PREDICTED=/P=, RESIDUAL=/R=, and BLUP="
+                )
+            if var is not None:
+                raise CodegenError(
+                    f"PROC HPMIXED: OUTPUT {str(statkw).upper()}(...) form is "
+                    "not supported; use PREDICTED=column-name"
+                )
+            if isinstance(names, str):
+                names = [names]
+            names = list(names or [])
+            if not names:
+                names = [defaults[canonical]]
+            for raw_name in names:
+                name = str(raw_name).lower()
+                if not re.fullmatch(r"[a-z_]\w*", name):
+                    raise CodegenError(
+                        f"PROC HPMIXED: invalid OUTPUT column name {raw_name!r}"
+                    )
+                if name in used_names:
+                    raise CodegenError(
+                        f"PROC HPMIXED: OUTPUT column {name.upper()!r} is specified "
+                        "more than once"
+                    )
+                used_names.add(name)
+                result.setdefault(canonical, []).append(name)
+        return result
+
+    def _gen_proc_hpmixed(self, proc: A.ProcStep):
+        """Generate the focused single-random-intercept PROC HPMIXED path."""
+        allowed_clauses = {"model", "class", "random", "output", "where"}
+        for kind, _payload in proc.clauses:
+            if kind not in allowed_clauses:
+                raise CodegenError(
+                    f"PROC HPMIXED: {str(kind).upper()} statement is not supported; "
+                    "supported statements are CLASS, MODEL, RANDOM, OUTPUT, and WHERE"
+                )
+        for statement in ("model", "class", "random", "output", "where"):
+            count = sum(kind == statement for kind, _payload in proc.clauses)
+            if count > 1:
+                if statement == "random":
+                    raise CodegenError(
+                        "PROC HPMIXED supports exactly one RANDOM statement"
+                    )
+                raise CodegenError(
+                    f"PROC HPMIXED: specify at most one {statement.upper()} statement"
+                )
+        if not any(kind == "model" for kind, _payload in proc.clauses):
+            raise CodegenError("PROC HPMIXED requires a MODEL statement")
+        if not any(kind == "class" for kind, _payload in proc.clauses):
+            raise CodegenError("PROC HPMIXED requires one CLASS subject variable")
+        if not any(kind == "random" for kind, _payload in proc.clauses):
+            raise CodegenError(
+                "PROC HPMIXED requires exactly one RANDOM INTERCEPT / "
+                "SUBJECT= statement"
+            )
+
+        allowed_options = {
+            "data", "method", "obs", "firstobs", "_data_where", "_proc_where",
+            "_data_options", "_extra", "_duplicate_options",
+        }
+        for key, value in proc.options.items():
+            if key not in allowed_options:
+                raise CodegenError(
+                    f"PROC HPMIXED: unsupported PROC option {key.upper()}"
+                    + (f"={value!r}" if value is not True else "")
+                )
+        if proc.options.get("_extra"):
+            raise CodegenError(
+                "PROC HPMIXED: unsupported or malformed PROC option token(s): "
+                f"{proc.options['_extra']!r}"
+            )
+        if proc.options.get("_duplicate_options"):
+            duplicates = ", ".join(
+                sorted({str(key).upper() for key in proc.options["_duplicate_options"]})
+            )
+            raise CodegenError(
+                f"PROC HPMIXED: option(s) may be specified only once: {duplicates}"
+            )
+        if proc.options.get("_data_options"):
+            names = ", ".join(
+                sorted(str(key).upper() for key in proc.options["_data_options"])
+            )
+            raise CodegenError(
+                "PROC HPMIXED: DATA= options support only WHERE=, OBS=, and "
+                f"FIRSTOBS=; unsupported option(s): {names}"
+            )
+        if "data" not in proc.options:
+            raise CodegenError("PROC HPMIXED requires DATA=<dataset>")
+        if proc.options.get("data") is not None and (
+            not isinstance(proc.options.get("data"), str)
+            or not proc.options.get("data").strip()
+        ):
+            raise CodegenError("PROC HPMIXED: DATA= requires a dataset name")
+
+        method_raw = proc.options.get("method", "REML")
+        if method_raw is True or method_raw is None:
+            raise CodegenError("PROC HPMIXED: METHOD= requires REML or ML")
+        method = str(method_raw).strip().lower()
+        if method not in {"reml", "ml"}:
+            raise CodegenError(
+                f"PROC HPMIXED: unsupported METHOD={str(method_raw).upper()}; "
+                "only METHOD=REML and METHOD=ML are supported"
+            )
+        for option_name in ("obs", "firstobs"):
+            if option_name not in proc.options:
+                continue
+            raw = proc.options[option_name]
+            if isinstance(raw, bool):
+                raise CodegenError(
+                    f"PROC HPMIXED: {option_name.upper()}= requires a positive integer"
+                )
+            try:
+                numeric = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                raise CodegenError(
+                    f"PROC HPMIXED: {option_name.upper()}= must be a positive integer"
+                ) from None
+            if not math.isfinite(numeric) or numeric < 1 or numeric != int(numeric):
+                raise CodegenError(
+                    f"PROC HPMIXED: {option_name.upper()}= must be a positive integer"
+                )
+            proc.options[option_name] = int(numeric)
+
+        model_raw = self._clause(proc, "model")
+        response, predictors = self._parse_hpmixed_model(model_raw)
+        class_var = self._parse_hpmixed_class(self._clause(proc, "class"))
+        subject_var = self._parse_hpmixed_random(self._clause(proc, "random"))
+        if class_var != subject_var:
+            raise CodegenError(
+                "PROC HPMIXED: the CLASS subject variable and RANDOM "
+                f"SUBJECT= variable must match (CLASS={class_var!r}, "
+                f"SUBJECT={subject_var!r})"
+            )
+        if class_var in predictors or response == class_var:
+            raise CodegenError(
+                "PROC HPMIXED: the subject CLASS variable cannot be used as a "
+                "fixed-effect or response effect; CLASS effects are not supported"
+            )
+
+        output_clause = self._clause(proc, "output")
+        out_stats = None
+        out = None
+        out_raw = None
+        if output_clause is not None:
+            if not output_clause.get("out"):
+                raise CodegenError("PROC HPMIXED: OUTPUT requires OUT=<dataset>")
+            out = output_clause.get("out")
+            out_raw = output_clause.get("out_raw")
+            out_stats = self._hpmixed_output_stats(output_clause)
+            if not isinstance(out_raw, str) or not re.fullmatch(
+                r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?", out_raw
+            ):
+                raise CodegenError("PROC HPMIXED: OUTPUT requires OUT=<dataset>")
+
+        data_where = proc.options.get("_data_where")
+        if data_where is True:
+            raise CodegenError("PROC HPMIXED: DATA= WHERE= requires an expression")
+        proc_where = proc.options.get("_proc_where")
+        if proc_where is True:
+            raise CodegenError("PROC HPMIXED: WHERE= requires an expression")
+        dsname = self._resolve_ds(proc)
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        if data_where is not None:
+            self.w(
+                "_df = _r.apply_ds_opts(_df, where=(lambda row: "
+                f"_r.truthy({self.gen_expr(data_where, varmap='row')})))"
+            )
+        if proc_where is not None:
+            self.w(
+                "_df = _r.apply_ds_opts(_df, where=(lambda row: "
+                f"_r.truthy({self.gen_expr(proc_where, varmap='row')})))"
+            )
+        self._gen_proc_filters(proc)
+        out_stats_lit = "None" if out_stats is None else repr(out_stats)
+        self.w(
+            f"_hpmixed_scored = _r.proc_hpmixed_fit(_df, {response!r}, "
+            f"{predictors!r}, {subject_var!r}, method={method!r}, "
+            f"out_stats={out_stats_lit})"
+        )
+        if out is not None:
+            self._store_out(out_raw, out, "_hpmixed_scored")
 
     def _gen_proc_mixed(self, proc: A.ProcStep):
         """PROC MIXED, scoped down hard to a single random-intercept model:

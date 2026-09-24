@@ -1923,6 +1923,7 @@ class Parser:
         name = self.advance().value.lower()
         options = {}
         score_seen_options: set[str] = set()
+        hpmixed_seen_options: set[str] = set()
         # PROC FTEST and PROC SCORE have deliberately small option grammars.
         # Keep unexpected option tokens for those procedures so code generation
         # can reject malformed input instead of silently discarding it.  Other
@@ -1937,6 +1938,11 @@ class Parser:
                         options.setdefault("_duplicate_options", []).append(key)
                     else:
                         score_seen_options.add(key)
+                if name == "hpmixed":
+                    if key in hpmixed_seen_options:
+                        options.setdefault("_duplicate_options", []).append(key)
+                    else:
+                        hpmixed_seen_options.add(key)
                 if name == "ftest" and key in ("h0", "alpha"):
                     if key in options:
                         raise self._err(
@@ -1958,16 +1964,17 @@ class Parser:
                         options[key] = self.advance().value
                     else:
                         options[key] = ""
-                elif name in {"ftest", "gam", "tobit", "gee", "score", "spectra", "lifereg", "catmod"} and key == "data":
+                elif name in {"ftest", "gam", "tobit", "gee", "score", "spectra", "lifereg", "catmod", "hpmixed"} and key == "data":
                     # Parse DATA= observation options explicitly for the
                     # focused statistical PROCs so their contents cannot
                     # masquerade as PROC options.  Code generation applies
                     # WHERE/OBS/FIRSTOBS and rejects other dataset options.
-                    # LIFEREG also permits DATA=(WHERE=...): the omitted
-                    # dataset defaults to the prior WORK dataset.
-                    if name in {"lifereg", "catmod"} and self.peek().type == TokType.LPAREN:
+                    # LIFEREG, CATMOD, and HPMIXED also permit
+                    # DATA=(WHERE=...): the omitted dataset defaults to the
+                    # prior WORK dataset.
+                    if name in {"lifereg", "catmod", "hpmixed"} and self.peek().type == TokType.LPAREN:
                         options[key] = None
-                    elif name in {"lifereg", "catmod"} and self.peek().type != TokType.IDENT:
+                    elif name in {"lifereg", "catmod", "hpmixed"} and self.peek().type != TokType.IDENT:
                         raise self._err(
                             f"PROC {name.upper()} DATA= requires a dataset name or "
                             "dataset options"
@@ -1979,7 +1986,11 @@ class Parser:
                         )
                         options[key] = raw
                     if self.peek().type == TokType.LPAREN:
-                        if name == "spectra":
+                        if name in {"spectra", "hpmixed"}:
+                            # HPMIXED has the same small, strict dataset-option
+                            # surface as SPECTRA: retain unknown options and
+                            # malformed values so CodeGen can reject them by
+                            # name instead of silently dropping them.
                             data_opts = self._parse_spectra_dataset_options()
                         else:
                             data_opts = self._parse_dataset_options()
@@ -2077,6 +2088,21 @@ class Parser:
                     # code generation can reject malformed or unsupported
                     # forms instead of silently losing tokens.
                     options[key] = self._read_spectra_option_value(key)
+                elif name == "hpmixed" and key == "where":
+                    # WHERE is normally a PROC statement, but accepting the
+                    # familiar ``proc hpmixed ... where=(condition)`` spelling
+                    # as a small compiler convenience keeps the focused filter
+                    # surface consistent with DATA=(WHERE=...).
+                    if self.peek().type == TokType.LPAREN:
+                        self.advance()
+                        expr = self.parse_expr()
+                        if self.peek().type == TokType.RPAREN:
+                            self.advance()
+                        options["_proc_where"] = expr
+                    elif self.peek().type not in (TokType.SEMI, TokType.EOF):
+                        options["_proc_where"] = self.parse_expr()
+                    else:
+                        options["_proc_where"] = True
                 elif name == "gam":
                     options[key] = self._read_gam_proc_option(key)
                 elif name == "score" and self.peek().type in (TokType.SEMI, TokType.EOF):
@@ -2112,11 +2138,11 @@ class Parser:
                     options[flag.lower()] = True
             else:
                 extra_tok = self.advance()
-                if name in {"score", "spectra", "catmod"} or (
+                if name in {"score", "spectra", "catmod", "hpmixed"} or (
                     name == "ftest" and extra_tok.value not in ("(", ")", ",")
                 ):
                     proc_option_extras.append(str(extra_tok.value))
-        if name in {"ftest", "score", "spectra"} and proc_option_extras:
+        if name in {"ftest", "score", "spectra", "hpmixed"} and proc_option_extras:
             options["_extra"] = proc_option_extras
         self.skip_to_semi()
 
@@ -2252,6 +2278,44 @@ class Parser:
                         self.advance()
                 clauses.append(("time", (timevar, censorvar, censorvalue)))
                 self.skip_to_semi()
+            elif ckw == "class" and name == "hpmixed":
+                # HPMIXED's focused CLASS statement declares exactly one
+                # subject identity.  Keep the complete statement text so
+                # CodeGen can reject CLASS options/effect syntax instead of
+                # allowing the generic bare-name parser to discard them.
+                self.advance()
+                start = self.peek().pos
+                while (
+                    not self.at_eof()
+                    and self.peek().type != TokType.SEMI
+                    and not self.is_kw_any({"run", "quit", "data", "proc"})
+                ):
+                    self.advance()
+                end = self.peek().pos
+                raw = self.source[start:end].strip().rstrip(";").strip()
+                raw = re.sub(r"/\*.*?\*/", " ", raw, flags=re.S).strip()
+                if self.peek().type == TokType.SEMI:
+                    self.advance()
+                clauses.append(("class", raw))
+            elif ckw == "random" and name == "hpmixed":
+                # Keep RANDOM INTERCEPT / SUBJECT=... as raw text.  In
+                # particular, do not discard random slopes or malformed
+                # subjects: the focused HPMIXED codegen path reports those
+                # forms explicitly.
+                self.advance()
+                start = self.peek().pos
+                while (
+                    not self.at_eof()
+                    and self.peek().type != TokType.SEMI
+                    and not self.is_kw_any({"run", "quit", "data", "proc"})
+                ):
+                    self.advance()
+                end = self.peek().pos
+                raw = self.source[start:end].strip().rstrip(";").strip()
+                raw = re.sub(r"/\*.*?\*/", " ", raw, flags=re.S).strip()
+                if self.peek().type == TokType.SEMI:
+                    self.advance()
+                clauses.append(("random", raw))
             elif ckw == "random" and name == "mixed":
                 # RANDOM INTERCEPT / SUBJECT=subjectvar;
                 # This is the only RANDOM shape PROC MIXED supports here
@@ -2500,6 +2564,11 @@ class Parser:
                             "censored", "std", "std_err"}
                 elif name == "catmod":
                     bare = {"p", "pred", "predicted", "prob", "probability"}
+                elif name == "hpmixed":
+                    bare = {
+                        "p", "pred", "predicted", "prediction",
+                        "r", "resid", "residual", "blup",
+                    }
                 clauses.append(("output", self._parse_output_clause(bare_stats=bare)))
             elif ckw == "tables":
                 self.advance()
@@ -2888,6 +2957,9 @@ class Parser:
         duplicates: list[str] = []
         extra: list[str] = []
         while not self.at_eof() and self.peek().type not in (TokType.RPAREN,):
+            if self.peek().type == TokType.COMMA:
+                self.advance()
+                continue
             if (
                 self.peek().type == TokType.IDENT
                 and self.peek(1).type == TokType.OP
@@ -2917,12 +2989,25 @@ class Parser:
                     else:
                         options[key] = True
                 else:
-                    # Consume the complete unknown value.  The option is
-                    # rejected later, so preserving token spelling is more
-                    # useful than trying to guess its semantics here.
+                    # Consume the complete unknown value, including nested
+                    # parenthesized lists.  The option is rejected later, so
+                    # preserving token spelling is more useful than trying to
+                    # guess its semantics here; balancing the value prevents
+                    # its closing parenthesis from leaking into PROC options.
                     values: list[str] = []
-                    while not self.at_eof() and self.peek().type != TokType.RPAREN:
-                        if self.peek().type == TokType.COMMA:
+                    nested = 0
+                    while not self.at_eof():
+                        if self.peek().type == TokType.LPAREN:
+                            nested += 1
+                            values.append(str(self.advance().value))
+                            continue
+                        if self.peek().type == TokType.RPAREN:
+                            if nested == 0:
+                                break
+                            nested -= 1
+                            values.append(str(self.advance().value))
+                            continue
+                        if self.peek().type == TokType.COMMA and nested == 0:
                             self.advance()
                             continue
                         values.append(str(self.advance().value))
