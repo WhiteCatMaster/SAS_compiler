@@ -1685,6 +1685,315 @@ def proc_ttest_report(df: pd.DataFrame, var_names: list, class_var: str | None,
     return None
 
 
+# ---------------- PROC NPVAR ----------------
+_NPVAR_OUTPUT_COLUMNS = [
+    "Variable", "Test", "H0", "N", "NMissing", "NZero", "NNonzero",
+    "Positive", "Negative", "Statistic", "TPlus", "TMinus", "PValue",
+]
+
+
+def _npvar_missing_mask(values: pd.Series) -> pd.Series:
+    """Return SAS-like missing-value flags for a PROC NPVAR input column.
+
+    Numeric DATA-step values already arrive as NaN, but datasets can also
+    come from CSV/import paths where a missing number is represented by an
+    empty field or one of SAS's textual missing spellings.  Treat those as
+    missing while leaving genuinely nonnumeric text for the validation below
+    to report as an error.
+    """
+    def _missing(value) -> bool:
+        if value is None or value is pd.NA or value is pd.NaT:
+            return True
+        try:
+            if bool(pd.isna(value)):
+                return True
+        except (TypeError, ValueError):
+            pass
+        if isinstance(value, str):
+            return value.strip().lower() in {"", ".", "_", "._", "nan", "na", "null"}
+        return is_missing(value)
+
+    return pd.Series(
+        [_missing(value) for value in values.tolist()],
+        index=values.index,
+        dtype=bool,
+    )
+
+
+def _npvar_numeric_values(df: pd.DataFrame, var: str) -> tuple[pd.Series, int]:
+    """Validate/coerce one NPVAR VAR column and return (values, n_missing)."""
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("PROC NPVAR runtime input must be a pandas DataFrame")
+    if var not in df.columns:
+        raise ValueError(f"PROC NPVAR: VAR variable {var!r} was not found in DATA=")
+    raw = df[var]
+    if isinstance(raw, pd.DataFrame):
+        raise ValueError(f"PROC NPVAR: VAR variable {var!r} is duplicated in DATA=")
+
+    missing = _npvar_missing_mask(raw)
+    converted = pd.to_numeric(raw.mask(missing), errors="coerce")
+    invalid = (~missing) & converted.isna()
+    if bool(invalid.any()):
+        examples = raw.loc[invalid].head(3).tolist()
+        raise ValueError(
+            f"PROC NPVAR: VAR variable {var!r} must be numeric; "
+            f"non-numeric value(s) include {examples!r}"
+        )
+    observed = converted.dropna()
+    try:
+        finite = np.isfinite(observed.to_numpy(dtype=float))
+    except (TypeError, ValueError):
+        finite = np.array([], dtype=bool)
+    if len(finite) != len(observed) or not bool(np.all(finite)):
+        raise ValueError(f"PROC NPVAR: VAR variable {var!r} contains a non-finite value")
+    return observed, int(missing.sum())
+
+
+def _npvar_wilcoxon(values: pd.Series, h0: float) -> dict:
+    """Compute the one-sample signed-rank statistic and two-sided p-value.
+
+    SAS's signed-rank convention reports S = W+ - n(n+1)/4, while SciPy
+    exposes the positive-rank statistic (and, in newer releases, may choose a
+    different equivalent statistic).  Computing S here keeps the printed
+    convention stable; SciPy supplies the p-value using its normal
+    zero-handling and exact/asymptotic choice.
+    """
+    import warnings
+    from scipy import stats as _stats
+
+    differences = np.asarray(values.to_numpy(dtype=float), dtype=float) - h0
+    nonzero = differences[differences != 0]
+    n = int(len(nonzero))
+    if n == 0:
+        return {
+            "statistic": 0.0,
+            "tplus": 0.0,
+            "tminus": 0.0,
+            "pvalue": 1.0,
+        }
+
+    ranks = _stats.rankdata(np.abs(nonzero), method="average")
+    tplus = float(ranks[nonzero > 0].sum())
+    total = float(n * (n + 1) / 2.0)
+    tminus = total - tplus
+    statistic = tplus - n * (n + 1) / 4.0
+    try:
+        with warnings.catch_warnings():
+            # SciPy may warn while choosing its asymptotic approximation for
+            # tied/small samples; the selected p-value is still valid and the
+            # report below states the convention explicitly.
+            warnings.simplefilter("ignore")
+            try:
+                result = _stats.wilcoxon(
+                    nonzero,
+                    alternative="two-sided",
+                    zero_method="wilcox",
+                    method="auto",
+                )
+            except TypeError:  # pragma: no cover - old SciPy compatibility
+                result = _stats.wilcoxon(
+                    nonzero,
+                    alternative="two-sided",
+                    zero_method="wilcox",
+                )
+        pvalue = float(result.pvalue)
+    except (TypeError, ValueError):
+        # A defensive, tie-adjusted normal fallback for an unusual SciPy
+        # build.  The common supported path above uses SciPy's own
+        # exact/asymptotic selection; this fallback is only a last resort.
+        _abs = np.abs(nonzero)
+        _unique, _tie_counts = np.unique(_abs, return_counts=True)
+        tie_term = float(np.sum(_tie_counts ** 3 - _tie_counts))
+        variance = (
+            n * (n + 1) * (2 * n + 1) / 96.0
+            - tie_term / 192.0
+        )
+        if variance <= 0:
+            pvalue = 1.0
+        else:
+            z = abs(tplus - n * (n + 1) / 4.0) / math.sqrt(variance)
+            pvalue = float(2.0 * _stats.norm.sf(z))
+    return {
+        "statistic": float(statistic),
+        "tplus": tplus,
+        "tminus": tminus,
+        "pvalue": pvalue,
+    }
+
+
+def _npvar_sign(values: pd.Series, h0: float) -> dict:
+    """Compute the exact two-sided one-sample sign test."""
+    from scipy import stats as _stats
+
+    differences = np.asarray(values.to_numpy(dtype=float), dtype=float) - h0
+    nonzero = differences[differences != 0]
+    positive = int(np.count_nonzero(nonzero > 0))
+    negative = int(np.count_nonzero(nonzero < 0))
+    n = positive + negative
+    if n == 0:
+        pvalue = 1.0
+    else:
+        pvalue = float(
+            _stats.binomtest(
+                positive,
+                n=n,
+                p=0.5,
+                alternative="two-sided",
+            ).pvalue
+        )
+    return {
+        "statistic": float(min(positive, negative)),
+        "positive": positive,
+        "negative": negative,
+        "pvalue": pvalue,
+    }
+
+
+def _npvar_fmt(value) -> str:
+    try:
+        if value is None or bool(pd.isna(value)):
+            return "."
+    except (TypeError, ValueError):
+        pass
+    return f"{float(value):.4f}"
+
+
+def proc_npvar_report(df: pd.DataFrame, var_names: list, h0: float = 0.0,
+                      tests: list | None = None) -> pd.DataFrame:
+    """Print a focused one-sample PROC NPVAR report and return result rows.
+
+    Supported scope
+    ---------------
+    * ``VAR`` names one or more numeric columns and ``H0=`` supplies a finite
+      numeric null location (default 0).
+    * ``WILCOXON`` computes a two-sided one-sample Wilcoxon signed-rank test;
+      values equal to H0 are omitted, absolute differences receive average
+      ranks for ties, and the reported ``S`` follows SAS's
+      ``W+ - n(n+1)/4`` convention.
+    * ``SIGN`` computes the exact two-sided binomial sign test on the signs of
+      ``value - H0``; values equal to H0 are omitted.
+    * If neither test flag is supplied, both are run, in that order.  Missing
+      input values are omitted independently for each VAR.  The returned
+      DataFrame has one row per VAR/test pair and is suitable for the
+      compiler's ``OUTPUT OUT=`` handling.
+
+    This is intentionally a one-sample location subset.  It does not accept
+    CLASS/paired/BY/FREQ/WEIGHT designs, exact-test or confidence-limit
+    options, or other real statistical-PROC features; the compiler rejects
+    those constructs at code-generation time instead of silently ignoring
+    them.  P-values use SciPy's documented two-sided implementations (the
+    signed-rank p-value is exact/asymptotic according to SciPy's ``method=
+    auto`` choice), rather than claiming to reproduce every SAS approximation
+    and continuity-correction detail.
+    """
+    if not var_names:
+        raise ValueError("PROC NPVAR requires at least one VAR variable")
+    try:
+        h0 = float(h0)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"PROC NPVAR H0 must be numeric, got {h0!r}") from None
+    if not math.isfinite(h0):
+        raise ValueError("PROC NPVAR H0 must be finite")
+
+    if tests is None:
+        tests = ["wilcoxon", "sign"]
+    normalized_tests = []
+    for test in tests:
+        name = str(test).strip().lower()
+        if name in {"wilcoxon", "signed-rank", "signed_rank"}:
+            name = "wilcoxon"
+        elif name == "sign":
+            pass
+        else:
+            raise ValueError(
+                f"PROC NPVAR: unsupported test {test!r}; use WILCOXON or SIGN"
+            )
+        if name not in normalized_tests:
+            normalized_tests.append(name)
+    if not normalized_tests:
+        raise ValueError("PROC NPVAR requires at least one of WILCOXON or SIGN")
+
+    print("The NPVAR Procedure")
+    print()
+    h0_text = "0.0" if h0 == 0 else str(h0)
+    print(f"H0: Median = {h0_text}")
+    print()
+
+    rows = []
+    for var in var_names:
+        values, n_missing = _npvar_numeric_values(df, var)
+        if len(values) == 0:
+            raise ValueError(
+                f"PROC NPVAR: VAR variable {var!r} has no non-missing numeric observations"
+            )
+
+        differences = values.to_numpy(dtype=float) - h0
+        n_zero = int(np.count_nonzero(differences == 0))
+        n_nonzero = int(len(differences) - n_zero)
+        positive = int(np.count_nonzero(differences > 0))
+        negative = int(np.count_nonzero(differences < 0))
+
+        print(f"Variable: {var}")
+        print(f"  N          {len(values)}")
+        print(f"  N Nonzero  {n_nonzero}")
+        print(f"  N Zero     {n_zero}")
+        print(f"  N Missing  {n_missing}")
+        print()
+
+        for test in normalized_tests:
+            if test == "wilcoxon":
+                result = _npvar_wilcoxon(values, h0)
+                print("Wilcoxon Signed-Rank Test")
+                print(f"  Statistic (S)       {_npvar_fmt(result['statistic'])}")
+                print(f"  Positive-rank sum (W+) {_npvar_fmt(result['tplus'])}")
+                print(f"  Pr > |S|             {_npvar_fmt(result['pvalue'])}")
+                if n_nonzero == 0:
+                    print("  NOTE: all non-missing observations equal H0; no signed-rank adjustment was needed.")
+                print()
+                rows.append({
+                    "Variable": var,
+                    "Test": "Wilcoxon Signed-Rank",
+                    "H0": h0,
+                    "N": len(values),
+                    "NMissing": n_missing,
+                    "NZero": n_zero,
+                    "NNonzero": n_nonzero,
+                    "Positive": positive,
+                    "Negative": negative,
+                    "Statistic": result["statistic"],
+                    "TPlus": result["tplus"],
+                    "TMinus": result["tminus"],
+                    "PValue": result["pvalue"],
+                })
+            else:
+                result = _npvar_sign(values, h0)
+                print("Sign Test")
+                print(f"  Statistic (M)       {_npvar_fmt(result['statistic'])}")
+                print(f"  Positive (S+)       {result['positive']}")
+                print(f"  Negative (S-)       {result['negative']}")
+                print(f"  Pr >= |M|           {_npvar_fmt(result['pvalue'])}")
+                if n_nonzero == 0:
+                    print("  NOTE: all non-missing observations equal H0; the sign count is zero.")
+                print()
+                rows.append({
+                    "Variable": var,
+                    "Test": "Sign",
+                    "H0": h0,
+                    "N": len(values),
+                    "NMissing": n_missing,
+                    "NZero": n_zero,
+                    "NNonzero": n_nonzero,
+                    "Positive": result["positive"],
+                    "Negative": result["negative"],
+                    "Statistic": result["statistic"],
+                    "TPlus": float("nan"),
+                    "TMinus": float("nan"),
+                    "PValue": result["pvalue"],
+                })
+
+    return pd.DataFrame(rows, columns=_NPVAR_OUTPUT_COLUMNS)
+
+
 def proc_multtest_report(df: pd.DataFrame, var_names: list, methods: list):
     """Print a PROC MULTTEST-style multiple-testing p-value adjustment
     report and return the same information as a DataFrame (for OUT=).
