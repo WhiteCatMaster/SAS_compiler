@@ -3931,4 +3931,12 @@ class Parser:
 
 
 def parse(source: str) -> A.Program:
-    return Parser(source).parse_program()
+    program = Parser(source).parse_program()
+    # ``MacroProcessor.expand`` returns an ``ExpandedMacroText`` subclass
+    # carrying a copyable macro snapshot.  Preserve it on the AST so the
+    # low-level expand -> parse -> generate workflow gets the same runtime
+    # session initialization as compile_source(), without any global state.
+    macro_state = getattr(source, "macro_state", None)
+    if macro_state is not None:
+        program.macro_state = macro_state
+    return program

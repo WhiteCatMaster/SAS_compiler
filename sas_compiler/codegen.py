@@ -168,8 +168,12 @@ def _rewrite_stmt(s, arrname: str, idxvar: str):
 
 
 class CodeGen:
-    def __init__(self):
+    def __init__(self, macro_state: dict | None = None):
         self.lines: list[str] = []
+        # A copyable macro environment snapshot for a top-level generated
+        # program.  Nested CALL EXECUTE snippets deliberately inherit the
+        # caller's live ``_MACRO_SESSION`` instead of reinitializing it.
+        self.macro_state = macro_state or {}
         self.indent = 0
         self.step_idx = 0
         self.tmp = 0
@@ -242,6 +246,11 @@ class CodeGen:
         self.w("import pandas as pd")
         self.w("import duckdb")
         if not nested:
+            # A generated top-level program owns a fresh macro session.  The
+            # snapshot is embedded rather than referring to the compile-time
+            # MacroProcessor, so running the generated file later cannot
+            # accidentally share state with another compiled program.
+            self.w(f"_MACRO_SESSION = _r.new_macro_session({self.macro_state!r})")
             # `nested=True` (used by CALL EXECUTE's runtime drain) skips
             # these: the caller injects the SAME dict/list objects into
             # the exec() namespace so the queued snippet shares the
@@ -255,6 +264,14 @@ class CodeGen:
             # configuration is intentionally retained because the CLI sets it
             # before executing this generated module.
             self.w("_r.begin_program()")
+        else:
+            # Runtime drains inject the outer session explicitly.  Keep a
+            # small fallback for callers that execute a nested-generated
+            # module directly, preserving the old standalone nested API.
+            self.w("if '_MACRO_SESSION' not in globals():")
+            self.indent += 1
+            self.w(f"_MACRO_SESSION = _r.new_macro_session({self.macro_state!r})")
+            self.indent -= 1
         self.w("")
         runnable_steps = []
         for step in prog.steps:
@@ -306,10 +323,11 @@ class CodeGen:
                 f"{tuple(outputs)!r}, _DS)"
             )
             # CALL EXECUTE queues raw SAS text to run after the current
-            # step finishes and before the next one; drain it here.
-            self.w("if _r._EXECUTE_QUEUE:")
+            # step finishes and before the next one; drain this program's
+            # session-local queue here.
+            self.w("if _r.has_execute_queue(_MACRO_SESSION):")
             self.indent += 1
-            self.w("_r.drain_execute_queue(_DS, _FMT, _LBL, _TITLES, _FOOTNOTES)")
+            self.w("_r.drain_execute_queue(_DS, _FMT, _LBL, _TITLES, _FOOTNOTES, _MACRO_SESSION)")
             self.indent -= 1
         return "\n".join(self.lines) + "\n"
 
@@ -822,11 +840,29 @@ class CodeGen:
             return
         if name == "symput":
             a0, a1 = s.args
-            self.w(f"_r.MACRO_VARS[str({self.gen_expr(a0)}).strip().lower()] = _r.sas_str({self.gen_expr(a1)})")
+            self.w(
+                f"_r.call_symput({self.gen_expr(a0)}, {self.gen_expr(a1)}, "
+                "macro_session=_MACRO_SESSION)"
+            )
             return
         if name == "symputx":
             a0, a1 = s.args[0], s.args[1]
-            self.w(f"_r.MACRO_VARS[str({self.gen_expr(a0)}).strip().lower()] = _r.sas_str({self.gen_expr(a1)}).strip()")
+            self.w(
+                f"_r.call_symput({self.gen_expr(a0)}, {self.gen_expr(a1)}, "
+                "symputx=True, macro_session=_MACRO_SESSION)"
+            )
+            return
+        if name == "symget":
+            if len(s.args) != 2 or not isinstance(s.args[1], A.Var):
+                raise CodegenError(
+                    "CALL SYMGET requires a macro-variable name and a bare "
+                    "DATA-step variable target"
+                )
+            a0, target = s.args
+            self.w(
+                f"_r.call_symget({self.gen_expr(a0)}, {target.name!r}, pdv, "
+                "macro_session=_MACRO_SESSION)"
+            )
             return
         if name == "missing":
             for a in s.args:
@@ -835,7 +871,7 @@ class CodeGen:
             return
         if name == "execute":
             a0 = s.args[0]
-            self.w(f"_r.call_execute({self.gen_expr(a0)})")
+            self.w(f"_r.call_execute({self.gen_expr(a0)}, macro_session=_MACRO_SESSION)")
             return
         if name in self.fcmp_functions:
             args_code = self._fcmp_call_args_code(name, s.args, "pdv")
@@ -10076,5 +10112,7 @@ class CodeGen:
         self.last_ds_name = base
 
 
-def generate(prog: A.Program, nested: bool = False) -> str:
-    return CodeGen().generate(prog, nested=nested)
+def generate(prog: A.Program, nested: bool = False, macro_state: dict | None = None) -> str:
+    if macro_state is None:
+        macro_state = getattr(prog, "macro_state", None)
+    return CodeGen(macro_state=macro_state).generate(prog, nested=nested)

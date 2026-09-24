@@ -51,6 +51,22 @@ class MacroDef:
     body: str
 
 
+class ExpandedMacroText(str):
+    """String carrying the macro state that produced it.
+
+    The compiler's public low-level path is often ``expand -> parse ->
+    generate``.  Retaining this small annotation lets ``generate`` seed the
+    runtime session from the same compile-time environment without relying
+    on process-global state.  It behaves exactly like ``str`` everywhere
+    else.
+    """
+
+    def __new__(cls, value: str, macro_state: dict):
+        obj = str.__new__(cls, value)
+        obj.macro_state = macro_state
+        return obj
+
+
 @dataclass
 class Scanner:
     text: str
@@ -128,7 +144,8 @@ class MacroProcessor:
     # ---------------- entry point ----------------
     def expand(self, text: str) -> str:
         sc = Scanner(text)
-        return self._parse_program(sc, stop_at_mend=False)
+        expanded = self._parse_program(sc, stop_at_mend=False)
+        return ExpandedMacroText(expanded, self.export_state())
 
     # ---------------- core scanning helpers ----------------
     def _skip_ws(self, sc: Scanner):
@@ -1193,3 +1210,91 @@ class MacroProcessor:
                 return int(s) if re.match(r"^-?\d+$", s) else float(s)
             except ValueError:
                 return 0
+
+    def export_state(self) -> dict:
+        """Return a small, copyable snapshot of the macro environment.
+
+        Runtime-generated source (notably ``CALL EXECUTE``) is expanded
+        against a session that must retain the macro variables and macro
+        definitions established while the program is running.  Keeping the
+        snapshot deliberately limited to strings and macro definitions makes
+        it safe to embed in generated Python without sharing the live
+        ``MacroProcessor`` object between independently compiled programs.
+        """
+        return {
+            "vars": {
+                str(name).lower(): str(value)
+                for name, value in self.scopes[0].items()
+            },
+            "macros": {
+                name.lower(): {
+                    "name": definition.name,
+                    "params": [
+                        (param_name, param_default)
+                        for param_name, param_default in definition.params
+                    ],
+                    "body": definition.body,
+                }
+                for name, definition in self.macros.items()
+            },
+        }
+
+
+class MacroSession:
+    """Macro processor state for one generated program's execution.
+
+    A session owns both the macro environment and its ``CALL EXECUTE``
+    queue.  The queue is deliberately session-local: two generated programs
+    executed in the same Python process must not be able to consume one
+    another's runtime text.  ``MacroProcessor`` remains usable on its own
+    for the ordinary compile-time-only API.
+    """
+
+    def __init__(self, processor: MacroProcessor | None = None, state: dict | None = None):
+        self.processor = processor if processor is not None else MacroProcessor()
+        self.execute_queue: list[str] = []
+        if state:
+            self._load_state(state)
+
+    @classmethod
+    def from_state(cls, state: dict | None = None):
+        return cls(state=state)
+
+    def _load_state(self, state: dict):
+        # Runtime macro variables live in the global scope.  The current
+        # macro preprocessor has no surviving local scopes after expand()
+        # returns, so this is also the correct state to restore for queued
+        # source snippets.
+        for name, value in (state.get("vars") or {}).items():
+            self.processor.set_global(str(name), str(value))
+
+        for name, definition in (state.get("macros") or {}).items():
+            if isinstance(definition, MacroDef):
+                self.processor.macros[str(name).lower()] = definition
+                continue
+            params = [
+                (str(param_name), None if default is None else str(default))
+                for param_name, default in (definition.get("params") or [])
+            ]
+            self.processor.macros[str(name).lower()] = MacroDef(
+                name=str(definition.get("name") or name),
+                params=params,
+                body=str(definition.get("body") or ""),
+            )
+
+    @property
+    def vars(self) -> dict:
+        """The global macro-variable mapping for compatibility and tests."""
+        return self.processor.scopes[0]
+
+    def export_state(self) -> dict:
+        return self.processor.export_state()
+
+    def expand(self, text: str) -> str:
+        return self.processor.expand(text)
+
+    def get_var(self, name: str) -> str:
+        return self.processor.get_var(str(name).strip().lower())
+
+    def set_var(self, name: str, value: str) -> None:
+        self.processor.set_global(str(name).strip().lower(), str(value))
