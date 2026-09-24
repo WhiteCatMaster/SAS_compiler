@@ -2012,6 +2012,25 @@ class Parser:
                     if paren and self.peek().type == TokType.RPAREN:
                         self.advance()
                     options[key] = vals
+                elif name == "tobit" and key in ("lower", "upper"):
+                    # Keep a signed numeric PROC-level bound together.  The
+                    # generic option parser would otherwise consume '-' as
+                    # the value and leave the number looking like a second
+                    # bare option (codegen still validates/rejects malformed
+                    # values with a useful diagnostic).
+                    sign = 1.0
+                    if (self.peek().type == TokType.OP
+                            and self.peek().value in ("-", "+")):
+                        if self.advance().value == "-":
+                            sign = -1.0
+                    if self.peek().type == TokType.NUMBER:
+                        options[key] = sign * float(self.advance().value)
+                    elif self.peek().type == TokType.IDENT:
+                        options[key] = self._read_dotted_name()
+                    else:
+                        options[key] = (self.advance().value
+                                        if self.peek().type not in (TokType.SEMI, TokType.EOF)
+                                        else "")
                 elif name == "expand":
                     # Keep parenthesized METHOD= values (for example
                     # METHOD=SPLINE(NOTAKNOT)) together.  Code generation
@@ -2120,6 +2139,41 @@ class Parser:
                     censorvar = self.advance().value.lower()
                 clauses.append(("censor", (censorvar, censorvalue)))
                 self.skip_to_semi()
+            elif ckw in ("censor", "censored") and name == "tobit":
+                # TOBIT accepts both a small statement-level CENSOR/CENSORED
+                # form and a few standard-looking MODEL/ENDOGENOUS forms.  The
+                # payload is intentionally kept as raw text, like MODEL and
+                # the other statistical PROCs; CodeGen validates and parses
+                # it at compile time so malformed options fail before any
+                # generated Python is executed.
+                self.advance()
+                start = self.peek().pos
+                while (self.peek().type not in (TokType.SEMI, TokType.EOF)
+                       and not self.is_kw_any({"run", "quit", "data", "proc"})):
+                    self.advance()
+                end_tok_pos = self.peek().pos
+                raw = self.source[start:end_tok_pos].strip()
+                clauses.append((ckw, raw))
+                if self.peek().type == TokType.SEMI:
+                    self.advance()
+            elif ckw in ("endogenous", "outcome") and name == "tobit":
+                # ENDOGENOUS response ~ censored(lb=... ub=...); and the old
+                # OUTCOME response; spelling are retained as raw clause text
+                # and interpreted by _gen_proc_tobit.  Keeping these explicit
+                # prevents a future parser change from silently treating the
+                # response/censoring syntax as an unrelated generic clause.
+                self.advance()
+                start = self.peek().pos
+                while (self.peek().type not in (TokType.SEMI, TokType.EOF)
+                       and not self.is_kw_any({"run", "quit", "data", "proc"})):
+                    self.advance()
+                end_tok_pos = self.peek().pos
+                raw = self.source[start:end_tok_pos].strip()
+                if raw.endswith(";"):
+                    raw = raw[:-1]
+                clauses.append((ckw, raw.strip()))
+                if self.peek().type == TokType.SEMI:
+                    self.advance()
             elif ckw == "time" and name == "lifetest":
                 # TIME timevar*censorvar(censorvalue);
                 self.advance()
@@ -2268,6 +2322,29 @@ class Parser:
                 # most PROCs; silently discarding GAM's CLASS(...) options
                 # would make an unsupported model look supported.
                 clauses.append(("class", self._parse_proc_gam_class()))
+            elif ckw == "var" and name == "tobit":
+                # Legacy PROC TOBIT used VAR for the predictor list.  Accept
+                # both whitespace- and comma-separated names so no predictor
+                # is silently discarded before codegen sees the clause.
+                self.advance()
+                names = []
+                while (self.peek().type not in (TokType.SEMI, TokType.EOF)
+                       and not self.is_kw_any({"run", "quit", "data", "proc"})):
+                    if self.peek().type == TokType.COMMA:
+                        self.advance()
+                        continue
+                    if self.peek().type != TokType.IDENT:
+                        raise self._err(
+                            "PROC TOBIT VAR accepts numeric variable names only"
+                        )
+                    desc = False
+                    if self.is_kw("descending"):
+                        self.advance()
+                        desc = True
+                    names.append((self.advance().value.lower(), desc))
+                clauses.append(("var", names))
+                if self.peek().type == TokType.SEMI:
+                    self.advance()
             elif ckw in ("var", "by", "class", "id", "freq", "with", "strata", "weight",
                          "modeleffects", "stderr"):
                 self.advance()
@@ -2282,7 +2359,19 @@ class Parser:
                 self.skip_to_semi()
             elif ckw == "output":
                 self.advance()
-                clauses.append(("output", self._parse_output_clause()))
+                # SAS permits bare OUTPUT statistics (for example
+                # ``OUTPUT OUT=ds PREDICTED;``) as well as the usual
+                # ``STAT=name`` spelling.  The generic parser historically
+                # retained bare tokens as unsupported; TOBIT's practical
+                # output surface uses several such aliases, so allow a small
+                # explicit allow-list for this PROC while preserving the
+                # historical behavior for every other PROC.
+                bare = ({"p", "pred", "predicted", "xb", "xbeta", "eta",
+                         "mean", "expected", "residual", "r", "prob",
+                         "probability", "censored", "censor", "lower", "upper",
+                         "scale", "sigma"}
+                        if name == "tobit" else set())
+                clauses.append(("output", self._parse_output_clause(bare_stats=bare)))
             elif ckw == "tables":
                 self.advance()
                 start = self.peek().pos
@@ -2403,7 +2492,7 @@ class Parser:
             self.skip_to_semi()
         return A.ProcStep(name=name, options=options, clauses=clauses)
 
-    def _parse_output_clause(self) -> dict:
+    def _parse_output_clause(self, bare_stats=()) -> dict:
         # info["stats"]: list of (statkw, var_or_None, newname_or_None)
         # var_or_None is set only for the stat(var)=name form; the more common
         # stat=name1 name2 ... form maps positionally onto the VAR list at
@@ -2438,7 +2527,14 @@ class Parser:
                 else:
                     info["stats"].append((key, None, names))
             else:
-                info.setdefault("unsupported_tokens", []).append(self.advance().value)
+                token = self.advance()
+                bare_key = token.value.lower()
+                if bare_key in bare_stats:
+                    # A bare statistic uses its own keyword as the default
+                    # output column name, matching SAS's OUTPUT statement.
+                    info["stats"].append((bare_key, None, [bare_key]))
+                else:
+                    info.setdefault("unsupported_tokens", []).append(token.value)
         if self.peek().type == TokType.SEMI:
             self.advance()
         elif not self.is_kw_any({"run", "quit", "data", "proc"}):
