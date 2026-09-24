@@ -199,6 +199,75 @@ def log_put(message):
     _log_emit(message, echo=True)
 
 
+def put_join(values, separator=" ", no_space_after=()) -> str:
+    """Join rendered PUT values with SAS's implicit/explicit separators.
+
+    PUT normally inserts a blank between adjacent values.  A comma in the
+    statement suppresses that blank for the following value, while FILE's
+    DLM= remains the default separator for file destinations.
+    """
+    values = [str(value) for value in values]
+    skip = set(no_space_after or ())
+    out = []
+    for i, value in enumerate(values):
+        if i and (i - 1) not in skip:
+            out.append(str(separator))
+        out.append(value)
+    return "".join(out)
+
+
+def _put_state_key(target, mode):
+    # File handles are intentionally keyed by identity: two FILE statements
+    # can name different paths while still being open at the same time, and
+    # continuation records must stay attached to their actual destination.
+    if target is not None:
+        return ("file", id(target))
+    return ("stream", str(mode or "log"))
+
+
+def put_record(record, target=None, mode="log", *, hold=False, state=None) -> None:
+    """Write one rendered PUT record, optionally holding it for continuation.
+
+    ``state`` is a per-DATA-step dictionary owned by generated code.  A held
+    record is keyed by destination so changing FILE/LOG/PRINT targets cannot
+    accidentally append to the wrong stream.  The historical PUT behavior is
+    retained for ordinary records: files get one newline, LOG uses
+    :func:`log_put`, and PRINT/listing uses ``print``.
+    """
+    if state is None:
+        state = {}
+    key = _put_state_key(target, mode)
+    previous = state.get(key)
+    if previous is not None:
+        record = previous[2] + str(record)
+    record = str(record)
+    if hold:
+        state[key] = (target, mode, record)
+        return
+    state.pop(key, None)
+    if target is not None:
+        target.write(record + "\n")
+    elif str(mode).lower() == "log":
+        log_put(record)
+    else:
+        print(record)
+
+
+def flush_put_records(state) -> None:
+    """Flush records left held by a trailing PUT ``@`` at step end."""
+    if not state:
+        return
+    pending = list(state.values())
+    state.clear()
+    for target, mode, record in pending:
+        if target is not None:
+            target.write(record + "\n")
+        elif str(mode).lower() == "log":
+            log_put(record)
+        else:
+            print(record)
+
+
 def run_step(function, step_type: str, label: str, outputs=(), datasets=None):
     """Run a generated step while recording LOG start/end/error records."""
     log_step_start(step_type, label)

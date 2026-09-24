@@ -94,14 +94,17 @@ and `DO OVER` (flat row-major iteration for multi-dim arrays),
 correct `CONTINUE` semantics inside iterative and `DO UNTIL` loops),
 `UPDATE master trans; BY ...;` (non-missing transaction values overlay the
 master, one output row per BY group), `OUTPUT` (single or multiple output datasets),
-`DROP`/`KEEP`/`LENGTH`, `WHERE`, `PUT`, `CALL SYMPUT`/`CALL MISSING`/
+`DROP`/`KEEP`/`LENGTH`, `WHERE`, `CALL SYMPUT`/`CALL MISSING`/
 `CALL EXECUTE` (queued SAS source runs after the current step, before the
 next one, sharing the same WORK library -- the classic "generate one code
 block per driver-dataset row" idiom),
-`INPUT`/`DATALINES`/`CARDS`, `INFILE "path" [DLM=..] [DSD] [FIRSTOBS=n]
-[OBS=n]` for external text files (short lines padded MISSOVER-style),
-`FILE "path" [MOD]` redirecting `PUT` to a file (`FILE LOG`/`PRINT` stay on
-stdout), `ABORT ["msg"]`, `DELETE`, `RETURN`, `LABEL` (shown as
+`PUT` values and expressions (including numeric/string literals, comma
+separators, common numeric formats such as `COMMAw.d`, `PERCENTw.d`, and
+`DOLLARw.d`, character formats such as `$w.`/`$CHARw.`, and a trailing `@`
+to continue the current record), `INPUT`/`DATALINES`/`CARDS`, `INFILE "path"
+[DLM=..] [DSD] [FIRSTOBS=n] [OBS=n]` for external text files (short lines padded
+MISSOVER-style), `FILE "path" [MOD]` redirecting `PUT` to a file (`FILE LOG`/
+`PRINT` stay on stdout), `ABORT ["msg"]`, `DELETE`, `RETURN`, `LABEL` (shown as
 `PROC PRINT` column headers), the `_N_` automatic row counter, a HASH
 object for key-based lookups (`DECLARE HASH h(DATASET: "ds")`,
 `.DEFINEKEY()`/`.DEFINEDATA()`/`.DEFINEDONE()`, `.FIND()`/`.ADD()`/
