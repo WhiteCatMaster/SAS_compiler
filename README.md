@@ -1189,10 +1189,35 @@ input rows, with `trend`/`residual` `NaN` at the series' edges (expected
 `seasonal_decompose` behavior). Scope cuts: no `ID`/`INTERVAL=`
 accumulation of irregular transaction-level data (real SAS TIMESERIES'
 primary purpose) — only an already-regular series is supported; no
-`CORR`/`SPECTRA`/`SEASON`/`TREND` statements; no `OUTDECOMP=`-precise
+`CORR`/`SPECTRA`/`SEASON`/`TREND` statements inside PROC TIMESERIES (the
+standalone `PROC SPECTRA` procedure is documented above); no `OUTDECOMP=`-precise
 column layout (see above). Decomposition defaults to additive (the
 simpler, more broadly-applicable choice), with a `MODEL=multiplicative`
 PROC-statement option to switch to multiplicative decomposition),
+`SPECTRA` (a focused, deterministic unwindowed periodogram for already
+equally-spaced series: `DATA=` is optional and defaults to the most recently
+created dataset; `OUT=` is optional and, when omitted, the procedure is
+print-only; `P` adds `P_01`, `P_02`, ... periodogram columns and `COEF` adds
+`COS_01`/`SIN_01`, ... Fourier coefficient columns; `ADJMEAN` and its alias
+`CENTER` subtract each series mean before the transform and set the DC
+periodogram to zero; `OBS=`/`FIRSTOBS=` and `DATA=(WHERE=...)` are applied
+before the `VAR` series are transformed). `VAR` is required and must name
+2..99 numeric series; `BY` (one or more grouping variables, in first-
+appearance order) and `WHERE` are supported. Each group receives its own
+`FREQ`/`PERIOD` grid and grids are concatenated, so groups may have
+different lengths. `FREQ` is `2*pi*k/n` in radians per observation and
+`PERIOD=2*pi/FREQ`, with the zero-frequency period missing. The estimator
+is the direct SAS-style unwindowed `numpy.fft.rfft` calculation
+`P=(n/2)*(a_k**2+b_k**2)`, with `a_k=2*real(rfft)/n` and
+`b_k=-2*imag(rfft)/n`; no automatic smoothing or detrending is performed.
+Constant series are valid, while missing, non-finite, non-numeric, or
+too-short (fewer than two observations per group) series fail clearly.
+The concise `The SPECTRA Procedure` report includes the observation count,
+centering choice, and a bounded spectral preview; `OUT=` stores the full
+deterministic grid. The v1 scope deliberately rejects `OUTPUT` statements,
+`WEIGHTS`, `S`, `CROSS`, `A`, `K`, `PH`, `ALTW`, `WHITETEST`, unknown
+options/statements, and `BY DESCENDING` instead of silently ignoring them.
+See `examples/proc_spectra.sas` for a complete two-series example),
 `ESM` (exponential smoothing forecasting via statsmodels
 `ExponentialSmoothing` — a deliberate simplification of real SAS ESM's
 richer `ID timevar INTERVAL=...;` / `FORECAST var / MODEL=...;` syntax
@@ -1659,7 +1684,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`TOBIT`/`SURVEYLOGISTIC`/`GLM`/`GAM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/`FTEST`/
   `ANOVA`/`NPAR1WAY`/`NPVAR`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`SURVEYREG`/`ARIMA`/`LIFETEST`/`PHREG`/
-  `DISCRIM`/`STEPDISC`/`MIXED`/`TIMESERIES`/`EXPAND`/`ESM`/`PLS`/`NLIN`/`CANCORR`/
+  `DISCRIM`/`STEPDISC`/`MIXED`/`TIMESERIES`/`SPECTRA`/`EXPAND`/`ESM`/`PLS`/`NLIN`/`CANCORR`/
   `QUANTREG`/`HPSPLIT`/`HPFOREST`/`MDS`/`COUNTREG`/`VARCLUS`/`KDE`/
   `SURVEYMEANS`/`CORRESP`/`MULTTEST`/`POWER`/`GLMSELECT`/`SHEWHART`/
   `RSREG`/`MODECLUS`/`RELIABILITY`/`MIANALYZE`/`FMM`/`CAPABILITY`/`LOESS`/

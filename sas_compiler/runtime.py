@@ -8287,6 +8287,321 @@ def proc_expand(
 proc_expand_fit = proc_expand
 
 
+# ---------------- PROC SPECTRA ----------------
+def _spectra_missing_scalar(value) -> bool:
+    """Missing-aware scalar test that also works for ``pd.NA``/NaN."""
+    if value is None:
+        return True
+    try:
+        result = pd.isna(value)
+        if isinstance(result, (bool, np.bool_)):
+            return bool(result)
+    except (TypeError, ValueError):
+        pass
+    return False
+
+
+def _spectra_values_equal(left, right) -> bool:
+    """Equality for BY keys, including two missing values."""
+    left_missing = _spectra_missing_scalar(left)
+    right_missing = _spectra_missing_scalar(right)
+    if left_missing or right_missing:
+        return left_missing and right_missing
+    try:
+        result = left == right
+        return bool(result) if isinstance(result, (bool, np.bool_)) else False
+    except (TypeError, ValueError):
+        return False
+
+
+def _spectra_numeric_values(df: pd.DataFrame, var: str, group_label=None) -> np.ndarray:
+    """Validate and return one finite numeric SPECTRA series.
+
+    PROC SPECTRA's v1 contract deliberately rejects gaps rather than trimming
+    them: dropping an interior observation would change the equally-spaced
+    time grid on which the FFT is based.  Numeric-looking object columns are
+    accepted when every nonmissing value converts cleanly, but genuine
+    character/non-numeric values receive a targeted diagnostic.
+    """
+    if var not in df.columns:
+        raise ValueError(f"PROC SPECTRA: VAR variable {var!r} was not found in DATA=")
+    raw = df[var]
+    if isinstance(raw, pd.DataFrame):
+        raise ValueError(f"PROC SPECTRA: VAR variable {var!r} is duplicated in DATA=")
+
+    try:
+        missing = raw.isna()
+        if isinstance(missing, pd.Series):
+            missing_mask = missing.to_numpy(dtype=bool)
+        else:
+            missing_mask = np.asarray(missing, dtype=bool)
+    except (TypeError, ValueError):
+        missing_mask = np.array([_spectra_missing_scalar(v) for v in raw.tolist()], dtype=bool)
+    if bool(missing_mask.any()):
+        label = "" if group_label is None else f" in BY group {group_label}"
+        raise ValueError(
+            f"PROC SPECTRA: VAR variable {var!r}{label} contains missing values; "
+            "v1 requires a complete, equally spaced series"
+        )
+
+    try:
+        converted = pd.to_numeric(raw, errors="coerce")
+        values = converted.to_numpy(dtype=float)
+    except (TypeError, ValueError, OverflowError):
+        values = np.array([], dtype=float)
+        invalid_mask = np.ones(len(raw), dtype=bool)
+    else:
+        invalid_mask = np.isnan(values)
+
+    if bool(invalid_mask.any()):
+        examples = raw.iloc[np.flatnonzero(invalid_mask)[:3]].tolist()
+        label = "" if group_label is None else f" in BY group {group_label}"
+        raise ValueError(
+            f"PROC SPECTRA: VAR variable {var!r}{label} must be numeric; "
+            f"non-numeric value(s) include {examples!r}"
+        )
+    if not np.isfinite(values).all():
+        label = "" if group_label is None else f" in BY group {group_label}"
+        raise ValueError(
+            f"PROC SPECTRA: VAR variable {var!r}{label} contains an infinite value"
+        )
+    return values
+
+
+def _spectra_group_blocks(df: pd.DataFrame, by_vars: list[str]) -> list[tuple[tuple, list[int]]]:
+    """Return BY groups in first-appearance order without sorting the frame."""
+    if not by_vars:
+        return [((), list(range(len(df))))]
+    blocks: list[tuple[tuple, list[int]]] = []
+    for position, values in enumerate(df[by_vars].itertuples(index=False, name=None)):
+        key = tuple(values)
+        for prior_key, indices in blocks:
+            if len(prior_key) == len(key) and all(
+                _spectra_values_equal(a, b) for a, b in zip(prior_key, key)
+            ):
+                indices.append(position)
+                break
+        else:
+            blocks.append((key, [position]))
+    return blocks
+
+
+def _spectra_one_series(values: np.ndarray, center: bool) -> dict[str, np.ndarray]:
+    """Compute the SAS-style unwindowed rfft periodogram for one series."""
+    n = int(len(values))
+    work = np.asarray(values, dtype=float).copy()
+    if center:
+        work -= float(np.mean(work))
+    fft = np.fft.rfft(work)
+    frequencies = (2.0 * math.pi / n) * np.arange(len(fft), dtype=float)
+    periods = np.full(len(fft), np.nan, dtype=float)
+    if len(fft) > 1:
+        periods[1:] = 2.0 * math.pi / frequencies[1:]
+
+    # numpy's forward rfft uses exp(-i*omega*t), hence the minus sign on
+    # sine coefficients.  This is SAS's b_k convention, not an imaginary-part
+    # sign accident.
+    cosine = (2.0 / n) * fft.real
+    sine = (-2.0 / n) * fft.imag
+    power = (n / 2.0) * (cosine * cosine + sine * sine)
+    # numpy's FFT can leave round-off-sized nonzero bins for a constant
+    # vector (especially for composite odd lengths).  A constant series has
+    # exactly no non-DC harmonic, so make that mathematical invariant
+    # explicit without broadly thresholding genuine small signals.
+    if np.all(work == work[0]):
+        cosine[1:] = 0.0
+        sine[1:] = 0.0
+        power[1:] = 0.0
+    if center:
+        # Make the contract explicit rather than relying on floating-point
+        # cancellation in the DC bin.
+        cosine[0] = 0.0
+        sine[0] = 0.0
+        power[0] = 0.0
+    return {
+        "FREQ": frequencies,
+        "PERIOD": periods,
+        "COS": cosine,
+        "SIN": sine,
+        "P": power,
+    }
+
+
+def proc_spectra_periodogram(
+    df: pd.DataFrame,
+    var_names,
+    by_vars=None,
+    center: bool = False,
+    p: bool = False,
+    coef: bool = False,
+    by_var=None,
+    adjmean=None,
+    centered=None,
+    output_p=None,
+    output_coef=None,
+) -> pd.DataFrame:
+    """Compute a deterministic, unwindowed PROC SPECTRA periodogram.
+
+    This is the focused v1 implementation rather than a partial reproduction
+    of all of SAS/ETS SPECTRA.  Each VAR series is transformed independently
+    with ``numpy.fft.rfft`` on the observations in source order.  With
+    ``ADJMEAN``/``CENTER`` (``center=True``), the series mean is removed before
+    the transform and the DC periodogram is explicitly zero.  No smoothing,
+    detrending, weighting, cross-spectrum, or white-noise test is performed.
+
+    ``p=True`` persists ``P_01``/``P_02`` periodogram columns and
+    ``coef=True`` persists ``COS_01``/``SIN_01`` Fourier coefficient columns.
+    ``FREQ`` and ``PERIOD`` are always present.  BY groups are emitted in
+    first-appearance order and each group receives its own frequency grid,
+    so groups may have different numbers of rows.
+    """
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("PROC SPECTRA runtime input must be a pandas DataFrame")
+    if df.columns.duplicated().any():
+        raise ValueError("PROC SPECTRA: DATA= has duplicate column names")
+
+    if isinstance(var_names, str):
+        var_names = [var_names]
+    else:
+        var_names = list(var_names or [])
+    if len(var_names) < 2:
+        raise ValueError("PROC SPECTRA: VAR must name at least 2 numeric series")
+    if len(var_names) > 99:
+        raise ValueError("PROC SPECTRA: VAR supports at most 99 series")
+    if len(set(var_names)) != len(var_names):
+        raise ValueError("PROC SPECTRA: VAR statement contains a duplicate variable")
+
+    if by_var is not None:
+        existing_by = [] if by_vars is None else ([by_vars] if isinstance(by_vars, str) else list(by_vars))
+        if existing_by and existing_by != [by_var]:
+            raise ValueError("PROC SPECTRA: specify only one BY variable source")
+        by_vars = [by_var]
+    if isinstance(by_vars, str):
+        by_vars = [by_vars]
+    else:
+        by_vars = list(by_vars or [])
+    if len(set(by_vars)) != len(by_vars):
+        raise ValueError("PROC SPECTRA: BY statement contains a duplicate variable")
+    missing_by = [name for name in by_vars if name not in df.columns]
+    if missing_by:
+        raise ValueError(
+            f"PROC SPECTRA: BY variable(s) not found in DATA=: {missing_by!r}"
+        )
+    overlap = sorted(set(by_vars) & set(var_names))
+    if overlap:
+        raise ValueError(
+            "PROC SPECTRA: BY variable(s) cannot also be VAR series: "
+            + ", ".join(overlap)
+        )
+
+    if adjmean is not None:
+        center = bool(adjmean)
+    if centered is not None:
+        center = bool(centered)
+    if output_p is not None:
+        p = bool(output_p)
+    if output_coef is not None:
+        coef = bool(output_coef)
+    if not isinstance(center, (bool, np.bool_)):
+        raise ValueError("PROC SPECTRA: center/adjustment must be a flag")
+    if not isinstance(p, (bool, np.bool_)) or not isinstance(coef, (bool, np.bool_)):
+        raise ValueError("PROC SPECTRA: P and COEF must be flags")
+
+    if len(df) == 0:
+        raise ValueError("PROC SPECTRA: DATA= has no observations")
+    blocks = _spectra_group_blocks(df, by_vars)
+    if not blocks:
+        raise ValueError("PROC SPECTRA: DATA= has no observations")
+
+    coefficient_columns = [
+        f"{prefix}_{index:02d}"
+        for index in range(1, len(var_names) + 1)
+        for prefix in ("COS", "SIN")
+    ]
+    power_columns = [f"P_{index:02d}" for index in range(1, len(var_names) + 1)]
+    full_frames: list[pd.DataFrame] = []
+    output_columns = (
+        list(by_vars)
+        + ["FREQ", "PERIOD"]
+        + (coefficient_columns if coef else [])
+        + (power_columns if p else [])
+    )
+
+    for key, indices in blocks:
+        if len(indices) < 2:
+            label = ", ".join(f"{name}={value!r}" for name, value in zip(by_vars, key))
+            raise ValueError(
+                "PROC SPECTRA: each BY group needs at least 2 observations"
+                + (f" (group {label})" if label else "")
+            )
+        group = df.iloc[indices]
+        group_label = (
+            ", ".join(f"{name}={value!r}" for name, value in zip(by_vars, key))
+            if by_vars else None
+        )
+        spectra = [
+            _spectra_one_series(
+                _spectra_numeric_values(group, var, group_label=group_label),
+                bool(center),
+            )
+            for var in var_names
+        ]
+        full_data: dict[str, object] = {
+            "FREQ": spectra[0]["FREQ"],
+            "PERIOD": spectra[0]["PERIOD"],
+        }
+        if coef:
+            for index, spectrum in enumerate(spectra, start=1):
+                full_data[f"COS_{index:02d}"] = spectrum["COS"]
+                full_data[f"SIN_{index:02d}"] = spectrum["SIN"]
+        # Keep P in the internal frame for the report even when P= is omitted;
+        # it is removed from the persisted frame below unless explicitly asked
+        # for.  This keeps the no-OUT report useful without inventing output
+        # columns in OUT=.
+        for index, spectrum in enumerate(spectra, start=1):
+            full_data[f"P_{index:02d}"] = spectrum["P"]
+        frame = pd.DataFrame(full_data)
+        for name, value in reversed(list(zip(by_vars, key))):
+            frame.insert(0, name, value)
+        full_frames.append(frame)
+
+    full_result = pd.concat(full_frames, ignore_index=True)
+    # Ensure stable, ordinary row numbering even when a caller supplied a
+    # filtered frame with a nontrivial pandas index.
+    full_result = full_result.reset_index(drop=True)
+    result = full_result[output_columns].copy()
+
+    # Concise report: the complete grid is available in OUT=, while the
+    # console shows at most ten rows and a bounded number of columns.
+    print("The SPECTRA Procedure")
+    print(f"N observations: {len(df)}")
+    print(f"Centered: {'yes' if center else 'no'}")
+    print(f"Series: {', '.join(var_names)}")
+    if by_vars:
+        print(f"BY variables: {', '.join(by_vars)}   Groups: {len(blocks)}")
+    print("Spectral Estimates (preview, first 10 rows)")
+    preview_columns = list(by_vars) + ["FREQ", "PERIOD"]
+    # Prefer showing coefficients when requested, then periodogram ordinates;
+    # cap the width so a 99-series run cannot flood the report.
+    if coef:
+        preview_columns.extend(coefficient_columns)
+    preview_columns.extend(power_columns)
+    if len(preview_columns) > 8:
+        preview_columns = preview_columns[:8]
+    print(
+        full_result.head(10)[preview_columns].to_string(
+            index=False, float_format=lambda value: f"{value:.6g}"
+        )
+    )
+    return result
+
+
+# Names used by a few callers/tests for the focused runtime helper.
+proc_spectra = proc_spectra_periodogram
+proc_spectra_fit = proc_spectra_periodogram
+proc_spectra_report = proc_spectra_periodogram
+
+
 # ---------------- PROC ARIMA ----------------
 def proc_arima_fit(df: pd.DataFrame, var: str, order: tuple = (0, 0, 0),
                     lead: int | None = None) -> pd.DataFrame | None:

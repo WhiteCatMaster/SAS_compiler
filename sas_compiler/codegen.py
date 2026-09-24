@@ -1187,8 +1187,13 @@ class CodeGen:
     @staticmethod
     def _dict_literal(row: dict) -> str:
         def lit(v):
-            if isinstance(v, float) and v != v:
-                return "float('nan')"
+            if isinstance(v, float):
+                if v != v:
+                    return "float('nan')"
+                if v == float("inf"):
+                    return "float('inf')"
+                if v == float("-inf"):
+                    return "float('-inf')"
             return repr(v)
         return "{" + ", ".join(f"{k!r}: {lit(v)}" for k, v in row.items()) + "}"
 
@@ -1380,6 +1385,8 @@ class CodeGen:
             self._gen_proc_mixed(proc)
         elif name == "timeseries":
             self._gen_proc_timeseries(proc)
+        elif name == "spectra":
+            self._gen_proc_spectra(proc)
         elif name == "expand":
             self._gen_proc_expand(proc)
         elif name == "pls":
@@ -1501,6 +1508,11 @@ class CodeGen:
         PROC's already-loaded _df (dataset options flattened into PROC
         options by the parser, e.g. DATA=x(OBS=5) -> options['obs'])."""
         where_cond = self._clause(proc, "where")
+        # A few focused PROC parsers retain a small dictionary around the
+        # expression so they can also report trailing malformed tokens.  The
+        # common filter helper accepts either that shape or a bare AST node.
+        if isinstance(where_cond, dict):
+            where_cond = where_cond.get("expr")
         if where_cond is not None:
             self.w(f"_df = _r.apply_ds_opts(_df, where=(lambda row: _r.truthy({self.gen_expr(where_cond, varmap='row')})))")
         firstobs = proc.options.get("firstobs")
@@ -5716,6 +5728,207 @@ class CodeGen:
         self.w(f"_fcst = _r.proc_arima_fit(_df, {var!r}, order={order!r}, lead={lead!r})")
         if forecast and forecast.get("out"):
             self._store_out(forecast.get("out_raw"), forecast["out"], "_fcst")
+
+    def _gen_proc_spectra(self, proc: A.ProcStep):
+        """Generate the focused, unwindowed PROC SPECTRA subset.
+
+        The v1 contract intentionally follows SAS's result naming and
+        frequency convention, but does not silently accept the much larger
+        SPECTRA grammar.  All syntax/option validation happens here so an
+        unsupported form is a compile-time ``CodegenError`` rather than a
+        runtime no-op.
+        """
+        allowed_options = {
+            "data", "out", "p", "coef", "adjmean", "center", "obs", "firstobs",
+            # Internal parser fields for DATA=(WHERE=...)/observation windows.
+            "_data_where", "_data_options", "_extra", "_duplicates",
+        }
+        forbidden_options = {"s", "cross", "a", "k", "ph", "altw", "whitetest"}
+        present_forbidden = sorted(forbidden_options & set(proc.options))
+        if present_forbidden:
+            raise CodegenError(
+                "PROC SPECTRA: unsupported option(s) "
+                + ", ".join(name.upper() for name in present_forbidden)
+                + " are not supported in the v1 unwindowed subset"
+            )
+        unknown_options = sorted(set(proc.options) - allowed_options)
+        if unknown_options:
+            raise CodegenError(
+                "PROC SPECTRA: unsupported option(s) "
+                + ", ".join(name.upper() + ("=" if name not in {"_extra", "_data_options", "_duplicates"} else "") for name in unknown_options)
+                + "; supported options are DATA=, OUT=, P, COEF, ADJMEAN, "
+                "CENTER, OBS=, and FIRSTOBS="
+            )
+
+        data_options = proc.options.get("_data_options")
+        if data_options:
+            names = ", ".join(sorted(str(name).upper() for name in data_options))
+            raise CodegenError(
+                "PROC SPECTRA: DATA= dataset options support only WHERE=, OBS=, "
+                f"and FIRSTOBS=; unsupported option(s): {names}"
+            )
+        if proc.options.get("_duplicates"):
+            raise CodegenError("PROC SPECTRA: duplicate DATA= dataset options are not supported")
+        if proc.options.get("_extra"):
+            raise CodegenError(
+                "PROC SPECTRA: unsupported PROC option syntax near "
+                + " ".join(str(token) for token in proc.options["_extra"])
+            )
+
+        def flag(name: str) -> bool:
+            raw = proc.options.get(name)
+            if raw is None:
+                return False
+            if raw is not True:
+                raise CodegenError(
+                    f"PROC SPECTRA: {name.upper()} is a flag and does not take a value"
+                )
+            return True
+
+        p = flag("p")
+        coef = flag("coef")
+        adjmean = flag("adjmean")
+        center = flag("center")
+        centered = adjmean or center
+
+        data_raw = proc.options.get("data")
+        if data_raw is not None and (
+            not isinstance(data_raw, str) or not data_raw.strip()
+        ):
+            raise CodegenError("PROC SPECTRA: DATA= must name a dataset")
+        out_raw = proc.options.get("out")
+        if out_raw is not None and (
+            not isinstance(out_raw, str) or not out_raw.strip()
+        ):
+            raise CodegenError("PROC SPECTRA: OUT= must name a dataset")
+        out = normalize_dsname(out_raw) if out_raw is not None else None
+
+        def observation_option(name: str) -> int | None:
+            raw = proc.options.get(name)
+            if raw is None:
+                return None
+            if isinstance(raw, bool):
+                raise CodegenError(f"PROC SPECTRA: {name.upper()}= must be a positive integer")
+            try:
+                value = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                raise CodegenError(
+                    f"PROC SPECTRA: {name.upper()}= must be a positive integer, got {raw!r}"
+                ) from None
+            if not math.isfinite(value) or value < 1 or not value.is_integer():
+                raise CodegenError(
+                    f"PROC SPECTRA: {name.upper()}= must be a positive integer, got {raw!r}"
+                )
+            return int(value)
+
+        # Validate numeric options and normalize them to integers so the
+        # generated filter helper also handles forms such as +5/05 correctly.
+        obs_value = observation_option("obs")
+        if obs_value is not None:
+            proc.options["obs"] = obs_value
+        firstobs_value = observation_option("firstobs")
+        if firstobs_value is not None:
+            proc.options["firstobs"] = firstobs_value
+
+        var_clauses = [payload for kind, payload in proc.clauses if kind == "var"]
+        if len(var_clauses) != 1:
+            raise CodegenError("PROC SPECTRA requires exactly one VAR statement")
+        var_payload = var_clauses[0]
+        if not isinstance(var_payload, dict):
+            raise CodegenError("PROC SPECTRA: malformed VAR statement")
+        var_names = list(var_payload.get("names", []))
+        if var_payload.get("extra") or "descending" in var_names:
+            raise CodegenError("PROC SPECTRA: malformed or unsupported VAR statement")
+        if len(var_names) < 2:
+            raise CodegenError("PROC SPECTRA: VAR must name at least 2 numeric series")
+        if len(var_names) > 99:
+            raise CodegenError("PROC SPECTRA: VAR supports at most 99 series")
+        if len(set(var_names)) != len(var_names):
+            raise CodegenError("PROC SPECTRA: VAR statement contains a duplicate variable")
+        if any(not isinstance(name, str) or not name.strip() for name in var_names):
+            raise CodegenError("PROC SPECTRA: VAR statement contains an invalid variable name")
+
+        by_clauses = [payload for kind, payload in proc.clauses if kind == "by"]
+        if len(by_clauses) > 1:
+            raise CodegenError("PROC SPECTRA supports only one BY statement")
+        by_vars: list[str] = []
+        if by_clauses:
+            by_payload = by_clauses[0]
+            if not isinstance(by_payload, dict):
+                raise CodegenError("PROC SPECTRA: malformed BY statement")
+            by_vars = list(by_payload.get("names", []))
+            if by_payload.get("descending") or "descending" in by_vars:
+                raise CodegenError("PROC SPECTRA: BY DESCENDING is not supported")
+            if by_payload.get("extra"):
+                raise CodegenError("PROC SPECTRA: malformed BY statement")
+            if not by_vars:
+                raise CodegenError("PROC SPECTRA: BY statement must name at least one variable")
+            if len(set(by_vars)) != len(by_vars):
+                raise CodegenError("PROC SPECTRA: BY statement contains a duplicate variable")
+            if any(not isinstance(name, str) or not name.strip() for name in by_vars):
+                raise CodegenError("PROC SPECTRA: BY statement contains an invalid variable name")
+            overlap = sorted(set(by_vars) & set(var_names))
+            if overlap:
+                raise CodegenError(
+                    "PROC SPECTRA: BY variable(s) cannot also be VAR series: "
+                    + ", ".join(overlap)
+                )
+
+        where_clauses = [payload for kind, payload in proc.clauses if kind == "where"]
+        if len(where_clauses) > 1:
+            raise CodegenError("PROC SPECTRA supports only one WHERE statement")
+        if where_clauses:
+            where_payload = where_clauses[0]
+            if (
+                not isinstance(where_payload, dict)
+                or where_payload.get("expr") is None
+                or where_payload.get("extra")
+            ):
+                raise CodegenError("PROC SPECTRA: malformed WHERE statement")
+
+        # Reject every statement outside the v1 grammar, naming the common
+        # unsupported forms explicitly for useful diagnostics.
+        for kind, _payload in proc.clauses:
+            if kind in {"var", "by", "where"}:
+                continue
+            if kind == "output":
+                raise CodegenError(
+                    "PROC SPECTRA: OUTPUT statements are not supported; use the PROC-level OUT= option"
+                )
+            if kind == "weights":
+                raise CodegenError(
+                    "PROC SPECTRA: WEIGHTS statements are not supported; v1 is unwindowed"
+                )
+            if kind == "unsupported":
+                detail = str(_payload).strip()
+                if detail:
+                    raise CodegenError(
+                        f"PROC SPECTRA: unsupported statement {detail!r}"
+                    )
+                raise CodegenError("PROC SPECTRA: unsupported statement")
+            raise CodegenError(f"PROC SPECTRA: unsupported statement {str(kind).upper()}")
+
+        dsname = self._resolve_ds(proc)
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+
+        # DATA=(WHERE=...) is applied before the ordinary statement/window
+        # filters, matching SAS data-set option ordering.
+        data_where = proc.options.get("_data_where")
+        if data_where is not None:
+            if not isinstance(data_where, A.Expr):
+                raise CodegenError("PROC SPECTRA: DATA=(WHERE=...) requires an expression")
+            where_code = self.gen_expr(data_where, varmap="row")
+            self.w(
+                "_df = _r.apply_ds_opts(_df, where=(lambda row: "
+                f"_r.truthy({where_code})))"
+            )
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_spectra_result = _r.proc_spectra_periodogram(_df, {var_names!r}, "
+            f"by_vars={by_vars!r}, center={centered!r}, p={p!r}, coef={coef!r})"
+        )
+        if out is not None:
+            self._store_out(out_raw, out, "_spectra_result")
 
     def _gen_proc_expand(self, proc: A.ProcStep):
         """PROC EXPAND: numeric time-index interpolation/expansion.

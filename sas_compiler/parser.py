@@ -1952,15 +1952,18 @@ class Parser:
                         options[key] = self.advance().value
                     else:
                         options[key] = ""
-                elif name in {"ftest", "gam", "tobit"} and key == "data":
+                elif name in {"ftest", "gam", "tobit", "spectra"} and key == "data":
                     # Parse DATA= observation options explicitly for the
                     # focused statistical PROCs so their contents cannot
                     # masquerade as PROC options.  Code generation applies
                     # WHERE/OBS/FIRSTOBS and rejects other dataset options.
-                    raw = self._read_dotted_name()
+                    raw = self._read_dotted_name() if self.peek().type == TokType.IDENT else ""
                     options[key] = raw
                     if self.peek().type == TokType.LPAREN:
-                        data_opts = self._parse_dataset_options()
+                        if name == "spectra":
+                            data_opts = self._parse_spectra_dataset_options()
+                        else:
+                            data_opts = self._parse_dataset_options()
                         for opt_key in ("obs", "firstobs"):
                             if opt_key in data_opts:
                                 options[opt_key] = data_opts[opt_key]
@@ -2038,6 +2041,12 @@ class Parser:
                     # parser must not let its tokens masquerade as bare PROC
                     # options or as a later statement.
                     options[key] = self._read_expand_option_value(key)
+                elif name == "spectra":
+                    # PROC SPECTRA has a deliberately small option grammar.
+                    # Retain values (including parenthesized/list values) so
+                    # code generation can reject malformed or unsupported
+                    # forms instead of silently losing tokens.
+                    options[key] = self._read_spectra_option_value(key)
                 elif name == "gam":
                     options[key] = self._read_gam_proc_option(key)
                 else:
@@ -2052,15 +2061,21 @@ class Parser:
                     )
                 # Tolerance for `OUT dataset` without '=' (teaching files
                 # sometimes write `proc sort ... out work.sales;`).
-                if flag.lower() == "out" and self.peek().type == TokType.IDENT:
+                if (
+                    flag.lower() == "out"
+                    and name != "spectra"
+                    and self.peek().type == TokType.IDENT
+                ):
                     options["out"] = self._read_dotted_name()
                 else:
                     options[flag.lower()] = True
             else:
                 extra_tok = self.advance()
-                if name == "ftest" and extra_tok.value not in ("(", ")", ","):
+                if name == "spectra" or (
+                    name == "ftest" and extra_tok.value not in ("(", ")", ",")
+                ):
                     proc_option_extras.append(str(extra_tok.value))
-        if name == "ftest" and proc_option_extras:
+        if name in {"ftest", "spectra"} and proc_option_extras:
             options["_extra"] = proc_option_extras
         self.skip_to_semi()
 
@@ -2072,6 +2087,8 @@ class Parser:
             return self._parse_proc_fcmp(options)
         if name == "arima":
             return self._parse_proc_arima(options)
+        if name == "spectra":
+            return self._parse_proc_spectra(options)
         if name == "expand":
             return self._parse_proc_expand(options)
         if name == "catalog":
@@ -2705,6 +2722,189 @@ class Parser:
             self.advance()
             self.skip_to_semi()
         return A.ProcStep(name="fcmp", options=options, clauses=clauses)
+
+    def _read_spectra_option_value(self, key: str):
+        """Read one PROC SPECTRA option value without losing syntax.
+
+        The focused procedure accepts only scalar dataset names and integer
+        observation windows, but retaining parenthesized and otherwise
+        malformed values here lets code generation issue a useful
+        ``CodegenError`` instead of silently accepting a truncated option.
+        """
+        if self.peek().type == TokType.LPAREN:
+            self.advance()
+            parts = []
+            depth = 1
+            while not self.at_eof():
+                tok = self.advance()
+                if tok.type == TokType.LPAREN:
+                    depth += 1
+                elif tok.type == TokType.RPAREN:
+                    depth -= 1
+                    if depth == 0:
+                        break
+                parts.append(str(tok.value))
+            if depth:
+                # Keep the malformed value visible to the caller.  The
+                # surrounding PROC parser will still stop at the semicolon.
+                return "(" + "".join(parts)
+            return "(" + "".join(parts) + ")"
+
+        if self.peek().type == TokType.OP and self.peek().value in ("-", "+"):
+            sign = str(self.advance().value)
+            if self.peek().type == TokType.NUMBER:
+                return sign + str(self.advance().value)
+            return sign
+        if self.peek().type == TokType.IDENT:
+            return self._read_dotted_name()
+        if self.peek().type in (TokType.SEMI, TokType.EOF):
+            # The caller reached this helper only after seeing ``key=``.
+            # Keep an explicit empty value distinct from a valid bare flag so
+            # code generation can reject malformed ``P=``/``COEF=`` forms.
+            return ""
+        return str(self.advance().value)
+
+    def _parse_spectra_dataset_options(self) -> dict:
+        """Parse the small DATA=(...) subset used by PROC SPECTRA.
+
+        ``WHERE=`` is parsed as an expression so generated code can apply it
+        before FIRSTOBS/OBS.  Other dataset options are retained by name (and
+        with their token values) for strict code-generation validation.
+        """
+        self.expect(TokType.LPAREN)
+        options: dict = {}
+        duplicates: list[str] = []
+        extra: list[str] = []
+        while not self.at_eof() and self.peek().type not in (TokType.RPAREN,):
+            if (
+                self.peek().type == TokType.IDENT
+                and self.peek(1).type == TokType.OP
+                and self.peek(1).value == "="
+            ):
+                key = str(self.advance().value).lower()
+                self.advance()  # '='
+                if key in options:
+                    duplicates.append(key)
+                if key == "where":
+                    if self.peek().type == TokType.LPAREN:
+                        self.advance()
+                        expr = self.parse_expr()
+                        if self.peek().type == TokType.RPAREN:
+                            self.advance()
+                        options[key] = expr
+                    elif self.peek().type not in (TokType.RPAREN, TokType.EOF):
+                        options[key] = self.parse_expr()
+                    else:
+                        options[key] = True
+                elif key in ("obs", "firstobs"):
+                    sign = ""
+                    if self.peek().type == TokType.OP and self.peek().value in ("-", "+"):
+                        sign = str(self.advance().value)
+                    if self.peek().type == TokType.NUMBER:
+                        options[key] = sign + str(self.advance().value)
+                    else:
+                        options[key] = True
+                else:
+                    # Consume the complete unknown value.  The option is
+                    # rejected later, so preserving token spelling is more
+                    # useful than trying to guess its semantics here.
+                    values: list[str] = []
+                    while not self.at_eof() and self.peek().type != TokType.RPAREN:
+                        if self.peek().type == TokType.COMMA:
+                            self.advance()
+                            continue
+                        values.append(str(self.advance().value))
+                    options[key] = values or True
+            else:
+                extra.append(str(self.advance().value))
+        if self.peek().type == TokType.RPAREN:
+            self.advance()
+        if duplicates:
+            options["_duplicates"] = duplicates
+        if extra:
+            options["_extra"] = extra
+        return options
+
+    def _parse_proc_spectra(self, options: dict) -> A.ProcStep:
+        """Parse the deliberately small, strict PROC SPECTRA grammar.
+
+        Supported clauses are VAR, BY, and WHERE.  Every other clause is
+        retained as an explicit unsupported clause; in particular WEIGHTS and
+        OUTPUT are not mistaken for harmless output controls.
+        """
+        clauses = []
+        while not self.at_eof() and not self.is_kw_any({"run", "quit", "data", "proc"}):
+            if self.peek().type != TokType.IDENT:
+                start = self.peek().pos
+                self.skip_to_semi()
+                end = self.peek().pos
+                raw = self.source[start:end].strip().rstrip(";").strip()
+                if raw:
+                    clauses.append(("unsupported", raw))
+                continue
+
+            keyword = str(self.advance().value).lower()
+            if keyword in ("var", "by"):
+                names: list[str] = []
+                extra: list[str] = []
+                descending = False
+                while not self.at_eof() and self.peek().type not in (
+                    TokType.SEMI,
+                ) and not self.is_kw_any({"run", "quit", "data", "proc"}):
+                    if self.peek().type == TokType.COMMA:
+                        self.advance()
+                        continue
+                    if self.peek().type != TokType.IDENT:
+                        extra.append(str(self.advance().value))
+                        continue
+                    if keyword == "by" and self.is_kw("descending"):
+                        self.advance()
+                        descending = True
+                        continue
+                    names.append(str(self.advance().value).lower())
+                if self.peek().type == TokType.SEMI:
+                    self.advance()
+                clauses.append((keyword, {
+                    "names": names,
+                    "extra": extra,
+                    "descending": descending,
+                }))
+                continue
+
+            if keyword == "where":
+                if self.peek().type in (TokType.SEMI,) or self.is_kw_any(
+                    {"run", "quit", "data", "proc"}
+                ):
+                    expr = None
+                else:
+                    expr = self.parse_expr()
+                extra = []
+                while not self.at_eof() and self.peek().type != TokType.SEMI:
+                    if self.is_kw_any({"run", "quit", "data", "proc"}):
+                        break
+                    extra.append(str(self.advance().value))
+                if self.peek().type == TokType.SEMI:
+                    self.advance()
+                clauses.append(("where", {"expr": expr, "extra": extra}))
+                continue
+
+            # Preserve the complete unsupported statement, including its
+            # keyword, so diagnostics can name OUTPUT/WEIGHTS/etc. exactly.
+            start = self.peek().pos
+            while not self.at_eof() and self.peek().type != TokType.SEMI:
+                if self.is_kw_any({"run", "quit", "data", "proc"}):
+                    break
+                self.advance()
+            end = self.peek().pos
+            raw = self.source[start:end].strip().rstrip(";").strip()
+            clauses.append((keyword, raw))
+            if self.peek().type == TokType.SEMI:
+                self.advance()
+
+        if self.is_kw_any({"run", "quit"}):
+            self.advance()
+            self.skip_to_semi()
+        return A.ProcStep(name="spectra", options=options, clauses=clauses)
 
     def _parse_proc_arima(self, options) -> A.ProcStep:
         """PROC ARIMA, scoped hard to the single most common batch-mode
