@@ -1948,18 +1948,11 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   previous one first rather than erroring or interleaving (HTML, RTF
   and PDF are independent destinations and can all be open at the same
   time).
-- PROC steps beyond `PRINT`/`CONTENTS`/`CATALOG`/`VAR`/`SORT`/`MEANS`/`SUMMARY`/`FREQ`/`APPEND`/
-  `FORMAT`/`TRANSPOSE`/`IMPORT`/`EXPORT`/`DATASETS`/`UNIVARIATE`/`RANK`/`SCORE`/
-  `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`TOBIT`/`LIFEREG`/`CATMOD`/`GEE`/`SURVEYLOGISTIC`/`GLM`/`GAM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/`FTEST`/
-  `ANOVA`/`NPAR1WAY`/`NPVAR`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
-  `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`SURVEYREG`/`ARIMA`/`LIFETEST`/`PHREG`/
-  `DISCRIM`/`CANDISC`/`STEPDISC`/`MIXED`/`HPMIXED`/`TIMESERIES`/`SPECTRA`/`EXPAND`/`ESM`/`PLS`/`NLIN`/`CANCORR`/
-  `QUANTREG`/`HPSPLIT`/`HPFOREST`/`MDS`/`COUNTREG`/`VARCLUS`/`KDE`/
-  `SURVEYMEANS`/`CORRESP`/`MULTTEST`/`POWER`/`GLMSELECT`/`SHEWHART`/
-  `RSREG`/`MODECLUS`/`RELIABILITY`/`MIANALYZE`/`FMM`/`CAPABILITY`/`LOESS`/
-  `VARCOMP`/`HPNEURAL`/`CUSUM`/`HPBIN`/`FACTEX`/`ANOM`/`MI`/`PLAN` raise a clear
-  `NotImplementedError` naming the missing PROC, rather than silently
-  doing nothing.
+- The following additional PROC names are not implemented and raise a clear
+  `NotImplementedError` naming the missing PROC, rather than silently doing
+  nothing: `VARCOMP`/`HPNEURAL`/`CUSUM`/`HPBIN`/`FACTEX`/`ANOM`/`MI`/`PLAN`.
+  The procedures listed earlier in this section have focused implementations
+  with explicit scope cuts documented beside them.
 - **PROC VAR** is a deliberately small metadata viewer rather than a full
   SAS descriptor database. For example:
 
