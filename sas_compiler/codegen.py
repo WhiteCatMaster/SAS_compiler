@@ -5847,14 +5847,15 @@ class CodeGen:
         SAS CANCORR's own default. `OUT=`/`OUTPUT OUT=` (PROC option or
         OUTPUT statement, same dual-form handling as PRINCOMP/FACTOR/PLS/
         DISCRIM) gets the fit-subset rows augmented with VAR-side
-        `Can1..CanN` canonical variate score columns.
+        `Can1..CanN` and WITH-side `With1..WithN` canonical variate score
+        columns.  Both score sets are taken from the same CCA fit, preserving
+        the existing VAR-side scores and keeping corresponding variates
+        paired; canonical variate signs remain the fit's sign convention.
 
         Scope cuts (see runtime.proc_cancorr_fit's docstring for the
         runtime-side detail): no significance testing (no Wilks' Lambda /
         approximate F tests -- only the canonical correlation coefficients
-        themselves are printed), and WITH-side scores are not included in
-        `OUT=` (real SAS's `OUT=` has both sides; only VAR-side scores are
-        implemented here)."""
+        themselves are printed)."""
         dsname = self._resolve_ds(proc)
         var_clause = self._clause(proc, "var")
         if not var_clause:

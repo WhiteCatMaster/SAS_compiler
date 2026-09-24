@@ -7935,10 +7935,12 @@ def proc_cancorr_fit(df: pd.DataFrame, var_list: list, with_list: list) -> pd.Da
     correlation; only the coefficients themselves are printed here.
 
     Returns the fit-subset rows augmented with 1-based `Can1..CanN` VAR-side
-    canonical variate score columns -- a documented naming choice of ours,
-    not an attempt to reproduce real SAS CANCORR's own `OUT=` column names.
-    Scope cut: WITH-side scores are out of scope -- real SAS's `OUT=`
-    includes both sides; only the VAR side is implemented here."""
+    and `With1..WithN` WITH-side canonical variate score columns -- a
+    documented naming choice of ours, not an attempt to reproduce real SAS
+    CANCORR's own `OUT=` column names.  Both score sets come from the same
+    CCA fit, so corresponding VAR-/WITH-side variates stay paired; canonical
+    variate signs are inherently arbitrary and are left as returned by the
+    fit rather than imposing an additional sign convention."""
     from sklearn.cross_decomposition import CCA
 
     cols = var_list + with_list
@@ -7983,6 +7985,10 @@ def proc_cancorr_fit(df: pd.DataFrame, var_list: list, with_list: list) -> pd.Da
     result = df.loc[mask].copy()
     for i in range(n_comp):
         result[f"Can{i + 1}"] = x_scores[:, i]
+    # Append the WITH-side variates after the existing VAR-side columns so
+    # the established Can1..CanN layout and ordering remain unchanged.
+    for i in range(n_comp):
+        result[f"With{i + 1}"] = y_scores[:, i]
     return result
 
 

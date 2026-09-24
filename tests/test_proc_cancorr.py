@@ -55,6 +55,26 @@ def _cancorr_src(extra_proc_opts: str = "", extra_stmts: str = "") -> str:
     """
 
 
+def _assert_cancorr_score_output(df) -> None:
+    """Check the common OUT= score schema without assuming score signs."""
+    assert len(df) == 40
+    assert list(df.columns) == [
+        "x1", "x2", "y1", "y2", "Can1", "Can2", "With1", "With2",
+    ]
+    assert df.index.tolist() == list(range(40))
+    for i in (1, 2):
+        can = df[f"Can{i}"].to_numpy()
+        with_score = df[f"With{i}"].to_numpy()
+        assert np.isfinite(can).all()
+        assert np.isfinite(with_score).all()
+        # Canonical variates have an arbitrary independent sign, so only
+        # the magnitude of their paired correlation is meaningful here.
+        paired_corr = float(np.corrcoef(can, with_score)[0, 1])
+        assert abs(paired_corr) > 0.5
+        if i == 1:
+            assert abs(paired_corr) > 0.8
+
+
 def test_cancorr_prints_correlations_within_valid_range_and_strong_first_pair():
     src = _cancorr_src(extra_stmts="output out=scores;")
     ds, captured = None, None
@@ -80,23 +100,26 @@ def test_cancorr_prints_correlations_within_valid_range_and_strong_first_pair():
     assert abs(coeffs[0]) >= abs(coeffs[1])
 
 
-def test_cancorr_out_has_can_columns_with_expected_row_count():
+def test_cancorr_out_has_var_and_with_score_columns_with_expected_row_count():
     src = _cancorr_src("out=scores")
     ds = run_sas(src)
-    df = ds["scores"]
-    assert len(df) == 40
-    assert "Can1" in df.columns
-    assert "Can2" in df.columns
-    assert "Can3" not in df.columns
+    _assert_cancorr_score_output(ds["scores"])
 
 
-def test_cancorr_output_out_form_also_works():
+def test_cancorr_output_out_form_has_var_and_with_score_columns():
     src = _cancorr_src(extra_stmts="output out=scores2;")
     ds = run_sas(src)
-    df = ds["scores2"]
-    assert len(df) == 40
-    assert "Can1" in df.columns
-    assert "Can2" in df.columns
+    _assert_cancorr_score_output(ds["scores2"])
+
+
+def test_cancorr_score_output_is_deterministic_across_forms():
+    proc_out = run_sas(_cancorr_src("out=scores"))["scores"]
+    output_out = run_sas(_cancorr_src(extra_stmts="output out=scores2;"))["scores2"]
+    for column in ("Can1", "Can2", "With1", "With2"):
+        np.testing.assert_allclose(
+            proc_out[column].to_numpy(), output_out[column].to_numpy(),
+            rtol=0.0, atol=1e-12,
+        )
 
 
 def test_cancorr_requires_var_statement():
