@@ -36,6 +36,7 @@ def main(argv=None) -> int:
     with open(args.input) as f:
         source = f.read()
 
+    log_started = False
     try:
         if args.emit_macro:
             print(MacroProcessor().expand(source))
@@ -47,8 +48,17 @@ def main(argv=None) -> int:
             print(f"{args.input}: OK")
             return 0
 
+        # Open the requested LOG before compilation so parser/codegen errors
+        # are recorded there as well as on stderr.  Macro/check-only modes
+        # intentionally do not create an execution log.
+        if args.log_file:
+            _runtime.configure_log(args.log_file, echo=not args.no_log)
+            log_started = True
         code = compile_source(source)
     except (MacroError, ParseError, CodegenError) as e:
+        if log_started:
+            _runtime.log_error(f"{args.input}: error: {e}")
+            _runtime.close_log()
         print(f"{args.input}: error: {e}", file=sys.stderr)
         return 1
 
@@ -61,12 +71,15 @@ def main(argv=None) -> int:
         # LOG is separate from the generated LISTING/table output.  It is
         # enabled by default so direct ``--run`` use has the same step/NOTE
         # trail as SAS; --log additionally persists that trail to disk.
-        _runtime.configure_log(args.log_file, echo=not args.no_log)
+        if not log_started:
+            _runtime.configure_log(args.log_file, echo=not args.no_log)
         try:
             g = {"__name__": "__main__", "__file__": args.input}
             exec(compile(code, args.input, "exec"), g)
         finally:
             _runtime.close_log()
+    elif log_started:
+        _runtime.close_log()
 
     return 0
 

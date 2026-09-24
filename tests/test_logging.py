@@ -31,6 +31,16 @@ def test_cli_run_writes_sas_style_log_file(tmp_path, capsys):
     assert "Alice" not in log_text
 
 
+def test_cli_log_captures_compile_errors(tmp_path, capsys):
+    source = tmp_path / "bad.sas"
+    source.write_text("proc freq data=x; tables g / nlevels=0; run;\n")
+    log = tmp_path / "bad.log"
+
+    assert cli_main([str(source), "--run", "--log", str(log)]) == 1
+    assert "ERROR:" in log.read_text()
+    assert "error:" in capsys.readouterr().err
+
+
 def test_embedded_log_is_opt_in_and_can_be_silent(tmp_path):
     log = tmp_path / "embedded.log"
     source = """
