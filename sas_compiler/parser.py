@@ -1542,6 +1542,119 @@ class Parser:
         return self._consume_format_suffix("".join(parts))
 
     # ------------- PROC step -------------
+    def _split_gam_top_level(self, text: str, delimiter: str) -> list[str]:
+        """Split a PROC GAM lexical fragment at *delimiter* outside parens.
+
+        GAM model text is intentionally kept as a small structured fragment:
+        ``/`` separates the effect list from MODEL options, but it also occurs
+        in response syntax (``event/trials``) and in constrained option values
+        such as ``LINK=POWER(-1)``.  A parenthesis-aware split keeps those
+        cases from corrupting the clause before code generation validates the
+        supported subset.
+        """
+        parts = []
+        start = 0
+        depth = 0
+        for i, ch in enumerate(text):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    raise self._err(
+                        f"unbalanced ')' in PROC GAM MODEL statement: {text!r}"
+                    )
+            elif ch == delimiter and depth == 0:
+                parts.append(text[start:i])
+                start = i + 1
+        if depth != 0:
+            raise self._err(
+                f"unterminated parenthesized value in PROC GAM MODEL statement: {text!r}"
+            )
+        parts.append(text[start:])
+        return parts
+
+    def _parse_proc_gam_model(self, raw: str, pos: int | None = None) -> A.ProcGamModel:
+        """Parse the structural pieces of ``PROC GAM ... MODEL``.
+
+        Effect functions themselves are validated by code generation (the
+        same place other PROC-specific semantic checks live).  This method
+        only separates the response, the balanced effect text, and the
+        slash-suffixed MODEL options so those functions never get parsed as
+        ordinary DATA-step expressions.
+        """
+        text = raw.strip()
+        # Only the first top-level '=' separates the response from the effect
+        # list.  MODEL options such as ``/ DF=6`` contain additional equals
+        # signs, so splitting on every '=' would incorrectly reject valid
+        # option-bearing statements before code generation can validate them.
+        equal_at = None
+        depth = 0
+        for i, ch in enumerate(text):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    raise self._err(
+                        f"unbalanced ')' in PROC GAM MODEL statement: {text!r}",
+                        pos,
+                    )
+            elif ch == "=" and depth == 0:
+                equal_at = i
+                break
+        if depth != 0:
+            raise self._err(
+                f"unterminated parenthesized value in PROC GAM MODEL statement: {text!r}",
+                pos,
+            )
+        if equal_at is None:
+            raise self._err(
+                "PROC GAM MODEL must have the form 'response = effects'",
+                pos,
+            )
+
+        lhs = text[:equal_at].strip()
+        # The response may be ``event/trials`` and may carry SAS's usual
+        # parenthesized response options.  The focused GAM implementation
+        # validates/rejects those options later, but retaining them here
+        # gives code generation a precise diagnostic instead of dropping
+        # them during tokenization.
+        response_match = re.match(
+            r"^\s*([A-Za-z_]\w*)\s*(?:/\s*([A-Za-z_]\w*))?"
+            r"\s*(?:\((.*)\))?\s*$",
+            lhs,
+            re.S,
+        )
+        if not response_match:
+            raise self._err(
+                f"could not parse PROC GAM MODEL response {lhs!r}", pos
+            )
+        response = response_match.group(1).lower()
+        trials = response_match.group(2)
+        if trials:
+            trials = trials.lower()
+        response_options = (response_match.group(3) or "").strip()
+
+        rhs = text[equal_at + 1:].strip()
+        rhs_parts = self._split_gam_top_level(rhs, "/")
+        effects = rhs_parts[0].strip()
+        options = "/".join(rhs_parts[1:]).strip() if len(rhs_parts) > 1 else ""
+        return A.ProcGamModel(
+            response=response,
+            trials=trials,
+            response_options=response_options,
+            effects=effects,
+            options=options,
+            raw=text,
+        )
+
+    def _parse_proc_gam_class(self) -> str:
+        """Capture a PROC GAM CLASS statement verbatim for codegen checks."""
+        start = self.peek().pos
+        self.skip_to_semi()
+        return self.source[start:self.peek().pos].strip().rstrip(";").strip()
+
     def _read_expand_balanced_value(self) -> str:
         """Read a parenthesized PROC EXPAND option value as one token string.
 
@@ -1766,6 +1879,45 @@ class Parser:
             self.skip_to_semi()
         return A.ProcStep(name="expand", options=options, clauses=clauses)
 
+    def _read_gam_proc_option(self, key: str):
+        """Read a PROC GAM option, retaining parenthesized option lists.
+
+        The generic PROC-option parser intentionally keeps only one token for
+        most procedures.  ``PROC GAM ... SPLINE=(DF=4 DEGREE=3)`` needs the
+        complete list so code generation can validate it instead of silently
+        mistaking ``DF``/``4`` for bare PROC flags.
+        """
+        if self.peek().type == TokType.LPAREN:
+            self.advance()
+            values: dict = {}
+            while self.peek().type not in (TokType.RPAREN, TokType.SEMI, TokType.EOF):
+                if (self.peek().type == TokType.IDENT
+                        and self.peek(1).type == TokType.OP
+                        and self.peek(1).value == "="):
+                    option_key = self.advance().value.lower()
+                    self.advance()  # '='
+                    if self.peek().type == TokType.NUMBER:
+                        value = float(self.advance().value)
+                    elif self.peek().type == TokType.IDENT:
+                        value = self._read_dotted_name()
+                    elif self.peek().type not in (TokType.SEMI, TokType.EOF, TokType.RPAREN):
+                        value = self.advance().value
+                    else:
+                        value = ""
+                    values[option_key] = value
+                elif self.peek().type == TokType.IDENT:
+                    values[self.advance().value.lower()] = True
+                else:
+                    self.advance()
+            if self.peek().type == TokType.RPAREN:
+                self.advance()
+            return values
+        if self.peek().type == TokType.IDENT:
+            return self._read_dotted_name()
+        if self.peek().type in (TokType.SEMI, TokType.EOF):
+            return True
+        return self.advance().value
+
     def parse_proc_step(self) -> A.ProcStep:
         self.advance()  # 'proc'
         name = self.advance().value.lower()
@@ -1867,6 +2019,8 @@ class Parser:
                     # parser must not let its tokens masquerade as bare PROC
                     # options or as a later statement.
                     options[key] = self._read_expand_option_value(key)
+                elif name == "gam":
+                    options[key] = self._read_gam_proc_option(key)
                 else:
                     val = self._read_dotted_name() if self.peek().type == TokType.IDENT else self.advance().value
                     options[key] = val
@@ -2108,6 +2262,12 @@ class Parser:
                 if invalid:
                     clauses.append(("unsupported", invalid))
                 self.skip_to_semi()
+            elif ckw == "class" and name == "gam":
+                # Keep CLASS options in the AST payload.  The generic
+                # VAR/CLASS parser intentionally accepts only bare names for
+                # most PROCs; silently discarding GAM's CLASS(...) options
+                # would make an unsupported model look supported.
+                clauses.append(("class", self._parse_proc_gam_class()))
             elif ckw in ("var", "by", "class", "id", "freq", "with", "strata", "weight",
                          "modeleffects", "stderr"):
                 self.advance()
@@ -2177,7 +2337,10 @@ class Parser:
                 raw = self.source[start:end_tok_pos].strip()
                 if raw.endswith(";"):
                     raw = raw[:-1]
-                clauses.append(("model", raw.strip()))
+                if name == "gam":
+                    clauses.append(("model", self._parse_proc_gam_model(raw.strip(), start)))
+                else:
+                    clauses.append(("model", raw.strip()))
             elif name == "factex" and ckw in ("factors", "size"):
                 # FACTORS f1 f2 ... / NLEV=2; and SIZE DESIGN=n; -- captured
                 # as raw text (like MODEL above) and parsed at codegen time
