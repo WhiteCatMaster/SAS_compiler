@@ -1542,6 +1542,230 @@ class Parser:
         return self._consume_format_suffix("".join(parts))
 
     # ------------- PROC step -------------
+    def _read_expand_balanced_value(self) -> str:
+        """Read a parenthesized PROC EXPAND option value as one token string.
+
+        The constrained real-SAS form ``METHOD=SPLINE(NOTAKNOT)`` is outside
+        the implemented subset, but it still needs to survive tokenization as
+        one option value so code generation can name that exact unsupported
+        form instead of leaking NOTAKNOT into unrelated clauses."""
+        self.expect(TokType.LPAREN)
+        parts = []
+        depth = 1
+        while not self.at_eof():
+            tok = self.advance()
+            if tok.type == TokType.LPAREN:
+                depth += 1
+            elif tok.type == TokType.RPAREN:
+                depth -= 1
+                if depth == 0:
+                    break
+            parts.append(str(tok.value))
+        if depth != 0:
+            raise self._err("unterminated parenthesized PROC EXPAND option value", tok.pos)
+        return "(" + "".join(parts) + ")"
+
+    def _read_expand_option_value(self, key: str):
+        """Read the value token(s) for one PROC EXPAND PROC-statement option."""
+        if self.peek().type == TokType.LPAREN:
+            return self._read_expand_balanced_value()
+        if (
+            key == "method"
+            and self.peek().type == TokType.IDENT
+            and self.peek(1).type == TokType.LPAREN
+        ):
+            base = self.advance().value
+            return base + self._read_expand_balanced_value()
+        if self.peek().type == TokType.OP and self.peek().value in ("-", "+"):
+            sign = self.advance().value
+            if self.peek().type == TokType.NUMBER:
+                return sign + self.advance().value
+            return sign
+        if self.peek().type == TokType.IDENT:
+            return self._read_dotted_name()
+        return self.advance().value
+
+    def _read_expand_tokens(self) -> list[str]:
+        """Tokenize the rest of an unsupported EXPAND clause without letting
+        it consume RUN/QUIT or the next top-level DATA/PROC step."""
+        parts = []
+        while not self.at_eof():
+            if self.peek().type == TokType.SEMI:
+                self.advance()
+                break
+            if self.is_kw_any({"run", "quit", "data", "proc"}):
+                break
+            parts.append(str(self.advance().value))
+        return parts
+
+    def _parse_proc_expand_var_or_by(self, keyword: str):
+        self.advance()
+        names = []
+        extra = []
+        while not self.at_eof():
+            if self.peek().type == TokType.SEMI:
+                self.advance()
+                break
+            if self.is_kw_any({"run", "quit", "data", "proc"}):
+                break
+            if self.peek().type == TokType.COMMA:
+                self.advance()
+                continue
+            if self.peek().type != TokType.IDENT:
+                extra.append(str(self.advance().value))
+                continue
+            if keyword == "by" and self.is_kw("descending"):
+                self.advance()
+                extra.append("descending")
+                continue
+            names.append(self.advance().value.lower())
+        return names, extra
+
+    def _parse_proc_expand_id(self):
+        self.advance()  # ID
+        names = []
+        options = {}
+        extra = []
+        while not self.at_eof():
+            if self.peek().type == TokType.SEMI:
+                self.advance()
+                break
+            if self.is_kw_any({"run", "quit", "data", "proc"}):
+                break
+            if (
+                self.peek().type == TokType.IDENT
+                and self.peek(1).type == TokType.OP
+                and self.peek(1).value == "="
+            ):
+                key = self.advance().value.lower()
+                self.advance()
+                options[key] = self._read_expand_option_value(key)
+                continue
+            if self.peek().type == TokType.IDENT:
+                names.append(self.advance().value.lower())
+                continue
+            extra.append(str(self.advance().value))
+        interval = options.get("interval")
+        if extra or len(names) > 1:
+            options["_extra"] = list(names[1:]) + extra
+        variable = names[0] if names else ""
+        return A.ProcExpandId(
+            variable=variable,
+            interval=str(interval) if interval is not None else None,
+            options=options,
+        )
+
+    def _parse_proc_expand_convert(self, keyword: str):
+        """Parse the supported CONVERT/EXPAND statement shape.
+
+        Supported source syntax is ``name``, ``source=target``, or several
+        space/comma-separated pairs, optionally followed by slash options.
+        Per-series METHOD= is retained; every other slash option is retained
+        for code generation to reject by name rather than silently ignore."""
+        self.advance()
+        specs = []
+        while not self.at_eof() and not (
+            self.peek().type == TokType.OP and self.peek().value == "/"
+        ):
+            if self.peek().type == TokType.SEMI:
+                self.advance()
+                return specs
+            if self.is_kw_any({"run", "quit", "data", "proc"}):
+                return specs
+            if self.peek().type == TokType.COMMA:
+                self.advance()
+                continue
+            if self.peek().type != TokType.IDENT:
+                # Keep malformed token content attached to the first series;
+                # code generation will reject it with the statement context.
+                if specs:
+                    specs[0].options.setdefault("_tokens", []).append(str(self.advance().value))
+                else:
+                    specs.append(A.ProcExpandConvert(
+                        source="", target="",
+                        options={"_tokens": [str(self.advance().value)]},
+                    ))
+                continue
+            source = self.advance().value.lower()
+            target = source
+            if self.peek().type == TokType.OP and self.peek().value == "=":
+                self.advance()
+                if self.peek().type == TokType.IDENT:
+                    target = self.advance().value.lower()
+                else:
+                    target = ""
+            specs.append(A.ProcExpandConvert(source=source, target=target))
+
+        slash_options = {}
+        if self.peek().type == TokType.OP and self.peek().value == "/":
+            self.advance()
+            extra = []
+            while not self.at_eof():
+                if self.peek().type == TokType.SEMI:
+                    self.advance()
+                    break
+                if self.is_kw_any({"run", "quit", "data", "proc"}):
+                    break
+                if (
+                    self.peek().type == TokType.IDENT
+                    and self.peek(1).type == TokType.OP
+                    and self.peek(1).value == "="
+                ):
+                    key = self.advance().value.lower()
+                    self.advance()
+                    slash_options[key] = self._read_expand_option_value(key)
+                else:
+                    extra.append(str(self.advance().value))
+            if extra:
+                slash_options["_extra"] = extra
+        for spec in specs:
+            spec.options.update(slash_options)
+            method = spec.options.get("method")
+            spec.method = str(method) if method is not None else None
+        return specs
+
+    def _parse_proc_expand(self, options: dict) -> A.ProcStep:
+        """Token-based parser for the deliberately small PROC EXPAND subset.
+
+        Supported structural statements are ID, BY, VAR, CONVERT (plus the
+        intuitive EXPAND alias), OUTPUT OUT=, and WHERE. Unknown statements
+        are retained as explicit unsupported clauses for code generation to
+        reject; they are never silently dropped."""
+        clauses = []
+        while not self.at_eof() and not self.is_kw_any({"run", "quit", "data", "proc"}):
+            if self.peek().type != TokType.IDENT:
+                extra = self._read_expand_tokens()
+                if extra:
+                    clauses.append(("unsupported", extra))
+                continue
+            keyword = self.peek().value.lower()
+            if keyword == "id":
+                clauses.append(("id", self._parse_proc_expand_id()))
+            elif keyword == "by":
+                clauses.append(("by", self._parse_proc_expand_var_or_by("by")))
+            elif keyword == "var":
+                clauses.append(("var", self._parse_proc_expand_var_or_by("var")))
+            elif keyword in ("convert", "expand"):
+                clauses.append((keyword, self._parse_proc_expand_convert(keyword)))
+            elif keyword == "output":
+                clauses.append(("output", self._parse_output_clause()))
+            elif keyword == "where":
+                self.advance()
+                cond = self.parse_expr()
+                clauses.append(("where", cond))
+                if self.peek().type == TokType.SEMI:
+                    self.advance()
+                elif not self.is_kw_any({"run", "quit", "data", "proc"}):
+                    self._read_expand_tokens()
+            else:
+                self.advance()
+                extra = self._read_expand_tokens()
+                clauses.append(("unsupported", [keyword] + extra))
+        if self.is_kw_any({"run", "quit"}):
+            self.advance()
+            self.skip_to_semi()
+        return A.ProcStep(name="expand", options=options, clauses=clauses)
+
     def parse_proc_step(self) -> A.ProcStep:
         self.advance()  # 'proc'
         name = self.advance().value.lower()
@@ -1566,6 +1790,13 @@ class Parser:
                     if paren and self.peek().type == TokType.RPAREN:
                         self.advance()
                     options[key] = vals
+                elif name == "expand":
+                    # Keep parenthesized METHOD= values (for example
+                    # METHOD=SPLINE(NOTAKNOT)) together.  Code generation
+                    # rejects the constrained form explicitly, but the
+                    # parser must not let its tokens masquerade as bare PROC
+                    # options or as a later statement.
+                    options[key] = self._read_expand_option_value(key)
                 else:
                     val = self._read_dotted_name() if self.peek().type == TokType.IDENT else self.advance().value
                     options[key] = val
@@ -1594,6 +1825,8 @@ class Parser:
             return self._parse_proc_fcmp(options)
         if name == "arima":
             return self._parse_proc_arima(options)
+        if name == "expand":
+            return self._parse_proc_expand(options)
 
         clauses = []
         while not self.at_eof() and not self.is_kw("run") and not self.is_kw("quit") and not self.is_kw("data") and not self.is_kw("proc"):
@@ -1897,7 +2130,10 @@ class Parser:
         # stat=name1 name2 ... form maps positionally onto the VAR list at
         # codegen time (var left None, names collected in "names").
         info = {"out": None, "stats": []}
-        while self.peek().type not in (TokType.SEMI, TokType.EOF):
+        while (
+            self.peek().type not in (TokType.SEMI, TokType.EOF)
+            and not self.is_kw_any({"run", "quit", "data", "proc"})
+        ):
             if self.peek().type == TokType.IDENT and self.peek(1).type == TokType.OP and self.peek(1).value == "=":
                 key = self.advance().value.lower()
                 self.advance()
@@ -1924,7 +2160,10 @@ class Parser:
                     info["stats"].append((key, None, names))
             else:
                 self.advance()
-        self.skip_to_semi()
+        if self.peek().type == TokType.SEMI:
+            self.advance()
+        elif not self.is_kw_any({"run", "quit", "data", "proc"}):
+            self.skip_to_semi()
         return info
 
     def _parse_format_bound(self):

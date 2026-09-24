@@ -6112,6 +6112,465 @@ def proc_mi_impute(df: pd.DataFrame, var_names: list, nimpute: int = 5,
     return result
 
 
+# ---------------- PROC EXPAND ----------------
+def _expand_missing_mask(series: pd.Series) -> pd.Series:
+    """SAS-ish missing mask for a Series, including blank character cells."""
+    mask = series.isna()
+    if not pd.api.types.is_numeric_dtype(series):
+        try:
+            text = series.astype("string").str.strip()
+            # Numeric DATA-step input normally reaches us as a float NaN, but
+            # external character-backed frames can spell a SAS missing value
+            # as ".".  Recognize that spelling without treating arbitrary
+            # nonnumeric text as missing.
+            mask = mask | text.eq("").fillna(False) | text.str.startswith(".", na=False)
+        except (TypeError, ValueError):
+            pass
+    return mask
+
+
+def _expand_numeric_series(series: pd.Series, label: str) -> pd.Series:
+    """Coerce a PROC EXPAND numeric column without silently turning invalid
+    nonmissing text into missing values.  SAS numeric missing values remain
+    NaN, while values such as ``"not-a-number"`` are a clear data error."""
+    missing = _expand_missing_mask(series)
+    try:
+        numeric = pd.to_numeric(series, errors="coerce")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"PROC EXPAND: {label} must be numeric; could not coerce its values"
+        ) from exc
+    invalid = ~missing & numeric.isna()
+    if invalid.any():
+        bad = series[invalid].astype(str).unique().tolist()[:3]
+        raise ValueError(
+            f"PROC EXPAND: {label} contains nonnumeric nonmissing value(s): {bad!r}"
+        )
+    try:
+        numeric = numeric.astype(float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"PROC EXPAND: {label} must be numeric") from exc
+    if np.isinf(numeric.to_numpy(dtype=float)).any():
+        raise ValueError(f"PROC EXPAND: {label} contains an infinite value")
+    return numeric
+
+
+def _expand_key_equal(left: tuple, right: tuple) -> bool:
+    """Compare BY-key tuples, treating SAS missing values as equal keys."""
+    for a, b in zip(left, right):
+        a_missing = bool(pd.isna(a)) if not isinstance(a, (list, tuple, np.ndarray)) else False
+        b_missing = bool(pd.isna(b)) if not isinstance(b, (list, tuple, np.ndarray)) else False
+        if a_missing or b_missing:
+            if not (a_missing and b_missing):
+                return False
+            continue
+        try:
+            equal = a == b
+            if isinstance(equal, (bool, np.bool_)):
+                if not bool(equal):
+                    return False
+            else:
+                return False
+        except Exception:
+            if str(a) != str(b):
+                return False
+    return True
+
+
+def _expand_spline_m(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Return natural-spline second derivatives for strictly increasing x."""
+    n = len(x)
+    m = np.zeros(n, dtype=float)
+    if n <= 2:
+        return m
+    h = np.diff(x)
+    diag = 2.0 * (h[:-1] + h[1:])
+    off = h[1:-1]
+    rhs = 6.0 * (
+        (y[2:] - y[1:-1]) / h[1:]
+        - (y[1:-1] - y[:-2]) / h[:-1]
+    )
+    if len(diag) == 1:
+        m[1:-1] = np.asarray([rhs[0] / diag[0]], dtype=float)
+    else:
+        # The system is small (one equation per interior knot) and a direct
+        # solve is clearer than a hand-rolled Thomas implementation.
+        # Strictly increasing x keeps this matrix nonsingular.
+        matrix = np.zeros((len(diag), len(diag)), dtype=float)
+        matrix[np.arange(len(diag)), np.arange(len(diag))] = diag
+        matrix[np.arange(len(off)), np.arange(1, len(diag))] = off
+        matrix[np.arange(1, len(off) + 1), np.arange(len(off))] = off
+        m[1:-1] = np.linalg.solve(matrix, rhs)
+    return m
+
+
+def _expand_spline_point(
+    x: np.ndarray, y: np.ndarray, m: np.ndarray, query: float
+) -> float:
+    """Evaluate one already-solved natural spline at an interior query."""
+    n = len(x)
+    k = int(np.searchsorted(x, query, side="right") - 1)
+    k = max(0, min(k, n - 2))
+    dx = x[k + 1] - x[k]
+    a = (x[k + 1] - query) / dx
+    b = (query - x[k]) / dx
+    return float(
+        a * y[k]
+        + b * y[k + 1]
+        + ((a ** 3 - a) * m[k] + (b ** 3 - b) * m[k + 1]) * (dx ** 2) / 6.0
+    )
+
+
+def _expand_natural_spline(x: np.ndarray, y: np.ndarray, query: np.ndarray) -> np.ndarray:
+    """Small dependency-free natural cubic-spline evaluator.
+
+    Two points use a straight line.  For three or more points this solves
+    the standard tridiagonal natural-spline second-derivative system.  The
+    implementation is intentionally local to PROC EXPAND so the feature does
+    not add a dependency or couple to an unrelated interpolation helper."""
+    n = len(x)
+    if n == 1:
+        return np.full(len(query), y[0], dtype=float)
+    if n == 2:
+        slope = (y[1] - y[0]) / (x[1] - x[0])
+        return y[0] + slope * (query - x[0])
+    m = _expand_spline_m(x, y)
+    return np.asarray([_expand_spline_point(x, y, m, float(q)) for q in query])
+
+
+def _expand_interpolate(
+    x: np.ndarray,
+    y: np.Series,
+    query: np.ndarray,
+    method: str,
+    extrapolate: bool,
+) -> np.ndarray:
+    """Evaluate one numeric series on ``query`` using a documented EXPAND
+    method.  Invalid/missing source values are ignored for interpolation but
+    remain missing when there is no supported way to estimate them."""
+    values = y.to_numpy(dtype=float)
+    valid = np.isfinite(values)
+    vx = x[valid]
+    vy = values[valid]
+    result = np.full(len(query), np.nan, dtype=float)
+    if len(vx) == 0:
+        return result
+    spline_m = _expand_spline_m(vx, vy) if method == "spline" and len(vx) > 2 else None
+
+    for j, q in enumerate(query):
+        pos = int(np.searchsorted(vx, q, side="left"))
+        exact = pos < len(vx) and math.isclose(
+            float(vx[pos]), float(q), rel_tol=1e-12, abs_tol=1e-12
+        )
+        if exact:
+            result[j] = vy[pos]
+            continue
+        if method == "none":
+            continue
+        if pos == 0:
+            if not extrapolate:
+                continue
+            if method == "step":
+                result[j] = vy[0]
+            elif len(vx) >= 2:
+                slope = (vy[1] - vy[0]) / (vx[1] - vx[0])
+                result[j] = vy[0] + slope * (q - vx[0])
+            continue
+        if pos == len(vx):
+            if not extrapolate:
+                continue
+            if method == "step":
+                result[j] = vy[-1]
+            elif len(vx) >= 2:
+                slope = (vy[-1] - vy[-2]) / (vx[-1] - vx[-2])
+                result[j] = vy[-1] + slope * (q - vx[-1])
+            continue
+        if method == "step":
+            result[j] = vy[pos - 1]
+        elif method == "linear":
+            x0, x1 = vx[pos - 1], vx[pos]
+            y0, y1 = vy[pos - 1], vy[pos]
+            result[j] = y0 + (q - x0) * (y1 - y0) / (x1 - x0)
+        elif method == "spline":
+            # The full valid-point natural spline is used for every interior
+            # query.  Its coefficients are solved once per source series,
+            # rather than once per generated observation.
+            if len(vx) == 2:
+                result[j] = _expand_natural_spline(vx, vy, np.asarray([q]))[0]
+            else:
+                result[j] = _expand_spline_point(vx, vy, spline_m, q)
+    return result
+
+
+def proc_expand(
+    df: pd.DataFrame,
+    id_var: str,
+    var_names=None,
+    method: str = "linear",
+    delta: float | None = None,
+    limit: int | None = None,
+    extrapolate: bool = False,
+    by_vars: list | None = None,
+    methods: dict | None = None,
+) -> pd.DataFrame:
+    """Expand numeric time series onto a regular ID grid.
+
+    This runtime supports the compiler's intentionally small PROC EXPAND
+    subset: one numeric ID variable, optional BY groups, numeric series named
+    by ``VAR``/``CONVERT``, ``METHOD=LINEAR|SPLINE|STEP|NONE``, a positive
+    numeric ``DELTA=``, and bounded extrapolation via ``EXTRAPOLATE LIMIT=n``.
+    ``DELTA`` defaults to the median positive input spacing (or ``1`` for a
+    one-row group).  With extrapolation omitted, the output range is exactly
+    the observed ID range; with it, ``LIMIT`` adds that many DELTA steps on
+    each side (one step by default), and supplying ``LIMIT`` without the flag
+    is shorthand for that bounded extrapolation.  Missing source values are
+    used as interpolation knots only where a method can estimate them; they
+    never turn into fabricated values outside the supported range.
+
+    Groups are emitted in first-appearance order and IDs within each group
+    must be finite and strictly increasing.  All original columns are kept;
+    inserted rows receive the current BY values, the generated ID, the
+    converted series, and a last-observation-carried value for other columns.
+    """
+    if id_var not in df.columns:
+        raise ValueError(f"PROC EXPAND: ID variable {id_var!r} was not found in DATA=")
+    if df.columns.duplicated().any():
+        raise ValueError("PROC EXPAND: DATA= has duplicate column names")
+    if len(df) == 0:
+        raise ValueError("PROC EXPAND: DATA= has no observations")
+
+    method_names = {"linear", "spline", "step", "none"}
+    method_aliases = {"join": "linear"}
+    base_method = str(method).lower().strip()
+    base_method = method_aliases.get(base_method, base_method)
+    if base_method not in method_names:
+        raise ValueError(
+            f"PROC EXPAND: unsupported METHOD={str(method).upper()!r}; supported methods are "
+            "LINEAR/JOIN, SPLINE, STEP, and NONE"
+        )
+    if delta is not None:
+        if isinstance(delta, (bool, np.bool_)):
+            raise ValueError("PROC EXPAND: DELTA= must be numeric")
+        try:
+            delta = float(delta)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("PROC EXPAND: DELTA= must be numeric") from exc
+        if not math.isfinite(delta) or delta <= 0:
+            raise ValueError("PROC EXPAND: DELTA= must be a positive finite number")
+    if limit is not None:
+        if isinstance(limit, (bool, np.bool_)):
+            raise ValueError("PROC EXPAND: LIMIT= must be a non-negative integer")
+        try:
+            limit_float = float(limit)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("PROC EXPAND: LIMIT= must be a non-negative integer") from exc
+        if not math.isfinite(limit_float) or limit_float < 0 or not limit_float.is_integer():
+            raise ValueError("PROC EXPAND: LIMIT= must be a non-negative integer")
+        limit = int(limit_float)
+    if not isinstance(extrapolate, (bool, np.bool_)):
+        raise ValueError("PROC EXPAND: EXTRAPOLATE must be a flag")
+    if limit is not None:
+        # Match code generation's documented shorthand: an explicit LIMIT
+        # requests that many bounded extrapolation steps even when the
+        # separate flag was omitted.
+        extrapolate = True
+
+    if isinstance(by_vars, str):
+        by_vars = [by_vars]
+    else:
+        by_vars = list(by_vars or [])
+    missing_by = [name for name in by_vars if name not in df.columns]
+    if missing_by:
+        raise ValueError(
+            f"PROC EXPAND: BY variable(s) not found in DATA=: {missing_by!r}"
+        )
+    if id_var in by_vars:
+        raise ValueError("PROC EXPAND: ID variable cannot also be a BY variable")
+
+    # Normalize the series specification.  Direct runtime callers may pass
+    # plain names; generated code passes (source, target) pairs so CONVERT's
+    # renaming form is represented explicitly.
+    if isinstance(var_names, str):
+        var_names = [var_names]
+    if var_names is None:
+        candidates = []
+        for col in df.columns:
+            if col == id_var or col in by_vars:
+                continue
+            if pd.api.types.is_numeric_dtype(df[col]):
+                candidates.append(col)
+            else:
+                try:
+                    converted = pd.to_numeric(df[col], errors="coerce")
+                except (TypeError, ValueError):
+                    continue
+                if _expand_missing_mask(df[col]).equals(df[col].isna()):
+                    candidates.append(col)
+                elif (~_expand_missing_mask(df[col]) & converted.isna()).sum() == 0:
+                    candidates.append(col)
+        specs = [(name, name) for name in candidates]
+    elif isinstance(var_names, dict):
+        specs = [(str(source), str(target)) for source, target in var_names.items()]
+    else:
+        specs = []
+        for item in var_names:
+            if isinstance(item, (tuple, list)) and len(item) == 2:
+                specs.append((str(item[0]), str(item[1])))
+            else:
+                specs.append((str(item), str(item)))
+    if not specs:
+        raise ValueError("PROC EXPAND: no numeric series variables were selected")
+    if len({target for _source, target in specs}) != len(specs):
+        raise ValueError("PROC EXPAND: duplicate output series names are not allowed")
+    for source, target in specs:
+        if source not in df.columns:
+            raise ValueError(
+                f"PROC EXPAND: series variable {source!r} was not found in DATA="
+            )
+        if target in by_vars or target == id_var:
+            raise ValueError(
+                f"PROC EXPAND: output series {target!r} conflicts with ID/BY variables"
+            )
+
+    methods = methods or {}
+    series_methods = {}
+    for source, target in specs:
+        selected = methods.get(source, methods.get(target, base_method))
+        selected = str(selected).lower().strip()
+        selected = method_aliases.get(selected, selected)
+        if selected not in method_names:
+            raise ValueError(
+                f"PROC EXPAND: unsupported METHOD={selected!r} for {source!r}"
+            )
+        series_methods[source] = selected
+
+    # Keep groups in first-appearance order, including support for repeated
+    # (non-contiguous) group keys.  SAS normally requires sorted BY data, but
+    # accepting this harmless extension avoids surprising row loss while
+    # retaining deterministic group order.
+    group_indices: list[list[int]] = []
+    group_keys: list[tuple] = []
+    for position, (_, row) in enumerate(df.iterrows()):
+        key = tuple(row[name] for name in by_vars) if by_vars else ()
+        found = None
+        for pos, prior in enumerate(group_keys):
+            if _expand_key_equal(prior, key):
+                found = pos
+                break
+        if found is None:
+            group_keys.append(key)
+            group_indices.append([position])
+        else:
+            group_indices[found].append(position)
+
+    all_rows = []
+    original_columns = list(df.columns)
+    output_columns = list(original_columns)
+    for _source, target in specs:
+        if target not in output_columns:
+            output_columns.append(target)
+
+    for group_number, (key, indices) in enumerate(zip(group_keys, group_indices), start=1):
+        block = df.iloc[indices].copy()
+        id_values = _expand_numeric_series(block[id_var], f"ID variable {id_var!r}").to_numpy(dtype=float)
+        if len(id_values) == 0:
+            raise ValueError(f"PROC EXPAND: BY group {group_number} has no observations")
+        if not np.isfinite(id_values).all():
+            raise ValueError(
+                f"PROC EXPAND: ID variable {id_var!r} contains missing or infinite values "
+                f"in BY group {group_number}"
+            )
+        differences = np.diff(id_values)
+        if len(differences) and np.any(differences <= 0):
+            raise ValueError(
+                f"PROC EXPAND: ID variable {id_var!r} must be strictly increasing "
+                f"within each BY group (duplicate/decreasing IDs are unsupported)"
+            )
+
+        group_delta = delta
+        if group_delta is None:
+            group_delta = float(np.median(differences)) if len(differences) else 1.0
+        start = float(id_values[0])
+        end = float(id_values[-1])
+        if extrapolate:
+            extension = 1 if limit is None else int(limit)
+            start -= extension * group_delta
+            end += extension * group_delta
+        span = (end - start) / group_delta
+        if not math.isfinite(span) or span > 1_000_000:
+            raise ValueError(
+                f"PROC EXPAND: requested grid is too large ({span:.0f} intervals)"
+            )
+        count = int(math.floor(span + 1e-10)) + 1
+        grid = start + np.arange(count, dtype=float) * group_delta
+        if count and math.isclose(float(grid[-1]), end, rel_tol=0.0, abs_tol=1e-10 * max(1.0, abs(end))):
+            grid[-1] = end
+
+        numeric_series = {
+            source: _expand_numeric_series(block[source], f"series variable {source!r}")
+            for source, _target in specs
+        }
+        expanded_values = {
+            source: _expand_interpolate(
+                id_values,
+                numeric_series[source],
+                grid,
+                series_methods[source],
+                extrapolate,
+            )
+            for source, _target in specs
+        }
+        for query_index, target_id in enumerate(grid):
+            # Exact source rows are copied first so unrelated columns and
+            # their original values remain intact.  For inserted rows,
+            # carry the most recent non-time row forward, but do not invent
+            # values before the first observation.
+            exact_pos = int(np.searchsorted(id_values, target_id, side="left"))
+            exact = (
+                exact_pos < len(id_values)
+                and math.isclose(
+                    float(id_values[exact_pos]), float(target_id),
+                    rel_tol=1e-12, abs_tol=1e-12,
+                )
+            )
+            if exact:
+                row = block.iloc[exact_pos].to_dict()
+            else:
+                row = {column: np.nan for column in original_columns}
+                prior_pos = int(np.searchsorted(id_values, target_id, side="right") - 1)
+                if prior_pos >= 0:
+                    prior = block.iloc[prior_pos]
+                    for column in original_columns:
+                        if column == id_var or column in by_vars:
+                            continue
+                        row[column] = prior[column]
+                if by_vars:
+                    for name, value in zip(by_vars, key):
+                        row[name] = value
+            row[id_var] = float(target_id)
+            for source, target in specs:
+                row[target] = expanded_values[source][query_index]
+            all_rows.append(row)
+
+    result = pd.DataFrame(all_rows, columns=output_columns)
+    # Keep a stable, ordinary RangeIndex even when input frames came from a
+    # filtered/sorted source; this mirrors a newly-created WORK data set.
+    result = result.reset_index(drop=True)
+    inferred_note = "inferred" if delta is None else f"{delta:g}"
+    print("The EXPAND Procedure")
+    print(
+        f"ID: {id_var}   Method: {base_method.upper()}   "
+        f"DELTA: {inferred_note}   Groups: {len(group_indices)}"
+    )
+    print(f"Output observations: {len(result)}")
+    return result
+
+
+# Compatibility/readability alias for callers that use the naming pattern of
+# the other statistical PROC runtime helpers.
+proc_expand_fit = proc_expand
+
+
 # ---------------- PROC ARIMA ----------------
 def proc_arima_fit(df: pd.DataFrame, var: str, order: tuple = (0, 0, 0),
                     lead: int | None = None) -> pd.DataFrame | None:

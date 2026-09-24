@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 import itertools
+import math
 import os
 import re
 
@@ -1371,6 +1372,8 @@ class CodeGen:
             self._gen_proc_mixed(proc)
         elif name == "timeseries":
             self._gen_proc_timeseries(proc)
+        elif name == "expand":
+            self._gen_proc_expand(proc)
         elif name == "pls":
             self._gen_proc_pls(proc)
         elif name == "nlin":
@@ -4184,6 +4187,253 @@ class CodeGen:
         self.w(f"_fcst = _r.proc_arima_fit(_df, {var!r}, order={order!r}, lead={lead!r})")
         if forecast and forecast.get("out"):
             self._store_out(forecast.get("out_raw"), forecast["out"], "_fcst")
+
+    def _gen_proc_expand(self, proc: A.ProcStep):
+        """PROC EXPAND: numeric time-index interpolation/expansion.
+
+        This is intentionally a small, explicit compiler subset rather than
+        a source-text rewrite of the full SAS/ETS grammar.  The generated
+        step delegates the numerical work to runtime.proc_expand and keeps
+        all syntax/option validation here so unsupported forms fail during
+        compilation with a useful message.
+        """
+        data_raw = proc.options.get("data")
+        if not isinstance(data_raw, str) or not data_raw.strip():
+            raise CodegenError("PROC EXPAND requires an explicit DATA= dataset")
+        dsname = normalize_dsname(data_raw)
+
+        allowed_options = {
+            "data", "out", "method", "delta", "limit", "extrapolate",
+            # These are the standard dataset options understood by the
+            # common PROC filter helper and are harmless here.
+            "obs", "firstobs",
+        }
+        unknown_options = sorted(set(proc.options) - allowed_options)
+        if unknown_options:
+            raise CodegenError(
+                "PROC EXPAND: unsupported option(s) "
+                + ", ".join(name.upper() + "=" for name in unknown_options)
+                + "; supported options are DATA=, OUT=, METHOD=, DELTA=, "
+                "LIMIT=, and EXTRAPOLATE"
+            )
+
+        def parse_method(raw, where="METHOD="):
+            if raw is None:
+                return None
+            if not isinstance(raw, str):
+                raise CodegenError(f"PROC EXPAND: {where} must be a method name")
+            value = raw.strip().lower()
+            if "(" in value or ")" in value:
+                raise CodegenError(
+                    f"PROC EXPAND: constrained {where}SPLINE(...) is not supported; "
+                    "use METHOD=SPLINE, METHOD=LINEAR/JOIN, METHOD=STEP, or METHOD=NONE"
+                )
+            aliases = {
+                "linear": "linear",
+                # JOIN is real SAS's name for the piecewise-linear curve;
+                # LINEAR is the clearer compiler spelling.
+                "join": "linear",
+                "step": "step",
+                "none": "none",
+                "spline": "spline",
+            }
+            if value not in aliases:
+                raise CodegenError(
+                    f"PROC EXPAND: unsupported {where}{str(raw).upper()!r}; supported methods are "
+                    "LINEAR/JOIN, SPLINE, STEP, and NONE"
+                )
+            return aliases[value]
+
+        method = parse_method(proc.options.get("method"), "METHOD=") or "linear"
+
+        delta_raw = proc.options.get("delta")
+        delta = None
+        if delta_raw is not None:
+            if isinstance(delta_raw, bool):
+                raise CodegenError("PROC EXPAND: DELTA= must be a positive numeric value")
+            try:
+                delta = float(delta_raw)
+            except (TypeError, ValueError) as exc:
+                raise CodegenError(
+                    f"PROC EXPAND: DELTA= must be a positive numeric value, got {delta_raw!r}"
+                ) from exc
+            if not math.isfinite(delta) or delta <= 0:
+                raise CodegenError(
+                    f"PROC EXPAND: DELTA= must be a positive finite number, got {delta_raw!r}"
+                )
+
+        limit_raw = proc.options.get("limit")
+        limit = None
+        if limit_raw is not None:
+            if isinstance(limit_raw, bool):
+                raise CodegenError("PROC EXPAND: LIMIT= must be a non-negative integer")
+            try:
+                limit_float = float(limit_raw)
+            except (TypeError, ValueError) as exc:
+                raise CodegenError(
+                    f"PROC EXPAND: LIMIT= must be a non-negative integer, got {limit_raw!r}"
+                ) from exc
+            if not math.isfinite(limit_float) or limit_float < 0 or not limit_float.is_integer():
+                raise CodegenError(
+                    f"PROC EXPAND: LIMIT= must be a non-negative integer, got {limit_raw!r}"
+                )
+            limit = int(limit_float)
+
+        extrapolate_opt = proc.options.get("extrapolate")
+        if not isinstance(extrapolate_opt, (bool, type(None))):
+            raise CodegenError("PROC EXPAND: EXTRAPOLATE is a flag and takes no value")
+        extrapolate = bool(extrapolate_opt)
+        if limit is not None:
+            # LIMIT= is a bounded-extrapolation shorthand in this subset:
+            # supplying it enables EXTRAPOLATE with that many DELTA steps on
+            # each side.  Explicit EXTRAPOLATE remains useful when the
+            # default one-step extension is desired or LIMIT=0 is supplied.
+            extrapolate = True
+
+        # OUTPUT OUT= is accepted as the familiar dual form, but an OUT= is
+        # still mandatory: this procedure's result is a transformed data set.
+        if len([key for key, _ in proc.clauses if key == "output"]) > 1:
+            raise CodegenError("PROC EXPAND supports only one OUTPUT statement")
+        output_clause = self._clause(proc, "output")
+        out = None
+        out_raw = None
+        if output_clause is not None:
+            if output_clause.get("stats"):
+                raise CodegenError(
+                    "PROC EXPAND: OUTPUT statistics are not supported; use OUTPUT OUT= only"
+                )
+            out = output_clause.get("out")
+            out_raw = output_clause.get("out_raw")
+        if isinstance(proc.options.get("out"), str):
+            option_out = normalize_dsname(proc.options["out"])
+            if out is not None and out != option_out:
+                raise CodegenError(
+                    "PROC EXPAND: conflicting OUT= and OUTPUT OUT= dataset names"
+                )
+            out = option_out
+            out_raw = proc.options["out"]
+        if not out:
+            raise CodegenError("PROC EXPAND requires an explicit OUT= dataset")
+
+        # ID is a structured AST clause, rather than a raw source fragment.
+        id_clauses = [value for key, value in proc.clauses if key == "id"]
+        if len(id_clauses) != 1:
+            raise CodegenError("PROC EXPAND requires exactly one ID time variable")
+        id_clause = id_clauses[0]
+        if not isinstance(id_clause, A.ProcExpandId) or not id_clause.variable:
+            raise CodegenError("PROC EXPAND requires an ID time variable")
+        if id_clause.interval is not None or id_clause.options:
+            raise CodegenError(
+                "PROC EXPAND: ID INTERVAL= and other ID options are not supported; "
+                "use a numeric ID variable and DELTA="
+            )
+        id_var = id_clause.variable
+
+        by_clause = self._clause(proc, "by")
+        by_vars = []
+        if by_clause is not None:
+            names, extra = by_clause
+            if extra:
+                raise CodegenError(
+                    "PROC EXPAND: DESCENDING/malformed BY syntax is not supported"
+                )
+            by_vars = list(names)
+            if not by_vars:
+                raise CodegenError("PROC EXPAND: BY statement must name at least one variable")
+        if len([key for key, _ in proc.clauses if key == "by"]) > 1:
+            raise CodegenError("PROC EXPAND supports only one BY statement")
+
+        # VAR is a convenient compiler extension alongside real SAS's
+        # CONVERT statement.  If neither is present, runtime selects all
+        # numeric columns except ID/BY, matching real PROC EXPAND's useful
+        # default behavior.
+        var_clause = self._clause(proc, "var")
+        if var_clause is not None:
+            names, extra = var_clause
+            if extra:
+                raise CodegenError("PROC EXPAND: malformed VAR statement")
+            if not names:
+                raise CodegenError("PROC EXPAND: VAR statement must name at least one variable")
+            if len(set(names)) != len(names):
+                raise CodegenError("PROC EXPAND: VAR statement names a variable more than once")
+        else:
+            names = []
+        if len([key for key, _ in proc.clauses if key == "var"]) > 1:
+            raise CodegenError("PROC EXPAND supports only one VAR statement")
+
+        convert_specs = []
+        methods = {}
+        for key, value in proc.clauses:
+            if key not in ("convert", "expand"):
+                continue
+            if not isinstance(value, list) or not value:
+                raise CodegenError("PROC EXPAND: CONVERT/EXPAND statement names no variable")
+            for spec in value:
+                if not isinstance(spec, A.ProcExpandConvert) or not spec.source or not spec.target:
+                    raise CodegenError("PROC EXPAND: malformed CONVERT/EXPAND variable specification")
+                unsupported = sorted(
+                    opt for opt in spec.options
+                    if opt not in ("method",)
+                )
+                if unsupported:
+                    raise CodegenError(
+                        "PROC EXPAND: unsupported CONVERT option(s): "
+                        + ", ".join(unsupported)
+                    )
+                series_method = parse_method(spec.method, "CONVERT METHOD=") or method
+                if spec.source in methods:
+                    raise CodegenError(
+                        f"PROC EXPAND: variable {spec.source!r} is listed more than once"
+                    )
+                methods[spec.source] = series_method
+                convert_specs.append((spec.source, spec.target))
+
+        if len({target for _source, target in convert_specs}) != len(convert_specs):
+            raise CodegenError("PROC EXPAND: CONVERT/EXPAND output names must be unique")
+        if names and convert_specs:
+            raise CodegenError(
+                "PROC EXPAND: use VAR or CONVERT/EXPAND to name series, not both"
+            )
+        if names:
+            specs = [(name, name) for name in names]
+            methods = {name: method for name in names}
+        elif convert_specs:
+            specs = convert_specs
+        else:
+            specs = None
+            methods = {}
+
+        if id_var in by_vars:
+            raise CodegenError("PROC EXPAND: ID variable cannot also be a BY variable")
+        for source, target in (specs or []):
+            if source in by_vars or target in by_vars:
+                raise CodegenError(
+                    "PROC EXPAND: BY variables cannot also be converted series variables"
+                )
+            if source == id_var or target == id_var:
+                raise CodegenError("PROC EXPAND: ID variable cannot be a converted series variable")
+
+        unsupported_clauses = [
+            (key, value) for key, value in proc.clauses
+            if key not in ("id", "by", "var", "convert", "expand", "output", "where")
+        ]
+        if unsupported_clauses:
+            key, value = unsupported_clauses[0]
+            detail = ""
+            if isinstance(value, (list, tuple)) and value:
+                detail = ": " + " ".join(str(item) for item in value)
+            raise CodegenError(
+                f"PROC EXPAND: unsupported statement {str(key).upper()!r}{detail}"
+            )
+
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_df = _r.proc_expand(_df, {id_var!r}, {specs!r}, "
+            f"method={method!r}, delta={delta!r}, limit={limit!r}, "
+            f"extrapolate={extrapolate!r}, by_vars={by_vars!r}, methods={methods!r})"
+        )
+        self._store_out(out_raw, out, "_df")
 
     def _gen_proc_timeseries(self, proc: A.ProcStep):
         """PROC TIMESERIES, scoped down hard to decomposing an already
