@@ -3870,9 +3870,11 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
     The model is ``y* = X beta + epsilon`` with ``epsilon ~ N(0, sigma^2)``.
     An exact observation contributes the normal density.  A lower-censored
     observation at ``L`` contributes ``Phi((L-mu)/sigma)``; an upper-
-    censored observation at ``U`` contributes ``1-Phi((U-mu)/sigma)``.  If
-    both finite bounds are supplied, observations strictly between them are
-    interval-censored and contribute the corresponding normal probability.
+    censored observation at ``U`` contributes ``1-Phi((U-mu)/sigma)``.  In
+    the endpoint form, two finite, distinct endpoints contribute the
+    corresponding normal interval probability; fixed LOWER/UPPER options
+    instead classify observations outside their limits as one-sided censored
+    and leave interior observations exact.
 
     The canonical compiler syntax (``MODEL y = x1 x2;`` with no explicit
     bound) is an uncensored normal regression.  ``lower_bound``/``upper_bound``
@@ -3892,8 +3894,8 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
     observation/censoring counts, and the estimated latent scale.
 
     Scope cuts: normal errors with a homoskedastic scale only; no
-    CLASS/STRATA/weights, variable censoring bounds, alternative
-    distributions, or explicit NOINT model option.  The public subset is
+    CLASS/STRATA/weights, alternative distributions, or explicit NOINT model
+    option.  The public subset is
     documented in README.md and validated by ``_gen_proc_tobit``.
     """
     from scipy.optimize import minimize
@@ -3918,6 +3920,11 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
         raise RuntimeError("PROC TOBIT: at least one predictor is required")
     if not y:
         raise RuntimeError("PROC TOBIT: a response variable is required")
+    y = str(y).lower()
+    if censor_var is not None:
+        censor_var = str(censor_var).lower()
+    if lower_var is not None:
+        lower_var = str(lower_var).lower()
     censor_side = str(censor_side).lower()
     if censor_side not in {"left", "right"}:
         raise RuntimeError(
@@ -3951,8 +3958,9 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
                 "values are not valid MODEL, bound, or censoring variables"
             )
         converted = pd.to_numeric(work[name], errors="coerce")
-        invalid_finite = converted.notna() & ~np.isfinite(converted.to_numpy(dtype=float))
-        if np.any(invalid_finite.to_numpy()):
+        numeric_values = converted.to_numpy(dtype=float, na_value=np.nan)
+        invalid_finite = converted.notna().to_numpy() & ~np.isfinite(numeric_values)
+        if np.any(invalid_finite):
             raise RuntimeError(
                 f"PROC TOBIT: variable {name!r} contains a non-finite numeric value"
             )
@@ -3964,7 +3972,11 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
     # endpoint is meaningful left-censoring information in the endpoint form.
     if lower_var:
         lower_nonmissing = work[lower_var].notna()
-        if np.any(np.isinf(work.loc[lower_nonmissing, lower_var].to_numpy(dtype=float))):
+        if np.any(np.isinf(
+            work.loc[lower_nonmissing, lower_var].to_numpy(
+                dtype=float, na_value=np.nan
+            )
+        )):
             raise RuntimeError(
                 f"PROC TOBIT: lower endpoint variable {lower_var!r} contains "
                 "a non-finite value"
@@ -4020,7 +4032,7 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
     lower = np.full(n, -np.inf, dtype=float)
     upper = np.full(n, np.inf, dtype=float)
     if censor_var is not None:
-        status = sub[censor_var].to_numpy(dtype=float)
+        status = sub[censor_var].to_numpy(dtype=float, na_value=np.nan)
         try:
             censor_value_num = float(censor_value)
         except (TypeError, ValueError, OverflowError):
@@ -4029,7 +4041,10 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
             ) from None
         if not np.isfinite(censor_value_num):
             raise RuntimeError("PROC TOBIT: censoring value must be finite")
-        censored = np.isclose(status, censor_value_num, rtol=0.0, atol=1e-12)
+        # SAS compares numeric values for equality.  Do not use np.isclose:
+        # a status value merely near the requested value must remain an
+        # ordinary (uncensored) observation.
+        censored = status == censor_value_num
         if not censored.any() or censored.all():
             raise RuntimeError(
                 "PROC TOBIT: the censoring status variable must contain both "
@@ -4042,7 +4057,7 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
             upper[censored] = y_values[censored]
             kind[censored] = 2
     elif lower_var is not None:
-        lower_values = sub[lower_var].to_numpy(dtype=float)
+        lower_values = sub[lower_var].to_numpy(dtype=float, na_value=np.nan)
         if np.isinf(lower_values).any():
             raise RuntimeError(
                 f"PROC TOBIT: lower endpoint variable {lower_var!r} contains "
@@ -4102,6 +4117,17 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
             kind[y_values <= lower[0] + tol] = 1
         if np.isfinite(upper[0]):
             kind[y_values >= upper[0] - tol] = 2
+
+    # LOWER=/UPPER= OUTPUT values describe the effective censoring endpoints.
+    # In endpoint MODEL syntax the observed response is the upper endpoint for
+    # every row, including an exact row; a missing lower endpoint is reported
+    # as the response value that acts as the left-censoring threshold.
+    output_lower = lower.copy()
+    output_upper = upper.copy()
+    if lower_var is not None:
+        output_lower[:] = lower_values
+        output_lower[np.isnan(lower_values)] = y_values[np.isnan(lower_values)]
+        output_upper[:] = y_values
 
     if not np.any(kind == 0) and not np.any(kind == 3):
         raise RuntimeError(
@@ -4183,10 +4209,14 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
             # log(Phi(zu)-Phi(zl)), evaluated without subtracting two tiny
             # probabilities in the far tails.
             delta = np.minimum(log_cl - log_cu, -1e-12)
-            ll[interval] = log_cu + np.log(-np.expm1(delta))
+            log_mass = log_cu + np.log(-np.expm1(delta))
+            ll[interval] = log_mass
             phi_l = np.exp(-0.5 * zl * zl) / np.sqrt(2.0 * np.pi)
             phi_u = np.exp(-0.5 * zu * zu) / np.sqrt(2.0 * np.pi)
-            mass = np.maximum(ndtr(zu) - ndtr(zl), 1e-300)
+            # Reuse the stable log calculation.  Subtracting two ndtr values
+            # directly can underflow for a narrow far-tail interval even when
+            # log_mass itself is perfectly finite.
+            mass = np.exp(np.maximum(log_mass, np.log(np.finfo(float).tiny)))
             grad_beta[interval] = (
                 (phi_l - phi_u) / mass / sigma
             )[:, None] * X[interval]
@@ -4377,7 +4407,10 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
     print("The TOBIT Procedure")
     print()
     if censor_var is not None:
-        print(f"Censoring variable: {censor_var} (value {float(censor_value):g})")
+        print(
+            f"Censoring variable: {censor_var} (value {float(censor_value):g}) "
+            f"[side={censor_side.upper()}]"
+        )
     elif lower_var is not None:
         print(f"Censoring form: lower endpoint variable {lower_var}")
     elif lower_bound is not None or upper_bound is not None:
@@ -4430,9 +4463,11 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
         return None
 
     mu = X_original @ beta
-    # P= is the latent linear predictor (see aliases below).  PREDICTED is
-    # retained as a boundary-clipped display value for the optional extended
-    # output surface; it is deliberately not used for P= or RESIDUAL=.
+    # P= and XBETA= retain this compiler's regression-PROCs convention: they
+    # are the unadjusted latent linear predictor.  PREDICTED= is the
+    # censoring-adjusted median/display value and is clipped to an active
+    # one- or two-sided support.  Keeping the distinction is useful when a
+    # caller needs both the latent score and the bounded prediction.
     predicted = mu.copy()
     finite_lower = np.isfinite(lower)
     finite_upper = np.isfinite(upper)
@@ -4446,24 +4481,49 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
     pdf_l = np.where(finite_lower, np.exp(-0.5 * zl * zl) / np.sqrt(2.0 * np.pi), 0.0)
     cdf_u = np.where(finite_upper, ndtr(zu), 1.0)
     pdf_u = np.where(finite_upper, np.exp(-0.5 * zu * zu) / np.sqrt(2.0 * np.pi), 0.0)
-    mass = np.maximum(cdf_u - cdf_l, 1e-300)
+    mass = np.ones(n, dtype=float)
+    both_finite = finite_lower & finite_upper
+    lower_only = finite_lower & ~finite_upper
+    upper_only = ~finite_lower & finite_upper
+    mass[lower_only] = np.maximum(1.0 - cdf_l[lower_only], 1e-300)
+    mass[upper_only] = np.maximum(cdf_u[upper_only], 1e-300)
+    if np.any(both_finite):
+        log_cl = log_ndtr(zl[both_finite])
+        log_cu = log_ndtr(zu[both_finite])
+        delta = np.minimum(log_cl - log_cu, -1e-12)
+        log_mass = log_cu + np.log(-np.expm1(delta))
+        mass[both_finite] = np.exp(
+            np.maximum(log_mass, np.log(np.finfo(float).tiny))
+        )
+    # MEAN/EXPECTED is the probability-weighted expected observed response
+    # under the fitted censoring mechanism.  The endpoint terms account for
+    # observations in the censored tails; interior exact rows retain mu.
     lower_contribution = np.zeros(n, dtype=float)
     upper_contribution = np.zeros(n, dtype=float)
     lower_contribution[finite_lower] = lower[finite_lower] * cdf_l[finite_lower]
     upper_contribution[finite_upper] = upper[finite_upper] * (1.0 - cdf_u[finite_upper])
-    expected = lower_contribution + mu * mass + sigma * (pdf_l - pdf_u) + upper_contribution
+    expected = (
+        lower_contribution
+        + mu * mass
+        + sigma * (pdf_l - pdf_u)
+        + upper_contribution
+    )
     probability = np.full(n, np.nan, dtype=float)
     probability[kind == 0] = 1.0
     probability[kind == 1] = cdf_l[kind == 1]
     probability[kind == 2] = ndtr((mu[kind == 2] - upper[kind == 2]) / sigma)
-    probability[kind == 3] = 1.0
+    probability[kind == 3] = mass[kind == 3]
 
     result = df.iloc[keep_positions].copy()
+    censor_codes = np.zeros(n, dtype=float)
+    censor_codes[kind == 2] = 1.0  # right-censored
+    censor_codes[kind == 1] = 2.0  # left-censored
+    censor_codes[kind == 3] = 3.0  # interval-censored
     aliases = {
-        # P= follows the regression-PROCs in this compiler: it is the fitted
-        # latent linear predictor X*beta, including on censored rows.  Keep
-        # PREDICTED as an explicit extension for callers that want the
-        # boundary-clipped display value; it is not used to define P.
+        # P= is the latent linear predictor, matching the other regression
+        # PROCs in this compiler.  PREDICTED= is the optional bounded
+        # censoring-adjusted prediction; XBETA/ETA expose the latent value
+        # explicitly as well.  RESIDUAL uses the latent predictor.
         "p": mu,
         "pred": mu,
         "predicted": predicted,
@@ -4476,10 +4536,10 @@ def proc_tobit_fit(df: pd.DataFrame, y: str, xs: list,
         "r": y_values - mu,
         "prob": probability,
         "probability": probability,
-        "censored": (kind != 0).astype(float),
-        "censor": (kind != 0).astype(float),
-        "lower": np.where(finite_lower, lower, np.nan),
-        "upper": np.where(finite_upper, upper, np.nan),
+        "censored": censor_codes,
+        "censor": censor_codes,
+        "lower": np.where(np.isfinite(output_lower), output_lower, np.nan),
+        "upper": np.where(np.isfinite(output_upper), output_upper, np.nan),
         "scale": np.full(n, sigma),
         "sigma": np.full(n, sigma),
     }
