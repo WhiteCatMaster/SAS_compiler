@@ -2034,7 +2034,22 @@ class CodeGen:
                     self.w(f"_r.proc_freq_chisq_oneway(_freq_df, {variables[0]!r})")
         self.indent -= 1
         if out:
-            self._store_out(output_clause.get("out_raw"), out, "pd.DataFrame(_freq_rows)")
+            # Keep the output dataset's schema useful even when the filtered
+            # input has no observations (SAS still creates the variables).
+            output_columns = list(by_vars)
+            for variables in parsed_requests:
+                output_columns.extend(variables)
+                output_columns.extend([
+                    "count", "frequency", "percent",
+                    "cumulative_frequency", "cumulative_percent",
+                    "row_percent", "column_percent", "row_total", "column_total",
+                ])
+            output_columns = list(dict.fromkeys(output_columns))
+            self.w("_freq_output = pd.DataFrame(_freq_rows)")
+            self.w(
+                f"if _freq_output.empty: _freq_output = pd.DataFrame(columns={output_columns!r})"
+            )
+            self._store_out(output_clause.get("out_raw"), out, "_freq_output")
 
     def _gen_proc_transpose(self, proc: A.ProcStep):
         dsname = self._resolve_ds(proc)
