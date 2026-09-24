@@ -13382,6 +13382,90 @@ def proc_power_onesamplemeans(meandiff: float, stddev: float, alpha: float = 0.0
 
 
 # ---------------- PROC SGPLOT ----------------
+def _sgplot_draw_one(ax, df: pd.DataFrame, p: dict):
+    """Draw one parsed SGPLOT-style plot dict onto an existing Axes.
+
+    Shared by PROC SGPLOT (single axes) and PROC SGPANEL (one axes per
+    panel cell). Returns the (xlabel, ylabel) the plot suggests; the
+    caller applies the last non-None pair."""
+    kind = p["kind"]
+    xlabel = ylabel = None
+    if kind == "scatter":
+        sub = df[[p["x"], p["y"]]].dropna()
+        ax.scatter(sub[p["x"]], sub[p["y"]])
+        xlabel, ylabel = p["x"], p["y"]
+    elif kind == "series":
+        sub = df[[p["x"], p["y"]]].dropna().sort_values(p["x"])
+        ax.plot(sub[p["x"]], sub[p["y"]])
+        xlabel, ylabel = p["x"], p["y"]
+    elif kind == "vbar":
+        cat = p["category"]
+        if p.get("response"):
+            agg = df.groupby(cat, dropna=False)[p["response"]].sum()
+            ylabel = p["response"]
+        else:
+            agg = df[cat].value_counts()
+            ylabel = "Count"
+        ax.bar([str(v) for v in agg.index], agg.values)
+        xlabel = cat
+    elif kind == "hbar":
+        cat = p["category"]
+        if p.get("response"):
+            agg = df.groupby(cat, dropna=False)[p["response"]].sum()
+            xlabel = p["response"]
+        else:
+            agg = df[cat].value_counts()
+            xlabel = "Count"
+        ax.barh([str(v) for v in agg.index], agg.values)
+        ylabel = cat
+    elif kind == "histogram":
+        var = p["var"]
+        ax.hist(df[var].dropna())
+        xlabel, ylabel = var, "Count"
+    elif kind == "density":
+        var = p["var"]
+        sub = pd.to_numeric(df[var], errors="coerce").dropna()
+        if len(sub) > 1 and sub.nunique() > 1:
+            try:
+                from scipy.stats import gaussian_kde as _kde
+
+                xs = pd.Series(
+                    [sub.min() + (sub.max() - sub.min()) * i / 199 for i in range(200)]
+                )
+                ax.plot(xs, _kde(sub)(xs))
+            except Exception:
+                ax.hist(sub, density=True)
+        else:
+            ax.hist(sub, density=True)
+        xlabel, ylabel = var, "Density"
+    elif kind in ("vbox", "hbox"):
+        var = p["var"]
+        orientation = "vertical" if kind == "vbox" else "horizontal"
+        cat = p.get("category")
+        if cat:
+            sub = df[[var, cat]].dropna()
+            levels = sorted(sub[cat].unique(), key=str)
+            data = [sub.loc[sub[cat] == lvl, var] for lvl in levels]
+            tick_labels = [str(lvl) for lvl in levels]
+            ax.boxplot(data, orientation=orientation, tick_labels=tick_labels)
+            if kind == "vbox":
+                xlabel, ylabel = cat, var
+            else:
+                xlabel, ylabel = var, cat
+        else:
+            ax.boxplot(df[var].dropna(), orientation=orientation)
+            if kind == "vbox":
+                ylabel = var
+            else:
+                xlabel = var
+    elif kind == "refline":
+        for v in p.get("values", []):
+            ax.axvline(v)
+    else:
+        raise ValueError(f"unsupported PROC SGPLOT statement kind: {kind!r}")
+    return xlabel, ylabel
+
+
 def proc_sgplot_render(df: pd.DataFrame, plots: list, out_path: str, title: str | None = None):
     """Render one or more overlaid SGPLOT-style plot statements onto a
     single figure and save it as a PNG (there is no interactive display
@@ -13393,80 +13477,11 @@ def proc_sgplot_render(df: pd.DataFrame, plots: list, out_path: str, title: str 
     fig, ax = plt.subplots()
     xlabel = ylabel = None
     for p in plots:
-        kind = p["kind"]
-        if kind == "scatter":
-            sub = df[[p["x"], p["y"]]].dropna()
-            ax.scatter(sub[p["x"]], sub[p["y"]])
-            xlabel, ylabel = p["x"], p["y"]
-        elif kind == "series":
-            sub = df[[p["x"], p["y"]]].dropna().sort_values(p["x"])
-            ax.plot(sub[p["x"]], sub[p["y"]])
-            xlabel, ylabel = p["x"], p["y"]
-        elif kind == "vbar":
-            cat = p["category"]
-            if p.get("response"):
-                agg = df.groupby(cat, dropna=False)[p["response"]].sum()
-                ylabel = p["response"]
-            else:
-                agg = df[cat].value_counts()
-                ylabel = "Count"
-            ax.bar([str(v) for v in agg.index], agg.values)
-            xlabel = cat
-        elif kind == "hbar":
-            cat = p["category"]
-            if p.get("response"):
-                agg = df.groupby(cat, dropna=False)[p["response"]].sum()
-                xlabel = p["response"]
-            else:
-                agg = df[cat].value_counts()
-                xlabel = "Count"
-            ax.barh([str(v) for v in agg.index], agg.values)
-            ylabel = cat
-        elif kind == "histogram":
-            var = p["var"]
-            ax.hist(df[var].dropna())
-            xlabel, ylabel = var, "Count"
-        elif kind == "density":
-            var = p["var"]
-            sub = pd.to_numeric(df[var], errors="coerce").dropna()
-            if len(sub) > 1 and sub.nunique() > 1:
-                try:
-                    from scipy.stats import gaussian_kde as _kde
-
-                    xs = pd.Series(
-                        [sub.min() + (sub.max() - sub.min()) * i / 199 for i in range(200)]
-                    )
-                    ax.plot(xs, _kde(sub)(xs))
-                except Exception:
-                    ax.hist(sub, density=True)
-            else:
-                ax.hist(sub, density=True)
-            xlabel, ylabel = var, "Density"
-        elif kind in ("vbox", "hbox"):
-            var = p["var"]
-            orientation = "vertical" if kind == "vbox" else "horizontal"
-            cat = p.get("category")
-            if cat:
-                sub = df[[var, cat]].dropna()
-                levels = sorted(sub[cat].unique(), key=str)
-                data = [sub.loc[sub[cat] == lvl, var] for lvl in levels]
-                tick_labels = [str(lvl) for lvl in levels]
-                ax.boxplot(data, orientation=orientation, tick_labels=tick_labels)
-                if kind == "vbox":
-                    xlabel, ylabel = cat, var
-                else:
-                    xlabel, ylabel = var, cat
-            else:
-                ax.boxplot(df[var].dropna(), orientation=orientation)
-                if kind == "vbox":
-                    ylabel = var
-                else:
-                    xlabel = var
-        elif kind == "refline":
-            for v in p.get("values", []):
-                ax.axvline(v)
-        else:
-            raise ValueError(f"unsupported PROC SGPLOT statement kind: {kind!r}")
+        xl, yl = _sgplot_draw_one(ax, df, p)
+        # A plot that suggests no label (e.g. a bare VBOX) must not clobber
+        # a label an earlier overlaid plot set -- preserve the old merge.
+        xlabel = xl if xl is not None else xlabel
+        ylabel = yl if yl is not None else ylabel
     if xlabel:
         ax.set_xlabel(xlabel)
     if ylabel:
@@ -14480,3 +14495,1056 @@ def _ods_pdf_atexit_restore():
 atexit.register(_ods_html_atexit_restore)
 atexit.register(_ods_rtf_atexit_restore)
 atexit.register(_ods_pdf_atexit_restore)
+
+
+# ---------------------------------------------------------------------------
+# New procedures, part 1: utilities (COPY, PRINTTO, JSON, HTTP).
+# ---------------------------------------------------------------------------
+
+def proc_copy(datasets: dict, in_lib: str = "work", out_lib: str = "work",
+              select: list | None = None, exclude: list | None = None) -> int:
+    """PROC COPY: copy datasets between (WORK-style) libraries.
+
+    Libraries are the flat-name prefixes this compiler uses (`mylib.foo`
+    lives in ``_DS`` as ``mylib_foo``; ``WORK`` members carry no prefix).
+    SELECT names members to copy (default: every member of IN=); EXCLUDE
+    names members to skip. SELECT and EXCLUDE are mutually exclusive, as
+    in real SAS. Missing SELECT members produce a WARNING and are skipped
+    rather than aborting the step. Returns the number of datasets copied.
+    """
+    print("The COPY Procedure")
+    in_lib = str(in_lib).lower()
+    out_lib = str(out_lib).lower()
+    select = [str(s).lower() for s in (select or [])]
+    exclude = [str(s).lower() for s in (exclude or [])]
+    if select and exclude:
+        raise ValueError("PROC COPY: SELECT and EXCLUDE are mutually exclusive")
+    in_prefix = "" if in_lib == "work" else in_lib + "_"
+    out_prefix = "" if out_lib == "work" else out_lib + "_"
+    members: dict[str, str] = {}
+    for flat in datasets:
+        if in_prefix:
+            if flat.startswith(in_prefix) and len(flat) > len(in_prefix):
+                members[flat[len(in_prefix):].lower()] = flat
+        else:
+            members[str(flat).lower()] = flat
+    if select:
+        wanted = list(select)
+    else:
+        wanted = sorted(members)
+    if exclude:
+        drop = set(exclude)
+        wanted = [m for m in wanted if m not in drop]
+    copied = 0
+    for member in wanted:
+        if member not in members:
+            print(f"WARNING: PROC COPY member {member.upper()} not found in {in_lib.upper()}; skipped.")
+            continue
+        src = members[member]
+        dst = (out_prefix + member) if out_prefix else member
+        frame = datasets[src]
+        datasets[dst] = frame.copy() if hasattr(frame, "copy") else frame
+        copied += 1
+    print(f"NOTE: PROC COPY copied {copied} dataset(s) from {in_lib.upper()} to {out_lib.upper()}.")
+    return copied
+
+
+_PRINTTO_STDOUT_STACK: list = []
+
+
+def _printto_reset_listing() -> None:
+    """Restore stdout saved by PROC PRINTTO and close its files."""
+    import sys
+    while _PRINTTO_STDOUT_STACK:
+        prev, handle = _PRINTTO_STDOUT_STACK.pop()
+        try:
+            if sys.stdout is handle:
+                sys.stdout = prev
+        except Exception:
+            pass
+        try:
+            handle.flush()
+            handle.close()
+        except Exception:
+            pass
+
+
+def _printto_atexit_restore() -> None:
+    """Safety net: a program that redirects the listing and never resets it
+    must not leave the process-wide stdout pointing at a closed file."""
+    if _PRINTTO_STDOUT_STACK:
+        try:
+            _printto_reset_listing()
+        except Exception:
+            pass
+
+
+atexit.register(_printto_atexit_restore)
+
+
+def proc_printto(print_dest: str | None = None, log_dest: str | None = None,
+                 append: bool = False, reset: bool = False) -> None:
+    """PROC PRINTTO: redirect the listing and/or LOG to files.
+
+    PRINT=<path> sends subsequent listing output (every ``print()`` the
+    generated program emits) to that file; PRINT=PRINT restores the
+    original listing destination. LOG=<path> routes LOG messages through
+    the compiler's LOG machinery to that file; LOG=LOG restores the
+    default. A bare ``PROC PRINTTO;`` resets both. NEW (the default)
+    truncates; MOD appends. This is a process-wide stdout swap (there is
+    no per-step listing stream in generated code), so redirecting and
+    never resetting leaks into later output -- the atexit hook above
+    restores it at process exit as a backstop.
+    """
+    import sys
+    if reset:
+        _printto_reset_listing()
+        close_log()
+        print("NOTE: PROC PRINTTO routing reset to the default listing and log.")
+        return
+    if print_dest is not None:
+        if str(print_dest).upper() == "PRINT":
+            _printto_reset_listing()
+            print("NOTE: PROC PRINTTO listing reset to PRINT.")
+        else:
+            mode = "a" if append else "w"
+            handle = open(str(print_dest), mode, encoding="utf-8")
+            _PRINTTO_STDOUT_STACK.append((sys.stdout, handle))
+            sys.stdout = handle
+            print(f"NOTE: PROC PRINTTO listing routed to {print_dest}.")
+    if log_dest is not None:
+        if str(log_dest).upper() == "LOG":
+            configure_log(None)
+            print("NOTE: PROC PRINTTO log reset to LOG.")
+        else:
+            close_log()
+            _LOG_STATE["echo"] = True
+            _LOG_STATE["path"] = str(log_dest)
+            _LOG_STATE["handle"] = open(str(log_dest), "a" if append else "w", encoding="utf-8")
+            print(f"NOTE: PROC PRINTTO log routed to {log_dest}.")
+
+
+def proc_json_export(out_path: str, frames: dict, pretty: bool = False) -> str:
+    """PROC JSON: write datasets to a JSON file.
+
+    The file holds one top-level object mapping each exported dataset name
+    to its list of row objects (this compiler's own shape -- real SAS PROC
+    JSON wraps rows in its own SASJSON envelope). Missing values become
+    ``null`` (including non-finite floats); non-JSON-native values such as
+    dates are stringified. PRETTY indents the output.
+    """
+    import json
+    payload: dict[str, list] = {}
+    for name, df in frames.items():
+        rec = df.astype(object).where(pd.notnull(df), None)
+        rows = []
+        for row in rec.to_dict(orient="records"):
+            clean = {}
+            for key, value in row.items():
+                if value is None:
+                    clean[key] = None
+                elif isinstance(value, float) and not math.isfinite(value):
+                    clean[key] = None
+                elif isinstance(value, (str, int, bool)):
+                    clean[key] = value
+                elif isinstance(value, float):
+                    clean[key] = value
+                else:
+                    clean[key] = str(value)
+            rows.append(clean)
+        payload[str(name)] = rows
+    with open(str(out_path), "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2 if pretty else None)
+    print(f"NOTE: PROC JSON wrote {len(payload)} dataset(s) to {out_path}.")
+    return str(out_path)
+
+
+def proc_http_fetch(url: str, out_path: str, method: str = "GET",
+                    in_path: str | None = None, content_type: str | None = None,
+                    timeout: float = 30.0) -> str:
+    """PROC HTTP: fetch a URL into a file.
+
+    METHOD= is one of GET/POST/PUT/DELETE/HEAD/PATCH (default GET); IN= is
+    a file whose bytes become the request body; CT= sets the Content-Type
+    header; TIMEOUT= is seconds. ``file://`` URLs are read locally (and
+    have no HTTP status). Failures raise a RuntimeError naming the URL and
+    the status/reason instead of writing a partial file.
+    """
+    import urllib.request
+    import urllib.error
+    verb = str(method).upper()
+    url_text = str(url)
+    if url_text.lower().startswith("file:"):
+        # Resolve a relative file: URL against the working directory so
+        # examples stay portable (absolute file: URLs pass through). Note
+        # ``file://relative/path`` parses the first segment as a host, so a
+        # non-localhost host slot is folded back into the path.
+        import os as _os
+        from urllib.parse import urlparse as _urlparse, urlunparse as _urlunparse
+        parts = _urlparse(url_text)
+        host = parts.netloc
+        path = parts.path
+        if host and host.lower() != "localhost":
+            path = host + path
+            host = ""
+        if path and not _os.path.isabs(path):
+            path = _os.path.abspath(path)
+        url_text = _urlunparse(("file", host, path, "", "", ""))
+    data = None
+    if in_path is not None:
+        with open(str(in_path), "rb") as handle:
+            data = handle.read()
+    request = urllib.request.Request(url_text, data=data, method=verb)
+    if content_type is not None:
+        request.add_header("Content-Type", str(content_type))
+    try:
+        with urllib.request.urlopen(request, timeout=float(timeout)) as response:
+            status = getattr(response, "status", None)
+            body = response.read()
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(
+            f"PROC HTTP {verb} {url} failed with status {exc.code}: {exc.reason}"
+        )
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"PROC HTTP {verb} {url} failed: {exc.reason}")
+    with open(str(out_path), "wb") as handle:
+        handle.write(body)
+    if status is not None:
+        print(f"NOTE: PROC HTTP {verb} {url} -> {out_path} (status {status}, {len(body)} bytes).")
+    else:
+        print(f"NOTE: PROC HTTP {verb} {url} -> {out_path} ({len(body)} bytes).")
+    return str(out_path)
+
+
+# ---------------------------------------------------------------------------
+# New procedures, part 2: statistics (STDIZE, NESTED, SEVERITY).
+# ---------------------------------------------------------------------------
+
+_STDIZE_METHODS = ("std", "mean", "median", "range", "maxabs", "sum")
+
+
+def proc_stdize(df: pd.DataFrame, var_names: list, method: str = "std",
+                location: float | None = None, scale: float | None = None,
+                replace: bool = False, missing: float | None = None) -> pd.DataFrame:
+    """PROC STDIZE: standardize VAR columns by location/scale.
+
+    METHOD= selects the centering/scaling (STD/USTD z-score, MEAN or
+    MEDIAN centering, RANGE to 0..1, MAXABS divide by max abs, SUM divide
+    by sum); LOCATION=/SCALE= override the method's own location/scale;
+    REPLACE fills missing values with the location before transforming;
+    MISSING=value fills them with a constant instead. A zero scale (e.g.
+    a constant column under METHOD=STD) yields missing values rather than
+    dividing by zero. Sample standard deviation (ddof=1) backs METHOD=STD.
+    """
+    print("The STDIZE Procedure")
+    method = str(method).lower()
+    if method == "ustd":
+        method = "std"
+    if method not in _STDIZE_METHODS:
+        raise ValueError(
+            f"PROC STDIZE METHOD={method.upper()} is not supported "
+            f"(supported: {', '.join(m.upper() for m in _STDIZE_METHODS)})"
+        )
+    result = df.copy()
+    for name in var_names:
+        col = pd.to_numeric(result[name], errors="coerce")
+        clean = col.dropna()
+        if method == "std":
+            loc_dflt = float(clean.mean()) if len(clean) else float("nan")
+            sc_dflt = float(clean.std(ddof=1)) if len(clean) else float("nan")
+        elif method == "mean":
+            loc_dflt = float(clean.mean()) if len(clean) else float("nan")
+            sc_dflt = 1.0
+        elif method == "median":
+            loc_dflt = float(clean.median()) if len(clean) else float("nan")
+            sc_dflt = 1.0
+        elif method == "range":
+            loc_dflt = float(clean.min()) if len(clean) else float("nan")
+            sc_dflt = float(clean.max() - clean.min()) if len(clean) else float("nan")
+        elif method == "maxabs":
+            loc_dflt = 0.0
+            sc_dflt = float(clean.abs().max()) if len(clean) else float("nan")
+        else:  # sum
+            loc_dflt = 0.0
+            sc_dflt = float(clean.sum()) if len(clean) else float("nan")
+        loc = float(location) if location is not None else loc_dflt
+        sc = float(scale) if scale is not None else sc_dflt
+        if missing is not None:
+            col = col.fillna(float(missing))
+        elif replace:
+            col = col.fillna(loc)
+        if sc is None or (isinstance(sc, float) and (sc != sc or sc == 0.0)):
+            if method in ("mean", "median") and sc == 1.0:
+                result[name] = col - loc
+            else:
+                result[name] = float("nan")
+        else:
+            result[name] = (col - loc) / sc
+    print(f"NOTE: PROC STDIZE standardized {len(var_names)} variable(s) with METHOD={method.upper()}.")
+    return result
+
+
+def _nested_group_stats(values: pd.Series, keys: list[pd.Series]):
+    """Nested sums of squares from group totals (no OLS rank issues).
+
+    Returns (ss_levels, df_levels, sse, df_error, counts) where ss_levels[i]
+    is the nested effect SS of keys[i] within keys[i-1] (keys[0] is the
+    outermost factor)."""
+    frame = pd.DataFrame({"_y": pd.to_numeric(values, errors="coerce")})
+    for i, key in enumerate(keys):
+        frame[f"_g{i}"] = key.astype(str)
+    frame = frame.dropna(subset=["_y"])
+    n_total = len(frame)
+    grand = frame["_y"].sum()
+    cf = grand * grand / n_total if n_total else 0.0
+    sst = float((frame["_y"] ** 2).sum() - cf)
+    ss_cum = []
+    df_cum = []
+    for i in range(len(keys)):
+        cols = [f"_g{j}" for j in range(i + 1)]
+        agg = frame.groupby(cols)["_y"].agg(["sum", "count"])
+        ss = float(((agg["sum"] ** 2) / agg["count"]).sum() - cf)
+        ss_cum.append(ss)
+        df_cum.append(len(agg) - 1)
+    ss_levels = [ss_cum[0]] + [ss_cum[i] - ss_cum[i - 1] for i in range(1, len(ss_cum))]
+    df_levels = [df_cum[0]] + [df_cum[i] - df_cum[i - 1] for i in range(1, len(df_cum))]
+    sse = sst - ss_cum[-1]
+    df_error = n_total - len(frame.groupby([f"_g{j}" for j in range(len(keys))]))
+    return ss_levels, df_levels, sse, df_error, frame, n_total
+
+
+def proc_nested_fit(df: pd.DataFrame, class_vars: list, var_names: list) -> dict:
+    """PROC NESTED: variance components for nested (hierarchical) designs.
+
+    CLASS lists the nesting factors outer-to-inner (e.g. ``CLASS farm
+    plot;``); each VAR response is analyzed separately by the EMS
+    (expected-mean-square) method. One- and two-level designs allow
+    unbalanced data via the general EMS coefficients; three or more levels
+    require a balanced design (equal cell sizes and equal subgroup counts)
+    and raise a clear error otherwise. Estimates are the raw EMS solutions
+    and may be negative (as in real SAS); percents are relative to their
+    sum. Returns {response: [(level, variance, percent), ...]}.
+    """
+    print("The NESTED Procedure")
+    if not class_vars:
+        raise ValueError("PROC NESTED requires a CLASS statement with at least one factor")
+    if not var_names:
+        raise ValueError("PROC NESTED requires a VAR statement")
+    out: dict[str, list] = {}
+    for response in var_names:
+        use = df[class_vars + [response]].dropna()
+        if len(use) < 2:
+            raise ValueError(f"PROC NESTED: insufficient complete observations for {response.upper()}")
+        keys = [use[c] for c in class_vars]
+        ss_levels, df_levels, sse, df_error, frame, n_total = _nested_group_stats(use[response], keys)
+        if df_error <= 0:
+            raise ValueError(
+                f"PROC NESTED: no error degrees of freedom for {response.upper()} "
+                "(every innermost cell has a single observation)"
+            )
+        ms_levels = [ss / d if d > 0 else float("nan") for ss, d in zip(ss_levels, df_levels)]
+        mse = sse / df_error
+        n_levels = len(class_vars)
+        counts = frame.groupby([f"_g{j}" for j in range(n_levels)]).size()
+        if n_levels == 1:
+            n_i = frame.groupby("_g0").size().to_numpy(float)
+            n0 = (n_total - float((n_i ** 2).sum() / n_total)) / df_levels[0] if df_levels[0] > 0 else float("nan")
+            comp_a = (ms_levels[0] - mse) / n0 if n0 and n0 == n0 else float("nan")
+            comps = [comp_a, mse]
+        elif n_levels == 2:
+            cell = frame.groupby(["_g0", "_g1"]).size()
+            outer = frame.groupby("_g0").size()
+            n_a = outer.to_numpy(float)
+            a = len(outer)
+            sum_n2_over_na = float((cell.groupby(level="_g0").apply(lambda s: float(((s ** 2)).sum())) / outer).sum())
+            sum_n2 = float((cell.to_numpy(float) ** 2).sum())
+            b_prime = float((cell.groupby(level="_g0").size() - 1).sum())
+            n0_b = (n_total - sum_n2_over_na) / b_prime if b_prime > 0 else float("nan")
+            comp_b = (ms_levels[1] - mse) / n0_b if n0_b and n0_b == n0_b else float("nan")
+            k_alpha = (n_total - float(((n_a ** 2)).sum() / n_total)) / (a - 1) if a > 1 else float("nan")
+            k_beta = (sum_n2_over_na - sum_n2 / n_total) / (a - 1) if a > 1 else float("nan")
+            comp_a = (ms_levels[0] - mse - k_beta * comp_b) / k_alpha if k_alpha and k_alpha == k_alpha else float("nan")
+            comps = [comp_a, comp_b, mse]
+        else:
+            # Balanced k-level nesting: uniform cell size and uniform
+            # branching at every level. E[MS_i] = mse + sum_{j>=i} c(i,j)
+            # sigma2_j with c(i,j) = n * prod(branch[m], m = max(i,j)..L-2);
+            # back-substitute from the innermost level outward.
+            sizes = counts.to_numpy(float)
+            if not bool((sizes == sizes[0]).all()):
+                raise ValueError(
+                    "PROC NESTED: three or more CLASS levels require a balanced design "
+                    "(equal observations per innermost cell); unbalanced multi-level "
+                    "nesting is not supported"
+                )
+            n_cell = float(sizes[0])
+            branch = []
+            for i in range(n_levels - 1):
+                parent_cols = [f"_g{j}" for j in range(i + 1)]
+                child_cols = parent_cols + [f"_g{i + 1}"]
+                # One row per distinct child group; count children per parent.
+                combos = frame[child_cols].drop_duplicates()
+                per = combos.groupby(parent_cols).size()
+                if not bool((per == per.iloc[0]).all()):
+                    raise ValueError(
+                        "PROC NESTED: three or more CLASS levels require a balanced design "
+                        "(equal subgroup counts at every level)"
+                    )
+                branch.append(float(per.iloc[0]))
+
+            def _coef(i: int, j: int) -> float:
+                c = n_cell
+                for m in range(max(i, j), n_levels - 1):
+                    c *= branch[m]
+                return c
+
+            ms_full = ms_levels + [mse]
+            solved: dict[int, float] = {}
+            for i in range(n_levels - 1, -1, -1):
+                rhs = ms_full[i] - mse
+                for j in range(i + 1, n_levels):
+                    rhs -= _coef(i, j) * solved[j]
+                denom = _coef(i, i)
+                solved[i] = rhs / denom if denom else float("nan")
+            comps = [solved[i] for i in range(n_levels)] + [mse]
+        total = sum(c for c in comps)
+        labels = list(class_vars) + ["Residual"]
+        rows = []
+        for label, comp in zip(labels, comps):
+            pct = 100.0 * comp / total if total else float("nan")
+            rows.append((label, float(comp), float(pct)))
+        print(f"  Response: {response}")
+        print("  Variance Component Estimates")
+        for label, comp, pct in rows:
+            print(f"    {label:<12} {comp:12.4f} ({pct:6.2f}%)")
+        out[response] = rows
+    return out
+
+
+_SEVERITY_DISTS = {
+    "exponential": "expon", "exp": "expon",
+    "lognormal": "lognorm", "logn": "lognorm",
+    "weibull": "weibull_min",
+    "gamma": "gamma",
+    "normal": "norm", "norm": "norm",
+    "pareto": "pareto",
+}
+
+_SEVERITY_CANONICAL = {
+    "expon": "EXPONENTIAL",
+    "lognorm": "LOGNORMAL",
+    "weibull_min": "WEIBULL",
+    "gamma": "GAMMA",
+    "norm": "NORMAL",
+    "pareto": "PARETO",
+}
+
+
+def proc_severity_fit(df: pd.DataFrame, loss_var: str, dist_names: list) -> pd.DataFrame:
+    """PROC SEVERITY: fit candidate loss distributions by maximum likelihood.
+
+    LOSS names the response; DIST lists candidates from EXPONENTIAL,
+    LOGNORMAL, WEIBULL, GAMMA, NORMAL, PARETO (aliases EXP/LOGN/NORM
+    accepted). Fits use ``scipy.stats`` MLE; the report shows N, log
+    likelihood, AIC, BIC, and fitted parameters per distribution, and the
+    smallest-AIC distribution is flagged as best. Non-positive LOSS values
+    are rejected for the strictly positive families. Returns one result
+    row per distribution (the PROC's OUTEST= shape).
+    """
+    from scipy import stats as _st
+    print("The SEVERITY Procedure")
+    y = pd.to_numeric(df[loss_var], errors="coerce").dropna().to_numpy(float)
+    if len(y) < 3:
+        raise ValueError(f"PROC SEVERITY requires at least 3 nonmissing LOSS values (got {len(y)})")
+    rows = []
+    for raw_name in dist_names:
+        name = str(raw_name).lower()
+        if name not in _SEVERITY_DISTS:
+            raise ValueError(
+                f"PROC SEVERITY distribution {raw_name.upper()} is not supported "
+                f"(supported: {', '.join(sorted(d.upper() for d in _SEVERITY_DISTS))})"
+            )
+        spot = _SEVERITY_DISTS[name]
+        canon = _SEVERITY_CANONICAL[spot]
+        if spot == "expon":
+            if bool((y < 0).any()):
+                raise ValueError("PROC SEVERITY distribution EXPONENTIAL requires nonnegative LOSS values")
+        elif bool((y <= 0).any()):
+            raise ValueError(f"PROC SEVERITY distribution {canon} requires strictly positive LOSS values")
+        dist = getattr(_st, spot)
+        try:
+            params = dist.fit(y)
+        except Exception as exc:
+            raise ValueError(f"PROC SEVERITY could not fit {canon}: {exc}")
+        ll = float(np.sum(dist.logpdf(y, *params)))
+        npar = len(params)
+        aic = 2.0 * npar - 2.0 * ll
+        bic = npar * float(np.log(len(y))) - 2.0 * ll
+        param_str = ",".join(f"{v:.6g}" for v in params)
+        rows.append({
+            "dist": canon, "n": len(y), "loglik": ll, "aic": aic,
+            "bic": bic, "nparams": npar, "params": param_str,
+        })
+        print(f"  {canon:<12} N={len(y)} loglik={ll:.3f} AIC={aic:.3f} BIC={bic:.3f} params=({param_str})")
+    best = min(rows, key=lambda r: r["aic"])
+    print(f"NOTE: PROC SEVERITY best distribution by AIC: {best['dist']}.")
+    return pd.DataFrame(rows, columns=["dist", "n", "loglik", "aic", "bic", "nparams", "params"])
+
+
+# ---------------------------------------------------------------------------
+# New procedures, part 3: graphics (SGPANEL, SGSCATTER, PLOT, GPLOT, GCHART).
+# ---------------------------------------------------------------------------
+
+def _mpl_figure():
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    return plt
+
+
+def proc_sgpanel_render(df: pd.DataFrame, plots: list, panel_vars: list,
+                        out_path: str, title: str | None = None,
+                        rows: int | None = None, cols: int | None = None) -> str:
+    """PROC SGPANEL: one panel cell per PANELBY level combination, with the
+    same SGPLOT-style plot statements overlaid in every cell (axes shared
+    across cells, matching UNISCALE=ALL). One or two panel variables are
+    supported. More than 36 cells is rejected rather than rendering an
+    unreadable grid."""
+    plt = _mpl_figure()
+    combos = df[panel_vars].drop_duplicates().reset_index(drop=True)
+    n_cells = len(combos)
+    if n_cells == 0:
+        raise ValueError("PROC SGPANEL: no panel levels (empty input after filtering)")
+    if n_cells > 36:
+        raise ValueError(
+            f"PROC SGPANEL: {n_cells} panel cells exceed the 36-cell limit; "
+            "restrict PANELBY to fewer levels"
+        )
+    import math as _math
+    if rows and cols:
+        n_rows, n_cols = int(rows), int(cols)
+    elif rows:
+        n_rows, n_cols = int(rows), _math.ceil(n_cells / int(rows))
+    elif cols:
+        n_cols, n_rows = int(cols), _math.ceil(n_cells / int(cols))
+    else:
+        n_cols = _math.ceil(_math.sqrt(n_cells))
+        n_rows = _math.ceil(n_cells / n_cols)
+    fig, axes = plt.subplots(n_rows, n_cols, sharex=True, sharey=True,
+                             figsize=(4 * n_cols, 3 * n_rows), squeeze=False)
+    for idx in range(n_rows * n_cols):
+        ax = axes[idx // n_cols][idx % n_cols]
+        if idx >= n_cells:
+            ax.set_visible(False)
+            continue
+        mask = pd.Series(True, index=df.index)
+        for var in panel_vars:
+            mask &= df[var].astype(str) == str(combos.loc[idx, var])
+        cell = df[mask]
+        xlabel = ylabel = None
+        for p in plots:
+            xl, yl = _sgplot_draw_one(ax, cell, p)
+            xlabel = xl if xl is not None else xlabel
+            ylabel = yl if yl is not None else ylabel
+        heading = " * ".join(f"{v}={combos.loc[idx, v]}" for v in panel_vars)
+        ax.set_title(heading, fontsize=9)
+        if idx // n_cols == n_rows - 1 and xlabel:
+            ax.set_xlabel(xlabel)
+        if idx % n_cols == 0 and ylabel:
+            ax.set_ylabel(ylabel)
+    if title:
+        fig.suptitle(title)
+    fig.tight_layout()
+    fig.savefig(out_path)
+    plt.close(fig)
+    print(f"PROC SGPANEL: saved {out_path}")
+    return out_path
+
+
+def proc_sgscatter_render(df: pd.DataFrame, spec: dict, out_path: str,
+                          title: str | None = None) -> str:
+    """PROC SGSCATTER: scatter-plot matrices and comparative scatter panels.
+
+    ``spec`` has up to three sections: ``matrix`` (variable list for an
+    NxN scatter matrix with histograms on the diagonal), ``plots`` (a list
+    of (y, x) pairs, one scatter panel each), and ``compares`` (a list of
+    {y, xs} groups: y plotted against each x side by side). Sections stack
+    vertically in one PNG.
+    """
+    plt = _mpl_figure()
+    matrix_vars = [str(v) for v in (spec.get("matrix") or [])]
+    plot_pairs = [(str(y), str(x)) for y, x in (spec.get("plots") or [])]
+    compares = [{"y": str(c["y"]), "xs": [str(v) for v in c["xs"]]} for c in (spec.get("compares") or [])]
+    blocks = []
+    if matrix_vars:
+        blocks.append(("matrix", matrix_vars))
+    if plot_pairs:
+        blocks.append(("plots", plot_pairs))
+    for comp in compares:
+        blocks.append(("compare", comp))
+    if not blocks:
+        raise ValueError("PROC SGSCATTER requires a MATRIX, PLOT, or COMPARE statement")
+    n_block_rows = 0
+    max_cols = 1
+    for kind, payload in blocks:
+        if kind == "matrix":
+            n_block_rows += len(payload)
+            max_cols = max(max_cols, len(payload))
+        elif kind == "plots":
+            n_block_rows += 1
+            max_cols = max(max_cols, len(payload))
+        else:
+            n_block_rows += 1
+            max_cols = max(max_cols, len(payload["xs"]))
+    import matplotlib.gridspec as _gridspec
+    fig = plt.figure(figsize=(3.2 * max_cols, 3.0 * n_block_rows))
+    if title:
+        fig.suptitle(title)
+    grid = _gridspec.GridSpec(n_block_rows, max_cols, figure=fig)
+    row = 0
+    for kind, payload in blocks:
+        if kind == "matrix":
+            k = len(payload)
+            for i, yvar in enumerate(payload):
+                for j, xvar in enumerate(payload):
+                    ax = fig.add_subplot(grid[row + i, j])
+                    if i == j:
+                        ax.hist(pd.to_numeric(df[xvar], errors="coerce").dropna())
+                    else:
+                        sub = df[[xvar, yvar]].dropna()
+                        ax.scatter(sub[xvar], sub[yvar], s=8)
+                    if i == k - 1:
+                        ax.set_xlabel(xvar, fontsize=8)
+                    if j == 0:
+                        ax.set_ylabel(yvar, fontsize=8)
+            row += k
+        elif kind == "plots":
+            for j, (yvar, xvar) in enumerate(payload):
+                ax = fig.add_subplot(grid[row, j])
+                sub = df[[xvar, yvar]].dropna()
+                ax.scatter(sub[xvar], sub[yvar], s=10)
+                ax.set_xlabel(xvar, fontsize=8)
+                ax.set_ylabel(yvar, fontsize=8)
+            row += 1
+        else:
+            yvar, xs = payload["y"], payload["xs"]
+            for j, xvar in enumerate(xs):
+                ax = fig.add_subplot(grid[row, j])
+                sub = df[[xvar, yvar]].dropna()
+                ax.scatter(sub[xvar], sub[yvar], s=10)
+                ax.set_xlabel(xvar, fontsize=8)
+                ax.set_ylabel(yvar, fontsize=8)
+            row += 1
+    fig.tight_layout()
+    fig.savefig(out_path)
+    plt.close(fig)
+    print(f"PROC SGSCATTER: saved {out_path}")
+    return out_path
+
+
+_PLOT_WIDTH = 60
+_PLOT_HEIGHT = 15
+
+
+def proc_plot_text(df: pd.DataFrame, plots: list) -> None:
+    """PROC PLOT: character (line-printer) scatter plots on the listing.
+
+    ``plots`` is a list of (y, x, symbol) with a one-character plot
+    symbol (default ``*``). Each plot renders a 60x15 canvas with data
+    ranges on the axes; pairwise-missing rows are dropped; overlapping
+    points keep the first symbol and are counted in a NOTE.
+    """
+    print("The PLOT Procedure")
+    for yvar, xvar, symbol in plots:
+        sym = str(symbol) if symbol else "*"
+        sub = df[[xvar, yvar]].apply(pd.to_numeric, errors="coerce").dropna()
+        print(f"  Plot of {yvar} * {xvar}")
+        if len(sub) == 0:
+            print("    NOTE: no nonmissing observations to plot.")
+            continue
+        x0, x1 = float(sub[xvar].min()), float(sub[xvar].max())
+        y0, y1 = float(sub[yvar].min()), float(sub[yvar].max())
+        if x1 == x0:
+            x0, x1 = x0 - 0.5, x1 + 0.5
+        if y1 == y0:
+            y0, y1 = y0 - 0.5, y1 + 0.5
+        canvas = [[" "] * _PLOT_WIDTH for _ in range(_PLOT_HEIGHT)]
+        overlaps = 0
+        for _, row in sub.iterrows():
+            col = min(_PLOT_WIDTH - 1, int((row[xvar] - x0) / (x1 - x0) * _PLOT_WIDTH))
+            ssh = min(_PLOT_HEIGHT - 1, int((row[yvar] - y0) / (y1 - y0) * _PLOT_HEIGHT))
+            r = _PLOT_HEIGHT - 1 - ssh
+            if canvas[r][col] == " ":
+                canvas[r][col] = sym
+            else:
+                overlaps += 1
+        print(f"    {y1:.4g} +")
+        for r, line in enumerate(canvas):
+            if r == 0:
+                label = f"{y1:12.4g} |"
+            elif r == _PLOT_HEIGHT - 1:
+                label = f"{y0:12.4g} |"
+            elif r == _PLOT_HEIGHT // 2:
+                label = f"{(y0 + y1) / 2:12.4g} |"
+            else:
+                label = " " * 12 + " |"
+            print(label + "".join(line))
+        print(" " * 12 + " +" + "-" * _PLOT_WIDTH)
+        print(f"{' ' * 14}{x0:.4g}{' ' * (_PLOT_WIDTH - len(f'{x0:.4g}') - len(f'{x1:.4g}'))}{x1:.4g}")
+        print(f"    NOTE: {len(sub)} observation(s) plotted"
+              + (f", {overlaps} overlapping point(s) hidden." if overlaps else "."))
+
+
+_GPLOT_MARKERS = {
+    "dot": ".", "point": ".", "star": "*", "circle": "o", "plus": "+",
+    "x": "x", "square": "s", "diamond": "D", "triangle": "^",
+}
+
+
+def proc_gplot_render(df: pd.DataFrame, plots: list, symbols: list,
+                      out_path: str, title: str | None = None) -> str:
+    """PROC GPLOT: legacy ``PLOT y*x`` overlays rendered to a PNG.
+
+    ``plots`` is a list of (y, x) pairs overlaid on one axes (the legacy
+    OVERLAY default); ``symbols`` aligns SYMBOL statements to pairs by
+    position (SYMBOLn -> nth pair) with I=JOIN for lines (default scatter)
+    and V= for the marker. Unsupported SYMBOL options are rejected at
+    compile time, not here.
+    """
+    plt = _mpl_figure()
+    fig, ax = plt.subplots()
+    xlabel = ylabel = None
+    for idx, (yvar, xvar) in enumerate(plots):
+        sub = df[[xvar, yvar]].apply(pd.to_numeric, errors="coerce").dropna().sort_values(xvar)
+        sym = symbols[idx] if idx < len(symbols) else {}
+        marker = _GPLOT_MARKERS.get(str(sym.get("v", "")).lower(), "o")
+        if str(sym.get("i", "none")).lower() == "join":
+            ax.plot(sub[xvar], sub[yvar], marker=marker)
+        else:
+            ax.scatter(sub[xvar], sub[yvar], marker=marker)
+        xlabel, ylabel = xvar, yvar
+    if xlabel:
+        ax.set_xlabel(xlabel)
+    if ylabel:
+        ax.set_ylabel(ylabel)
+    if title:
+        ax.set_title(title)
+    fig.tight_layout()
+    fig.savefig(out_path)
+    plt.close(fig)
+    print(f"PROC GPLOT: saved {out_path}")
+    return out_path
+
+
+def proc_gchart_render(df: pd.DataFrame, charts: list, out_path: str,
+                       title: str | None = None) -> str:
+    """PROC GCHART: legacy bar/pie charts rendered to a PNG.
+
+    ``charts`` is a list of {kind, var, sumvar, type}: VBAR/HBAR show
+    frequencies (TYPE=FREQ, the default), sums or means of SUMVAR=, or
+    percentages (TYPE=PERCENT); PIE shows frequencies. Multiple chart
+    statements stack vertically.
+    """
+    plt = _mpl_figure()
+    kinds = [c["kind"] for c in charts]
+    if any(k not in ("vbar", "hbar", "pie") for k in kinds):
+        bad = next(k for k in kinds if k not in ("vbar", "hbar", "pie"))
+        raise ValueError(
+            f"PROC GCHART {bad.upper()} is not supported (supported: VBAR, HBAR, PIE)"
+        )
+    fig, axes = plt.subplots(len(charts), 1, figsize=(6, 3.5 * len(charts)), squeeze=False)
+    for ax, chart in zip([a[0] for a in axes], charts):
+        kind, var = chart["kind"], chart["var"]
+        sumvar, ctype = chart.get("sumvar"), str(chart.get("type", "freq")).lower()
+        if ctype not in ("freq", "sum", "mean", "percent"):
+            raise ValueError(
+                f"PROC GCHART TYPE={ctype.upper()} is not supported "
+                "(supported: FREQ, SUM, MEAN, PERCENT)"
+            )
+        if ctype == "freq" or (ctype == "percent" and not sumvar):
+            agg = df[var].value_counts(dropna=False)
+            ylabel = "Percent" if ctype == "percent" else "Frequency"
+            if ctype == "percent":
+                agg = agg / agg.sum() * 100.0
+        elif sumvar:
+            num = pd.to_numeric(df[sumvar], errors="coerce")
+            work = pd.DataFrame({"_c": df[var].astype(str), "_v": num}).dropna(subset=["_v"])
+            agg = work.groupby("_c")["_v"].sum() if ctype in ("sum", "percent") else work.groupby("_c")["_v"].mean()
+            if ctype == "percent":
+                agg = agg / agg.sum() * 100.0
+            ylabel = f"{ctype.upper()}({sumvar})"
+        else:
+            raise ValueError(f"PROC GCHART TYPE={ctype.upper()} requires SUMVAR=")
+        labels = [str(v) for v in agg.index]
+        if kind == "vbar":
+            ax.bar(labels, agg.values)
+            ax.set_xlabel(var)
+            ax.set_ylabel(ylabel)
+        elif kind == "hbar":
+            ax.barh(labels, agg.values)
+            ax.set_ylabel(var)
+            ax.set_xlabel(ylabel)
+        else:
+            ax.pie(agg.values, labels=labels, autopct="%1.1f%%")
+            ax.set_ylabel("")
+        ax.set_title(f"{kind.upper()} of {var}", fontsize=10)
+    if title:
+        fig.suptitle(title)
+    fig.tight_layout()
+    fig.savefig(out_path)
+    plt.close(fig)
+    print(f"PROC GCHART: saved {out_path}")
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# New procedures, part 4: econometrics (VARMAX, UCM, SYSLIN).
+# ---------------------------------------------------------------------------
+
+def _map_stat_outputs(outputs: list, var_names: list, p_group: set, r_group: set,
+                      fitted: dict, resid: dict, label: str) -> dict:
+    """Map OUTPUT-stat requests onto new column names.
+
+    ``outputs`` entries are (stat, var_or_None, names) mirroring the
+    parser's OUTPUT clause: a bare ``P=``/``R=`` (empty names) expands to
+    ``P_<var>``/``R_<var>`` per variable; ``P=n1 n2`` maps positionally
+    onto the model variables; ``P(var)=name`` targets one variable.
+    Unknown statistic keywords raise a compile-style error.
+    """
+    new_cols: dict[str, pd.Series] = {}
+    for stat, var, names in outputs:
+        key = str(stat).lower()
+        if key in p_group:
+            series_map, prefix = fitted, "P"
+        elif key in r_group:
+            series_map, prefix = resid, "R"
+        else:
+            raise ValueError(f"PROC {label}: unsupported OUTPUT statistic {stat.upper()}")
+        if var is not None:
+            v = str(var).lower()
+            if v not in series_map:
+                raise ValueError(f"PROC {label}: OUTPUT {stat.upper()}({var.upper()}) names no model variable")
+            new_cols[names[0] if names else f"{prefix}_{v}"] = series_map[v]
+        elif names:
+            if len(names) != len(var_names):
+                raise ValueError(
+                    f"PROC {label}: OUTPUT {stat.upper()}= lists {len(names)} name(s) "
+                    f"for {len(var_names)} model variable(s)"
+                )
+            for v, new_name in zip(var_names, names):
+                new_cols[str(new_name).lower()] = series_map[v]
+        else:
+            for v in var_names:
+                new_cols[f"{prefix}_{v}"] = series_map[v]
+    return new_cols
+
+
+_VARMAX_P_STATS = {"p", "pred", "predicted"}
+_VARMAX_R_STATS = {"r", "resid", "residual"}
+
+
+def proc_varmax_fit(df: pd.DataFrame, var_names: list, p: int = 1, q: int = 0,
+                    dif: int = 0, outputs: list | None = None) -> pd.DataFrame:
+    """PROC VARMAX: vector ARMA in state-space form (statsmodels VARMAX).
+
+    ``MODEL y1 y2 / P= Q= DIF=`` sets the AR/MA orders (defaults P=1,
+    Q=0) and a common differencing order applied to every series first.
+    Prints the parameter estimates with standard errors, the information
+    criteria, and the observation count. OUTPUT statistics are P=/R=
+    (in-sample one-step-ahead fitted values and residuals, aligned to the
+    input rows with missing pre-sample values when DIF= is used).
+    """
+    from statsmodels.tsa.statespace.varmax import VARMAX
+    print("The VARMAX Procedure")
+    if p < 0 or q < 0 or dif < 0:
+        raise ValueError("PROC VARMAX P=, Q=, and DIF= must be nonnegative integers")
+    data = df[var_names].apply(pd.to_numeric, errors="coerce").dropna()
+    if len(data) < max(10, 2 * (len(var_names) * max(p, 1) + 1)):
+        raise ValueError(
+            f"PROC VARMAX: insufficient complete observations ({len(data)}) "
+            f"for {len(var_names)} series with P={p}"
+        )
+    work = data
+    for _ in range(int(dif)):
+        work = work.diff().dropna()
+    result = VARMAX(work, order=(int(p), int(q))).fit(disp=False)
+    print(f"  Series: {', '.join(var_names)}  P={p} Q={q} DIF={dif}  N={len(work)}")
+    print("  Parameter Estimates")
+    params = result.params
+    bse = result.bse
+    pvalues = result.pvalues
+    for pname in params.index:
+        print(f"    {pname:<28} {float(params[pname]):12.4f} ({float(bse[pname]):.4f})"
+              f" p={float(pvalues[pname]):.4g}")
+    print(f"  AIC={float(result.aic):.3f} BIC={float(result.bic):.3f} HQIC={float(result.hqic):.3f}")
+    fitted = {v: result.fittedvalues[v].reindex(data.index) for v in var_names}
+    resid = {v: result.resid[v].reindex(data.index) for v in var_names}
+    out = df.copy()
+    for new_name, series in _map_stat_outputs(
+        outputs or [], [str(v).lower() for v in var_names],
+        _VARMAX_P_STATS, _VARMAX_R_STATS, fitted, resid, "VARMAX",
+    ).items():
+        out[new_name] = series.reindex(out.index)
+    return out
+
+
+def proc_ucm_fit(df: pd.DataFrame, y_name: str, level: bool = False,
+                 slope: bool = False, irregular: bool = True,
+                 seasonal_period: int | None = None, lead: int = 0) -> pd.DataFrame | None:
+    """PROC UCM: unobserved-components (structural) time series regression.
+
+    ``MODEL y;`` names the series; IRREGULAR/LEVEL/SLOPE declare the
+    stochastic irregular, level, and slope components (all with estimated
+    variances -- deterministic level/slope is out of scope); SEASON(length)
+    adds a stochastic seasonal of that period; FORECAST LEAD=n OUTFOR=ds
+    writes n out-of-sample steps with standard errors and 95% limits. The
+    fit is statsmodels UnobservedComponents MLE; the report shows the
+    variance estimates and the information criteria.
+    """
+    from statsmodels.tsa.statespace.structural import UnobservedComponents
+    print("The UCM Procedure")
+    y = pd.to_numeric(df[y_name], errors="coerce").dropna()
+    if len(y) < 8:
+        raise ValueError(f"PROC UCM requires at least 8 nonmissing values (got {len(y)})")
+    kwargs: dict = {
+        "level": bool(level), "stochastic_level": bool(level),
+        "trend": bool(slope), "stochastic_trend": bool(slope),
+        "irregular": bool(irregular),
+    }
+    if seasonal_period is not None:
+        if int(seasonal_period) < 2:
+            raise ValueError("PROC UCM SEASON length must be at least 2")
+        kwargs.update(seasonal=int(seasonal_period), stochastic_seasonal=True)
+    result = UnobservedComponents(y, **kwargs).fit(disp=False)
+    print(f"  Series: {y_name}  N={len(y)}")
+    print("  Variance Estimates")
+    for pname, pval in zip(result.param_names, result.params):
+        print(f"    {pname:<28} {float(pval):12.6g}")
+    print(f"  AIC={float(result.aic):.3f} BIC={float(result.bic):.3f} HQIC={float(result.hqic):.3f}")
+    if lead:
+        if int(lead) <= 0:
+            raise ValueError("PROC UCM FORECAST LEAD= must be a positive integer")
+        forecast = result.get_forecast(steps=int(lead))
+        mean = np.asarray(forecast.predicted_mean, dtype=float)
+        se = np.asarray(forecast.se_mean, dtype=float)
+        frame = pd.DataFrame({
+            "lead": np.arange(1, int(lead) + 1),
+            "forecast": mean,
+            "se": se,
+            "lower": mean - 1.96 * se,
+            "upper": mean + 1.96 * se,
+        })
+        print(f"NOTE: PROC UCM wrote a {int(lead)}-step forecast.")
+        return frame
+    return None
+
+
+_SYSLIN_P_STATS = {"p", "pred", "predicted"}
+_SYSLIN_R_STATS = {"r", "resid", "residual"}
+
+
+def proc_syslin_2sls(df: pd.DataFrame, equations: list, endogenous: list,
+                     instruments: list, outputs: list | None = None) -> pd.DataFrame:
+    """PROC SYSLIN (2SLS subset): equation-by-equation two-stage least squares.
+
+    ENDOGENOUS names the jointly determined regressors; INSTRUMENTS names
+    the excluded instruments; each ``MODEL lhs = rhs`` equation is
+    estimated with instruments Z = (equation exogenous regressors +
+    INSTRUMENTS). Equations with no endogenous regressors collapse to OLS
+    (noted in the report). Identification requires at least as many
+    instruments as regressors per equation (order condition) plus full
+    column rank; violations raise a clear error naming the equation. The
+    report shows coefficients, standard errors, t-values, p-values, R-square,
+    and the minimum first-stage F for the endogenous regressors.
+    """
+    from scipy import stats as _st
+    print("The SYSLIN Procedure")
+    print("  Estimation method: two-stage least squares (2SLS)")
+    endo_set = {str(v).lower() for v in endogenous}
+    inst_extra = [str(v).lower() for v in instruments]
+    out = df.copy()
+    fitted: dict[str, pd.Series] = {}
+    resid: dict[str, pd.Series] = {}
+    for lhs, rhs_list in equations:
+        lhs = str(lhs).lower()
+        rhs = [str(v).lower() for v in rhs_list]
+        if lhs in rhs:
+            raise ValueError(f"PROC SYSLIN equation {lhs.upper()} lists the response among its regressors")
+        cols = list(dict.fromkeys([lhs] + rhs + sorted(endo_set) + inst_extra))
+        for col in cols:
+            if col not in df.columns:
+                raise ValueError(f"PROC SYSLIN equation {lhs.upper()} names unknown variable {col.upper()}")
+        use = df[cols].apply(pd.to_numeric, errors="coerce").dropna()
+        n = len(use)
+        k_rhs = len(rhs)
+        if n <= k_rhs + 1:
+            raise ValueError(
+                f"PROC SYSLIN equation {lhs.upper()}: insufficient complete "
+                f"observations ({n}) for {k_rhs} regressor(s)"
+            )
+        y = use[lhs].to_numpy(float)
+        ones = np.ones(n)
+        x = np.column_stack([ones] + [use[v].to_numpy(float) for v in rhs])
+        endo_in_eq = [v for v in rhs if v in endo_set]
+        exo_in_eq = [v for v in rhs if v not in endo_set]
+        zcols = exo_in_eq + [w for w in inst_extra if w not in exo_in_eq]
+        z = np.column_stack([ones] + [use[w].to_numpy(float) for w in zcols])
+        if z.shape[1] < x.shape[1]:
+            raise ValueError(
+                f"PROC SYSLIN equation {lhs.upper()} is underidentified "
+                f"({x.shape[1] - 1} regressor(s) but {z.shape[1] - 1} instrument(s); "
+                "the order condition fails)"
+            )
+        zt_z_inv = np.linalg.pinv(z.T @ z)
+        pz = z @ zt_z_inv @ z.T
+        a_mat = x.T @ pz @ x
+        if np.linalg.matrix_rank(a_mat) < x.shape[1]:
+            raise ValueError(
+                f"PROC SYSLIN equation {lhs.upper()}: rank-deficient instrument "
+                "design (underidentified or collinear instruments)"
+            )
+        beta = np.linalg.lstsq(a_mat, x.T @ pz @ y, rcond=None)[0]
+        struct_resid = y - x @ beta
+        dof = n - x.shape[1]
+        s2 = float(struct_resid @ struct_resid / dof) if dof > 0 else float("nan")
+        cov = s2 * np.linalg.pinv(a_mat)
+        se = np.sqrt(np.maximum(np.diag(cov), 0.0))
+        tvals = beta / np.where(se > 0, se, np.nan)
+        pvals = 2.0 * (1.0 - _st.t.cdf(np.abs(tvals), dof)) if dof > 0 else np.full_like(beta, np.nan)
+        sst = float(((y - y.mean()) ** 2).sum())
+        rsq = 1.0 - float(struct_resid @ struct_resid) / sst if sst > 0 else float("nan")
+        method = "2SLS" if endo_in_eq else "OLS (no endogenous regressors)"
+        print(f"  Equation: {lhs} = {' '.join(rhs)}  [{method}]  N={n} R-square={rsq:.4f}")
+        names = ["Intercept"] + rhs
+        for nm, b, s, t, pv in zip(names, beta, se, tvals, pvals):
+            print(f"    {nm:<12} {float(b):12.4f} ({float(s):.4f}) t={float(t):.3f} p={float(pv):.4g}")
+        min_f = float("nan")
+        if endo_in_eq:
+            for ev in endo_in_eq:
+                ye = use[ev].to_numpy(float)
+                b1, *_ = np.linalg.lstsq(z, ye, rcond=None)
+                r_full = ye - z @ b1
+                ss_full = float(r_full @ r_full)
+                exo_only = np.column_stack([ones] + [use[w].to_numpy(float) for w in exo_in_eq])
+                b0, *_ = np.linalg.lstsq(exo_only, ye, rcond=None)
+                ss_rest = float(((ye - exo_only @ b0) ** 2).sum())
+                df_num = z.shape[1] - exo_only.shape[1]
+                df_den = n - z.shape[1]
+                if df_num > 0 and df_den > 0 and ss_full > 0:
+                    f_stat = ((ss_rest - ss_full) / df_num) / (ss_full / df_den)
+                    min_f = f_stat if min_f != min_f else min(min_f, f_stat)
+            print(f"    NOTE: minimum first-stage F for endogenous regressors: {min_f:.3f}")
+        pred_full = np.column_stack([np.ones(len(df))] + [
+            pd.to_numeric(df[v], errors="coerce").to_numpy(float) for v in rhs
+        ])
+        with np.errstate(all="ignore"):
+            out[f"P_{lhs}"] = pd.Series(pred_full @ beta, index=df.index)
+            out[f"R_{lhs}"] = pd.to_numeric(df[lhs], errors="coerce") - out[f"P_{lhs}"]
+        fitted[lhs] = out[f"P_{lhs}"]
+        resid[lhs] = out[f"R_{lhs}"]
+    for new_name, series in _map_stat_outputs(
+        outputs or [], [lhs for lhs, _ in equations],
+        _SYSLIN_P_STATS, _SYSLIN_R_STATS, fitted, resid, "SYSLIN",
+    ).items():
+        out[new_name] = series.reindex(out.index)
+    return out

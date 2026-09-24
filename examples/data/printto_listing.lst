@@ -1,0 +1,9 @@
+NOTE: PROC PRINTTO listing routed to examples/data/printto_listing.lst.
+NOTE: The PROC step completed.
+3: PROC PRINT DATA=WORK.SALES;
+    region  amount
+Obs               
+1     East   100.0
+2     West   150.0
+NOTE: The PROC step completed.
+4: PROC PRINTTO;

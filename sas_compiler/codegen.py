@@ -196,6 +196,10 @@ class CodeGen:
         self.shewhart_counter = 0  # for default OUT= filenames (shewhart_1.png, ...)
         self.cusum_counter = 0  # for default OUT= filenames (cusum_1.png, ...)
         self.anom_counter = 0  # for default OUT= filenames (anom_1.png, ...)
+        self.sgpanel_counter = 0  # for default OUT= filenames (sgpanel_1.png, ...)
+        self.sgscatter_counter = 0  # for default OUT= filenames (sgscatter_1.png, ...)
+        self.gplot_counter = 0  # for default OUT= filenames (gplot_1.png, ...)
+        self.gchart_counter = 0  # for default OUT= filenames (gchart_1.png, ...)
         self.loop_stack: list = []
         self.fcmp_functions: set = set()  # PROC FCMP function names, callable by name
         self.fcmp_char_functions: set = set()  # ...and which of those return character
@@ -1522,6 +1526,10 @@ class CodeGen:
             self._gen_proc_freq(proc)
         elif name == "append":
             self._gen_proc_append(proc)
+        elif name == "copy":
+            self._gen_proc_copy(proc)
+        elif name == "printto":
+            self._gen_proc_printto(proc)
         elif name == "format":
             self._gen_proc_format(proc)
         elif name == "transpose":
@@ -1530,6 +1538,10 @@ class CodeGen:
             self._gen_proc_import(proc)
         elif name == "export":
             self._gen_proc_export(proc)
+        elif name == "json":
+            self._gen_proc_json(proc)
+        elif name == "http":
+            self._gen_proc_http(proc)
         elif name == "datasets":
             self._gen_proc_datasets(proc)
         elif name == "catalog":
@@ -1558,6 +1570,16 @@ class CodeGen:
             self._gen_proc_tabulate(proc)
         elif name == "sgplot":
             self._gen_proc_sgplot(proc)
+        elif name == "sgpanel":
+            self._gen_proc_sgpanel(proc)
+        elif name == "sgscatter":
+            self._gen_proc_sgscatter(proc)
+        elif name == "plot":
+            self._gen_proc_plot(proc)
+        elif name == "gplot":
+            self._gen_proc_gplot(proc)
+        elif name == "gchart":
+            self._gen_proc_gchart(proc)
         elif name == "compare":
             self._gen_proc_compare(proc)
         elif name == "ttest":
@@ -1566,8 +1588,12 @@ class CodeGen:
             self._gen_proc_ftest(proc)
         elif name == "anova":
             self._gen_proc_anova(proc)
+        elif name == "nested":
+            self._gen_proc_nested(proc)
         elif name == "standard":
             self._gen_proc_standard(proc)
+        elif name == "stdize":
+            self._gen_proc_stdize(proc)
         elif name == "npar1way":
             self._gen_proc_npar1way(proc)
         elif name == "npvar":
@@ -1610,6 +1636,12 @@ class CodeGen:
             self._gen_proc_spectra(proc)
         elif name == "expand":
             self._gen_proc_expand(proc)
+        elif name == "varmax":
+            self._gen_proc_varmax(proc)
+        elif name == "ucm":
+            self._gen_proc_ucm(proc)
+        elif name == "syslin":
+            self._gen_proc_syslin(proc)
         elif name == "pls":
             self._gen_proc_pls(proc)
         elif name == "nlin":
@@ -1688,6 +1720,10 @@ class CodeGen:
             self._gen_proc_score(proc)
         elif name == "catmod":
             self._gen_proc_catmod(proc)
+        elif name == "reliability":
+            self._gen_proc_reliability(proc)
+        elif name == "severity":
+            self._gen_proc_severity(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -2881,6 +2917,71 @@ class CodeGen:
             raise CodegenError(f"PROC EXPORT: DBMS={dbms.upper()} is not supported (use CSV)")
         sep = "\t" if dbms == "tab" else ","
         self.w(f"({self._proc_src(proc, dsname)}).to_csv({outfile!r}, sep={sep!r}, index=False)")
+
+    def _gen_proc_json(self, proc: A.ProcStep):
+        self._validate_proc_options(proc, ("out", "pretty", "nosastags"), "JSON")
+        out_raw = proc.options.get("out")
+        if not isinstance(out_raw, str) or not out_raw:
+            raise CodegenError('PROC JSON requires OUT="file.json"')
+        exports: list[str] = []
+        for ckw, raw in proc.clauses:
+            if ckw != "export":
+                raise CodegenError(
+                    f"PROC JSON: unsupported {ckw.upper()} statement; "
+                    "supported statements are EXPORT"
+                )
+            body, sep, rest = self._strip_stmt_keyword(raw, "export").partition("/")
+            if sep and rest.strip():
+                raise CodegenError(
+                    f"PROC JSON EXPORT options ({rest.strip().upper()}) are not supported"
+                )
+            exports.extend(re.findall(r"[A-Za-z_][\w.]*", body))
+        if not exports:
+            raise CodegenError("PROC JSON requires an EXPORT statement naming at least one dataset")
+        pretty = bool(proc.options.get("pretty"))
+        parts = []
+        for name in exports:
+            flat = normalize_dsname(name)
+            if "." in name and name.split(".", 1)[0].lower() in self.db_libs and name.split(".", 1)[0].lower() != "work":
+                lib, tbl = name.split(".", 1)
+                expr = f"_r.db_read_table({lib.lower()!r}, {tbl.lower()!r})"
+            else:
+                expr = f"_r.get_proc_df(_DS, {flat!r})"
+            parts.append(f"{flat!r}: {expr}")
+        self.w(f"_r.proc_json_export({out_raw!r}, {{{', '.join(parts)}}}, pretty={pretty!r})")
+
+    def _gen_proc_http(self, proc: A.ProcStep):
+        self._validate_proc_options(proc, ("url", "out", "in", "method", "ct", "timeout"), "HTTP")
+        if proc.clauses:
+            raise CodegenError("PROC HTTP takes no statements")
+        url = proc.options.get("url")
+        out_raw = proc.options.get("out")
+        if not isinstance(url, str) or not url:
+            raise CodegenError('PROC HTTP requires URL="..."')
+        if not isinstance(out_raw, str) or not out_raw:
+            raise CodegenError('PROC HTTP requires OUT="file" for the response body')
+        method = str(proc.options.get("method", "get")).upper()
+        if method not in ("GET", "POST", "PUT", "DELETE", "HEAD", "PATCH"):
+            raise CodegenError(
+                f"PROC HTTP METHOD={method} is not supported "
+                "(supported: GET, POST, PUT, DELETE, HEAD, PATCH)"
+            )
+        in_raw = proc.options.get("in")
+        if in_raw is not None and (not isinstance(in_raw, str) or not in_raw):
+            raise CodegenError('PROC HTTP IN= requires a request-body file path')
+        ct_raw = proc.options.get("ct")
+        if ct_raw is not None and (not isinstance(ct_raw, str) or not ct_raw):
+            raise CodegenError("PROC HTTP CT= requires a content-type value")
+        timeout = 30.0
+        if proc.options.get("timeout") is not None:
+            try:
+                timeout = float(proc.options.get("timeout"))
+            except (TypeError, ValueError):
+                raise CodegenError("PROC HTTP TIMEOUT= requires a numeric value")
+        self.w(
+            f"_r.proc_http_fetch({url!r}, {out_raw!r}, method={method!r}, "
+            f"in_path={in_raw!r}, content_type={ct_raw!r}, timeout={timeout!r})"
+        )
 
     def _gen_proc_catalog(self, proc: A.ProcStep):
         """Generate a deliberately narrow PROC CATALOG implementation.
@@ -4101,6 +4202,22 @@ class CodeGen:
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         self.w(f"_r.proc_anova_multiway_report(_df, {y!r}, {xs!r}, {class_vars!r})")
+
+    def _gen_proc_nested(self, proc: A.ProcStep):
+        self._validate_proc_options(proc, ("data", "obs", "firstobs"), "NESTED")
+        self._validate_proc_clauses(proc, ("class", "var", "where"), "NESTED", "CLASS, VAR, WHERE")
+        dsname = self._resolve_ds(proc)
+        class_clause = self._clause(proc, "class")
+        if not class_clause:
+            raise CodegenError("PROC NESTED requires a CLASS statement (nesting factors, outer to inner)")
+        var_clause = self._clause(proc, "var")
+        if not var_clause:
+            raise CodegenError("PROC NESTED requires a VAR statement")
+        class_vars = [n for n, _ in class_clause]
+        var_list = [n for n, _ in var_clause]
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(f"_r.proc_nested_fit(_df, {class_vars!r}, {var_list!r})")
 
     def _gen_proc_npar1way(self, proc: A.ProcStep):
         """Wilcoxon rank-sum (2-level CLASS) / Kruskal-Wallis (k>2-level
@@ -8144,6 +8261,44 @@ class CodeGen:
             f"{censorvalue!r}, dist={dist!r})"
         )
 
+    @staticmethod
+    def _parse_severity_namelist(label: str, raw: str | None, single: bool = False) -> list:
+        """Split a PROC SEVERITY LOSS/DIST payload into lowercase names."""
+        names = re.findall(r"[A-Za-z_]\w*", CodeGen._strip_stmt_keyword(raw, label))
+        names = [n.lower() for n in names]
+        if single and len(names) != 1:
+            raise CodegenError(
+                f"PROC SEVERITY {label} requires exactly one variable (got {raw!r})"
+            )
+        return names
+
+    def _gen_proc_severity(self, proc: A.ProcStep):
+        self._validate_proc_options(proc, ("data", "outest", "obs", "firstobs"), "SEVERITY")
+        self._validate_proc_clauses(proc, ("loss", "dist", "where"), "SEVERITY", "LOSS, DIST, WHERE")
+        dsname = self._resolve_ds(proc)
+        loss_clause = self._clause(proc, "loss")
+        if loss_clause is None:
+            raise CodegenError("PROC SEVERITY requires a LOSS statement")
+        (loss_var,) = self._parse_severity_namelist("LOSS", loss_clause, single=True)
+        dist_clause = self._clause(proc, "dist")
+        if dist_clause is None:
+            raise CodegenError("PROC SEVERITY requires a DIST statement")
+        dists = self._parse_severity_namelist("DIST", dist_clause)
+        if not dists:
+            raise CodegenError("PROC SEVERITY DIST requires at least one distribution")
+        for dist_name in dists:
+            if dist_name not in _rt._SEVERITY_DISTS:
+                raise CodegenError(
+                    f"PROC SEVERITY distribution {dist_name.upper()} is not supported "
+                    "(supported: EXPONENTIAL, LOGNORMAL, WEIBULL, GAMMA, NORMAL, PARETO)"
+                )
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(f"_sev = _r.proc_severity_fit(_df, {loss_var!r}, {dists!r})")
+        outest = proc.options.get("outest")
+        if isinstance(outest, str) and outest:
+            self._store_out(proc.options.get("outest"), normalize_dsname(outest), "_sev")
+
     def _gen_proc_arima(self, proc: A.ProcStep):
         """PROC ARIMA, scoped to a single IDENTIFY/ESTIMATE/FORECAST block
         (see _parse_proc_arima's docstring for the full list of scope
@@ -8625,6 +8780,230 @@ class CodeGen:
             f"extrapolate={extrapolate!r}, by_vars={by_vars!r}, methods={methods!r})"
         )
         self._store_out(out_raw, out, "_df")
+
+    @staticmethod
+    def _parse_varmax_model(raw: str | None) -> tuple[list, dict]:
+        """Parse ``MODEL y1 y2 ... [/ P= Q= DIF=]`` for PROC VARMAX."""
+        body, sep, rest = (raw or "").partition("/")
+        names = [n.lower() for n in re.findall(r"[A-Za-z_]\w*", body)]
+        if not names:
+            raise CodegenError("PROC VARMAX MODEL requires at least one series variable")
+        opts: dict[str, int] = {"p": 1, "q": 0, "dif": 0}
+        if sep:
+            seen = {}
+            for key, value in re.findall(r"([A-Za-z_]\w*)\s*=\s*(-?[A-Za-z_0-9.]+)", rest):
+                key = key.lower()
+                if key not in opts:
+                    raise CodegenError(
+                        f"PROC VARMAX MODEL option {key.upper()}= is not supported "
+                        "(supported: P=, Q=, DIF=)"
+                    )
+                try:
+                    seen[key] = int(float(value))
+                except ValueError:
+                    raise CodegenError(f"PROC VARMAX MODEL {key.upper()}= requires an integer")
+                if seen[key] < 0:
+                    raise CodegenError(f"PROC VARMAX MODEL {key.upper()}= must be nonnegative")
+            opts.update(seen)
+            leftover = re.sub(r"[A-Za-z_]\w*\s*=\s*-?[A-Za-z_0-9.]+", "", rest).strip()
+            if leftover:
+                raise CodegenError(
+                    f"PROC VARMAX MODEL option(s) ({leftover.upper()}) are not supported "
+                    "(supported: P=, Q=, DIF=)"
+                )
+        return names, opts
+
+    def _gen_proc_varmax(self, proc: A.ProcStep):
+        self._validate_proc_options(proc, ("data", "obs", "firstobs"), "VARMAX")
+        model_clauses = [raw for ckw, raw in proc.clauses if ckw == "model"]
+        if len(model_clauses) != 1:
+            raise CodegenError("PROC VARMAX requires exactly one MODEL statement")
+        output_clause = self._clause(proc, "output")
+        for ckw, _ in proc.clauses:
+            if ckw not in ("model", "output", "where"):
+                raise CodegenError(
+                    f"PROC VARMAX: unsupported {ckw.upper()} statement; "
+                    "supported statements are MODEL, OUTPUT"
+                )
+        var_names, opts = self._parse_varmax_model(model_clauses[0])
+        outputs: list = []
+        out = out_raw = None
+        if output_clause is not None:
+            for token in output_clause.get("unsupported_tokens", []):
+                raise CodegenError(
+                    f"PROC VARMAX: unsupported OUTPUT item {token.upper()}; "
+                    "supported statistics are P=/R="
+                )
+            outputs = [(stat, var, names) for stat, var, names in output_clause.get("stats", [])]
+            out = output_clause.get("out")
+            out_raw = output_clause.get("out_raw")
+        self.w(f"_df = {self._proc_src(proc, self._resolve_ds(proc))}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_vout = _r.proc_varmax_fit(_df, {var_names!r}, p={opts['p']!r}, "
+            f"q={opts['q']!r}, dif={opts['dif']!r}, outputs={outputs!r})"
+        )
+        if out:
+            self._store_out(out_raw, out, "_vout")
+
+    @staticmethod
+    def _parse_ucm_forecast(raw: str | None) -> tuple[int, str | None]:
+        """Parse ``FORECAST LEAD=n [OUTFOR=ds]`` for PROC UCM."""
+        lead = None
+        outfor = None
+        text = CodeGen._strip_stmt_keyword(raw, "forecast")
+        for key, value in re.findall(r"([A-Za-z_]\w*)\s*=\s*([\w.]+)", text):
+            key = key.lower()
+            if key == "lead":
+                try:
+                    lead = int(float(value))
+                except ValueError:
+                    raise CodegenError("PROC UCM FORECAST LEAD= requires an integer")
+            elif key == "outfor":
+                outfor = value
+            else:
+                raise CodegenError(
+                    f"PROC UCM FORECAST {key.upper()}= is not supported "
+                    "(supported: LEAD=, OUTFOR=)"
+                )
+        if lead is None:
+            raise CodegenError("PROC UCM FORECAST requires LEAD=")
+        if lead <= 0:
+            raise CodegenError("PROC UCM FORECAST LEAD= must be positive")
+        leftover = re.sub(r"[A-Za-z_]\w*\s*=\s*[\w.]+", "", text).strip()
+        if leftover:
+            raise CodegenError(
+                f"PROC UCM FORECAST option(s) ({leftover.upper()}) are not supported "
+                "(supported: LEAD=, OUTFOR=)"
+            )
+        return lead, outfor
+
+    def _gen_proc_ucm(self, proc: A.ProcStep):
+        self._validate_proc_options(proc, ("data", "obs", "firstobs"), "UCM")
+        model_clauses = [raw for ckw, raw in proc.clauses if ckw == "model"]
+        if len(model_clauses) != 1:
+            raise CodegenError("PROC UCM requires exactly one MODEL statement")
+        model_names = [n.lower() for n in re.findall(r"[A-Za-z_]\w*", model_clauses[0] or "")]
+        if len(model_names) != 1:
+            raise CodegenError("PROC UCM MODEL requires exactly one response variable")
+        if "/" in (model_clauses[0] or ""):
+            raise CodegenError("PROC UCM MODEL takes no options")
+        flags = {"irregular": False, "level": False, "slope": False}
+        seasonal_period = None
+        lead = 0
+        outfor = None
+        for ckw, raw in proc.clauses:
+            if ckw in flags:
+                if self._strip_stmt_keyword(raw, ckw):
+                    raise CodegenError(
+                        f"PROC UCM {ckw.upper()} takes no options in this subset "
+                        "(deterministic components are not supported)"
+                    )
+                flags[ckw] = True
+            elif ckw == "season":
+                text = self._strip_stmt_keyword(raw, "season")
+                if text.startswith("(") and text.endswith(")"):
+                    text = text[1:-1].strip()
+                m = re.fullmatch(r"(?:length\s*=\s*)?(\d+)", text, re.I)
+                if not m:
+                    raise CodegenError(
+                        "PROC UCM SEASON requires a period length (e.g. SEASON(LENGTH=12))"
+                    )
+                seasonal_period = int(m.group(1))
+                if seasonal_period < 2:
+                    raise CodegenError("PROC UCM SEASON length must be at least 2")
+            elif ckw == "estimate":
+                if self._strip_stmt_keyword(raw, "estimate"):
+                    raise CodegenError("PROC UCM ESTIMATE takes no options in this subset")
+            elif ckw == "forecast":
+                lead, outfor = self._parse_ucm_forecast(raw)
+            elif ckw in ("model", "where"):
+                continue
+            else:
+                raise CodegenError(
+                    f"PROC UCM: unsupported {ckw.upper()} statement; supported statements "
+                    "are MODEL, IRREGULAR, LEVEL, SLOPE, SEASON, ESTIMATE, FORECAST"
+                )
+        if not (flags["irregular"] or flags["level"] or flags["slope"] or seasonal_period):
+            flags["irregular"] = True
+        self.w(f"_df = {self._proc_src(proc, self._resolve_ds(proc))}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_ucm_fc = _r.proc_ucm_fit(_df, {model_names[0]!r}, "
+            f"level={flags['level']!r}, slope={flags['slope']!r}, "
+            f"irregular={flags['irregular']!r}, "
+            f"seasonal_period={seasonal_period!r}, lead={lead!r})"
+        )
+        if outfor:
+            self._store_out(outfor, normalize_dsname(outfor), "_ucm_fc")
+
+    @staticmethod
+    def _parse_syslin_model(raw: str | None) -> tuple[str, list]:
+        """Parse one ``MODEL lhs = rhs1 rhs2 ...`` equation for PROC SYSLIN."""
+        body = (raw or "").split("/", 1)[0]
+        if "/" in (raw or ""):
+            raise CodegenError(
+                "PROC SYSLIN MODEL takes no / options in this subset (2SLS only)"
+            )
+        if "=" not in body:
+            raise CodegenError(
+                f"PROC SYSLIN MODEL requires the form lhs = rhs ... (got {body.strip()!r})"
+            )
+        lhs_text, _, rhs_text = body.partition("=")
+        lhs_names = [n.lower() for n in re.findall(r"[A-Za-z_]\w*", lhs_text)]
+        rhs_names = [n.lower() for n in re.findall(r"[A-Za-z_]\w*", rhs_text)]
+        if len(lhs_names) != 1:
+            raise CodegenError("PROC SYSLIN MODEL requires exactly one response variable")
+        if not rhs_names:
+            raise CodegenError("PROC SYSLIN MODEL requires at least one regressor")
+        return lhs_names[0], rhs_names
+
+    def _gen_proc_syslin(self, proc: A.ProcStep):
+        method_raw = proc.options.get("method", "2sls")
+        if not isinstance(method_raw, str) or method_raw.lower() != "2sls":
+            raise CodegenError(
+                "PROC SYSLIN only supports METHOD=2SLS (two-stage least squares); "
+                "OLS/3SLS/LIML/FIML are not supported"
+            )
+        self._validate_proc_options(proc, ("data", "method", "obs", "firstobs"), "SYSLIN")
+        endo_clause = self._clause(proc, "endogenous")
+        if endo_clause is None:
+            raise CodegenError("PROC SYSLIN requires an ENDOGENOUS statement")
+        endogenous = [n.lower() for n in re.findall(r"[A-Za-z_]\w*", self._strip_stmt_keyword(endo_clause, "endogenous"))]
+        if not endogenous:
+            raise CodegenError("PROC SYSLIN ENDOGENOUS must name at least one variable")
+        inst_clause = self._clause(proc, "instruments")
+        instruments = [n.lower() for n in re.findall(r"[A-Za-z_]\w*", self._strip_stmt_keyword(inst_clause, "instruments"))] if inst_clause is not None else []
+        model_clauses = [raw for ckw, raw in proc.clauses if ckw == "model"]
+        if not model_clauses:
+            raise CodegenError("PROC SYSLIN requires at least one MODEL statement")
+        equations = [self._parse_syslin_model(raw) for raw in model_clauses]
+        output_clause = self._clause(proc, "output")
+        outputs: list = []
+        out = out_raw = None
+        for ckw, _ in proc.clauses:
+            if ckw not in ("endogenous", "instruments", "model", "output", "where"):
+                raise CodegenError(
+                    f"PROC SYSLIN: unsupported {ckw.upper()} statement; supported statements "
+                    "are ENDOGENOUS, INSTRUMENTS, MODEL, OUTPUT"
+                )
+        if output_clause is not None:
+            for token in output_clause.get("unsupported_tokens", []):
+                raise CodegenError(
+                    f"PROC SYSLIN: unsupported OUTPUT item {token.upper()}; "
+                    "supported statistics are P=/R="
+                )
+            outputs = [(stat, var, names) for stat, var, names in output_clause.get("stats", [])]
+            out = output_clause.get("out")
+            out_raw = output_clause.get("out_raw")
+        self.w(f"_df = {self._proc_src(proc, self._resolve_ds(proc))}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_sout = _r.proc_syslin_2sls(_df, {equations!r}, {endogenous!r}, "
+            f"{instruments!r}, outputs={outputs!r})"
+        )
+        if out:
+            self._store_out(out_raw, out, "_sout")
 
     def _gen_proc_timeseries(self, proc: A.ProcStep):
         """PROC TIMESERIES, scoped down hard to decomposing an already
@@ -9223,6 +9602,349 @@ class CodeGen:
         self._gen_proc_filters(proc)
         self.w(f"_r.proc_sgplot_render(_df, {plots!r}, {out_path!r}, title={title!r})")
 
+    @staticmethod
+    def _parse_panelby_clause(raw: str | None) -> tuple[list, dict]:
+        """Parse ``PANELBY a [b] [/ ROWS= COLUMNS= LAYOUT= UNISCALE=]``."""
+        body, sep, rest = CodeGen._strip_stmt_keyword(raw, "panelby").partition("/")
+        names = [n.lower() for n in re.findall(r"[A-Za-z_]\w*", body)]
+        if not names:
+            raise CodegenError("PROC SGPANEL requires PANELBY with at least one variable")
+        if len(names) > 2:
+            raise CodegenError(
+                "PROC SGPANEL PANELBY supports at most two variables "
+                f"(got {len(names)})"
+            )
+        opts: dict[str, str] = {}
+        if sep:
+            for key, value in re.findall(r"([A-Za-z_]\w*)\s*=\s*([A-Za-z_0-9.]+)", rest):
+                opts[key.lower()] = value.lower()
+            unknown_keys = sorted(set(opts) - {"rows", "columns", "layout", "uniscale"})
+            if unknown_keys:
+                raise CodegenError(
+                    f"PROC SGPANEL PANELBY option(s) ({', '.join(k.upper() for k in unknown_keys)}) "
+                    "are not supported (supported: ROWS=, COLUMNS=, LAYOUT=, UNISCALE=)"
+                )
+            leftover = re.sub(r"[A-Za-z_]\w*\s*=\s*[A-Za-z_0-9.]+", "", rest).strip()
+            if leftover:
+                raise CodegenError(
+                    f"PROC SGPANEL PANELBY option(s) ({leftover.upper()}) are not supported "
+                    "(supported: ROWS=, COLUMNS=, LAYOUT=, UNISCALE=)"
+                )
+        layout = opts.get("layout", "lattice")
+        if layout not in ("lattice", "panel"):
+            raise CodegenError(
+                f"PROC SGPANEL PANELBY LAYOUT={layout.upper()} is not supported "
+                "(supported: LATTICE, PANEL)"
+            )
+        uniscale = opts.get("uniscale", "all")
+        if uniscale != "all":
+            raise CodegenError(
+                "PROC SGPANEL requires UNISCALE=ALL (shared axes); "
+                f"UNISCALE={uniscale.upper()} is not supported"
+            )
+        grid: dict[str, int | None] = {"rows": None, "cols": None}
+        for key, out_key in (("rows", "rows"), ("columns", "cols")):
+            if key in opts:
+                try:
+                    grid[out_key] = int(float(opts[key]))
+                except ValueError:
+                    raise CodegenError(f"PROC SGPANEL PANELBY {key.upper()}= requires an integer")
+                if grid[out_key] is not None and grid[out_key] <= 0:
+                    raise CodegenError(f"PROC SGPANEL PANELBY {key.upper()}= must be positive")
+        return names, grid
+
+    def _gen_proc_sgpanel(self, proc: A.ProcStep):
+        dsname = self._resolve_ds(proc)
+        plots = [
+            self._parse_sgplot_stmt(ckw, raw)
+            for ckw, raw in proc.clauses
+            if ckw in self._SGPLOT_KINDS
+        ]
+        if not plots:
+            raise CodegenError(
+                "PROC SGPANEL requires at least one SCATTER/SERIES/VBAR/HBAR/HISTOGRAM/DENSITY/VBOX/HBOX/REFLINE statement"
+            )
+        panel_raw = self._clause(proc, "panelby")
+        if panel_raw is None:
+            raise CodegenError("PROC SGPANEL requires a PANELBY statement")
+        for ckw, _ in proc.clauses:
+            if ckw not in self._SGPLOT_KINDS and ckw not in ("panelby", "where"):
+                raise CodegenError(
+                    f"PROC SGPANEL: unsupported {ckw.upper()} statement; "
+                    "supported statements are PANELBY plus the SGPLOT plot statements"
+                )
+        panel_vars, grid = self._parse_panelby_clause(panel_raw)
+        self.sgpanel_counter += 1
+        out_path = proc.options.get("out")
+        if not isinstance(out_path, str):
+            out_path = f"sgpanel_{self.sgpanel_counter}.png"
+        title = proc.options.get("title") if isinstance(proc.options.get("title"), str) else None
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_r.proc_sgpanel_render(_df, {plots!r}, {panel_vars!r}, {out_path!r}, "
+            f"title={title!r}, rows={grid['rows']!r}, cols={grid['cols']!r})"
+        )
+
+    @staticmethod
+    def _parse_sgscatter_matrix(raw: str | None) -> list:
+        body, sep, rest = CodeGen._strip_stmt_keyword(raw, "matrix").partition("/")
+        if sep and rest.strip():
+            raise CodegenError(
+                f"PROC SGSCATTER MATRIX options ({rest.strip().upper()}) are not supported"
+            )
+        names = [n.lower() for n in re.findall(r"[A-Za-z_]\w*", body)]
+        if len(names) < 2:
+            raise CodegenError("PROC SGSCATTER MATRIX requires at least two variables")
+        return names
+
+    @staticmethod
+    def _parse_sgscatter_plot(raw: str | None) -> list:
+        body, sep, rest = CodeGen._strip_stmt_keyword(raw, "plot").partition("/")
+        if sep and rest.strip():
+            raise CodegenError(
+                f"PROC SGSCATTER PLOT options ({rest.strip().upper()}) are not supported"
+            )
+        pairs = []
+        for token in body.split():
+            if "=" in token:
+                raise CodegenError(
+                    "PROC SGSCATTER PLOT group overlays (Y*X=group) are not supported; "
+                    "give bare Y*X pairs"
+                )
+            parts = token.split("*")
+            if len(parts) != 2 or not all(re.fullmatch(r"[A-Za-z_]\w*", p or "") for p in parts):
+                raise CodegenError(
+                    f"PROC SGSCATTER PLOT expects Y*X pairs (got {token!r})"
+                )
+            pairs.append((parts[0].lower(), parts[1].lower()))
+        if not pairs:
+            raise CodegenError("PROC SGSCATTER PLOT requires at least one Y*X pair")
+        return pairs
+
+    @staticmethod
+    def _parse_sgscatter_compare(raw: str | None) -> dict:
+        text = CodeGen._strip_stmt_keyword(raw, "compare")
+        m = re.fullmatch(r"([A-Za-z_]\w*)\s*=\s*\(([^)]*)\)", text)
+        if not m:
+            raise CodegenError(
+                "PROC SGSCATTER COMPARE requires the form COMPARE y = (x1 x2 ...)"
+            )
+        xs = [n.lower() for n in re.findall(r"[A-Za-z_]\w*", m.group(2))]
+        if not xs:
+            raise CodegenError("PROC SGSCATTER COMPARE requires at least one X variable")
+        return {"y": m.group(1).lower(), "xs": xs}
+
+    def _gen_proc_sgscatter(self, proc: A.ProcStep):
+        dsname = self._resolve_ds(proc)
+        spec: dict = {}
+        for ckw, raw in proc.clauses:
+            if ckw == "matrix":
+                if "matrix" in spec:
+                    raise CodegenError("PROC SGSCATTER supports only one MATRIX statement")
+                spec["matrix"] = self._parse_sgscatter_matrix(raw)
+            elif ckw == "plot":
+                spec.setdefault("plots", []).extend(self._parse_sgscatter_plot(raw))
+            elif ckw == "compare":
+                spec.setdefault("compares", []).append(self._parse_sgscatter_compare(raw))
+            elif ckw == "where":
+                continue
+            else:
+                raise CodegenError(
+                    f"PROC SGSCATTER: unsupported {ckw.upper()} statement; "
+                    "supported statements are MATRIX, PLOT, COMPARE"
+                )
+        if not spec:
+            raise CodegenError("PROC SGSCATTER requires a MATRIX, PLOT, or COMPARE statement")
+        self.sgscatter_counter += 1
+        out_path = proc.options.get("out")
+        if not isinstance(out_path, str):
+            out_path = f"sgscatter_{self.sgscatter_counter}.png"
+        title = proc.options.get("title") if isinstance(proc.options.get("title"), str) else None
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(f"_r.proc_sgscatter_render(_df, {spec!r}, {out_path!r}, title={title!r})")
+
+    @staticmethod
+    def _parse_plot_pairs(raw: str | None, label: str, symbols: bool = False) -> list:
+        """Parse legacy ``PLOT y*x='c' ...`` pair lists (PROC PLOT).
+
+        With ``symbols=False`` (PROC GPLOT) an inline ``=`` is rejected:
+        symbols come from SYMBOL statements instead.
+        """
+        pairs = []
+        for token in CodeGen._strip_stmt_keyword(raw, "plot").split():
+            m = re.fullmatch(r"([A-Za-z_]\w*)\*([A-Za-z_]\w*)(?:=(?:'(.?)'|\"(.?)\"))?", token)
+            if not m:
+                raise CodegenError(f"PROC {label} PLOT expects Y*X pairs (got {token!r})")
+            sym = m.group(3) if m.group(3) is not None else m.group(4)
+            if sym is not None and not symbols:
+                raise CodegenError(
+                    f"PROC {label} PLOT takes bare Y*X pairs; "
+                    "inline symbols belong to PROC PLOT, not GPLOT"
+                )
+            pairs.append((m.group(1).lower(), m.group(2).lower(), sym or "*"))
+        if not pairs:
+            raise CodegenError(f"PROC {label} PLOT requires at least one Y*X pair")
+        return pairs
+
+    def _gen_proc_plot(self, proc: A.ProcStep):
+        dsname = self._resolve_ds(proc)
+        plots = []
+        for ckw, raw in proc.clauses:
+            if ckw == "plot":
+                plots.extend(self._parse_plot_pairs(raw, "PLOT", symbols=True))
+            elif ckw == "where":
+                continue
+            else:
+                raise CodegenError(
+                    f"PROC PLOT: unsupported {ckw.upper()} statement; "
+                    "supported statements are PLOT"
+                )
+        if not plots:
+            raise CodegenError("PROC PLOT requires a PLOT statement (e.g. PLOT y*x;)")
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(f"_r.proc_plot_text(_df, {plots!r})")
+
+    @staticmethod
+    def _parse_gplot_symbol(raw: str | None) -> dict:
+        """Parse ``SYMBOLn I=JOIN V=STAR ...`` into {i, v}; other options fail."""
+        sym: dict[str, str] = {}
+        text = re.sub(r"(?i)^symbol\d*", "", (raw or "").strip()).strip().rstrip(";").strip()
+        for token in text.split():
+            if "=" not in token:
+                raise CodegenError(f"PROC GPLOT SYMBOL option {token!r} requires a value")
+            key, _, value = token.partition("=")
+            key = key.lower()
+            if key == "i":
+                if value.lower() not in ("join", "none"):
+                    raise CodegenError(
+                        f"PROC GPLOT SYMBOL I={value.upper()} is not supported "
+                        "(supported: JOIN, NONE)"
+                    )
+                sym["i"] = value.lower()
+            elif key == "v":
+                word = value.strip("'\"")
+                if len(word) == 1:
+                    sym["v"] = word
+                elif word.lower() in ("dot", "point", "star", "circle", "plus", "x",
+                                       "square", "diamond", "triangle"):
+                    sym["v"] = word.lower()
+                else:
+                    raise CodegenError(
+                        f"PROC GPLOT SYMBOL V={value.upper()} is not supported "
+                        "(use a single marker character or DOT/STAR/CIRCLE/PLUS/X/SQUARE/DIAMOND/TRIANGLE)"
+                    )
+            else:
+                raise CodegenError(
+                    f"PROC GPLOT SYMBOL {key.upper()}= is not supported "
+                    "(supported: I=, V=)"
+                )
+        return sym
+
+    def _gen_proc_gplot(self, proc: A.ProcStep):
+        dsname = self._resolve_ds(proc)
+        plots = []
+        symbols: dict[int, dict] = {}
+        for ckw, raw in proc.clauses:
+            if ckw == "plot":
+                body, sep, rest = self._strip_stmt_keyword(raw, "plot").partition("/")
+                if sep:
+                    opts = [o for o in rest.split() if o]
+                    bad = [o for o in opts if o.lower() != "overlay"]
+                    if bad:
+                        raise CodegenError(
+                            f"PROC GPLOT PLOT option(s) ({' '.join(bad).upper()}) are not supported "
+                            "(PLOT pairs are always overlaid)"
+                        )
+                for token in body.split():
+                    parts = token.split("*")
+                    if len(parts) != 2 or not all(re.fullmatch(r"[A-Za-z_]\w*", p or "") for p in parts):
+                        raise CodegenError(f"PROC GPLOT PLOT expects Y*X pairs (got {token!r})")
+                    plots.append((parts[0].lower(), parts[1].lower()))
+            elif ckw == "where":
+                continue
+            elif re.fullmatch(r"symbol\d*", ckw):
+                m = re.fullmatch(r"symbol(\d*)", ckw)
+                idx = int(m.group(1)) - 1 if m.group(1) else 0
+                if idx < 0:
+                    raise CodegenError("PROC GPLOT SYMBOL numbering starts at 1")
+                symbols[idx] = self._parse_gplot_symbol(raw)
+            else:
+                raise CodegenError(
+                    f"PROC GPLOT: unsupported {ckw.upper()} statement; "
+                    "supported statements are PLOT, SYMBOL"
+                )
+        if not plots:
+            raise CodegenError("PROC GPLOT requires a PLOT statement (e.g. PLOT y*x;)")
+        sym_list = [symbols.get(i, {}) for i in range(len(plots))]
+        self.gplot_counter += 1
+        out_path = proc.options.get("out")
+        if not isinstance(out_path, str):
+            out_path = f"gplot_{self.gplot_counter}.png"
+        title = proc.options.get("title") if isinstance(proc.options.get("title"), str) else None
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(f"_r.proc_gplot_render(_df, {plots!r}, {sym_list!r}, {out_path!r}, title={title!r})")
+
+    @staticmethod
+    def _parse_gchart_stmt(ckw: str, raw: str | None) -> dict:
+        """Parse ``VBAR/HBAR/PIE var [/ SUMVAR= TYPE=]``."""
+        body, sep, rest = CodeGen._strip_stmt_keyword(raw, ckw).partition("/")
+        names = [n.lower() for n in re.findall(r"[A-Za-z_]\w*", body)]
+        if len(names) != 1:
+            raise CodegenError(f"PROC GCHART {ckw.upper()} requires exactly one variable")
+        chart = {"kind": ckw, "var": names[0], "sumvar": None, "type": "freq"}
+        if sep:
+            for key, value in re.findall(r"([A-Za-z_]\w*)\s*=\s*([A-Za-z_0-9.]+)", rest):
+                key = key.lower()
+                if key == "sumvar":
+                    chart["sumvar"] = value.lower()
+                elif key == "type":
+                    chart["type"] = value.lower()
+                else:
+                    raise CodegenError(
+                        f"PROC GCHART {key.upper()}= is not supported "
+                        "(supported: SUMVAR=, TYPE=)"
+                    )
+            leftover = re.sub(r"[A-Za-z_]\w*\s*=\s*[A-Za-z_0-9.]+", "", rest).strip()
+            if leftover:
+                raise CodegenError(
+                    f"PROC GCHART option(s) ({leftover.upper()}) are not supported "
+                    "(supported: SUMVAR=, TYPE=)"
+                )
+        if chart["type"] not in ("freq", "sum", "mean", "percent"):
+            raise CodegenError(
+                f"PROC GCHART TYPE={chart['type'].upper()} is not supported "
+                "(supported: FREQ, SUM, MEAN, PERCENT)"
+            )
+        return chart
+
+    def _gen_proc_gchart(self, proc: A.ProcStep):
+        dsname = self._resolve_ds(proc)
+        charts = []
+        for ckw, raw in proc.clauses:
+            if ckw in ("vbar", "hbar", "pie"):
+                charts.append(self._parse_gchart_stmt(ckw, raw))
+            elif ckw == "where":
+                continue
+            else:
+                raise CodegenError(
+                    f"PROC GCHART: unsupported {ckw.upper()} statement; "
+                    "supported statements are VBAR, HBAR, PIE"
+                )
+        if not charts:
+            raise CodegenError("PROC GCHART requires a VBAR, HBAR, or PIE statement")
+        self.gchart_counter += 1
+        out_path = proc.options.get("out")
+        if not isinstance(out_path, str):
+            out_path = f"gchart_{self.gchart_counter}.png"
+        title = proc.options.get("title") if isinstance(proc.options.get("title"), str) else None
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(f"_r.proc_gchart_render(_df, {charts!r}, {out_path!r}, title={title!r})")
+
     # ---- PROC SHEWHART ----
     # Real SAS SHEWHART supports many chart-type statements (XRCHART,
     # SCHART, PCHART, UCHART, CCHART, IRCHART, ...). This compiler only
@@ -9343,6 +10065,59 @@ class CodeGen:
         self.w(f"_df = ({self._proc_src(proc, dsname)}).copy()")
         self._gen_proc_filters(proc)
         self.w(f"_df = _r.proc_standardize(_df, {var_list!r}, {target_mean!r}, {target_std!r}, {replace!r})")
+        self._store_out(
+            proc.options.get("out") if isinstance(proc.options.get("out"), str) else None,
+            out, "_df",
+        )
+
+    def _gen_proc_stdize(self, proc: A.ProcStep):
+        self._validate_proc_options(
+            proc,
+            ("data", "out", "method", "location", "scale", "replace", "missing", "obs", "firstobs"),
+            "STDIZE",
+        )
+        self._validate_proc_clauses(proc, ("var", "where"), "STDIZE", "VAR, WHERE")
+        dsname = self._resolve_ds(proc)
+        out = normalize_dsname(proc.options["out"]) if isinstance(proc.options.get("out"), str) else dsname
+        var_clause = self._clause(proc, "var")
+        if not var_clause:
+            raise CodegenError("PROC STDIZE requires a VAR statement")
+        var_list = [n for n, _ in var_clause]
+        method_raw = proc.options.get("method", "std")
+        if not isinstance(method_raw, str) or not method_raw:
+            raise CodegenError("PROC STDIZE METHOD= requires a method name")
+        method = method_raw.lower()
+        if method not in ("std", "ustd", "mean", "median", "range", "maxabs", "sum"):
+            raise CodegenError(
+                f"PROC STDIZE METHOD={method_raw.upper()} is not supported "
+                "(supported: STD, MEAN, MEDIAN, RANGE, MAXABS, SUM)"
+            )
+        location = scale = None
+        for key in ("location", "scale"):
+            raw = proc.options.get(key)
+            if raw is None:
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                raise CodegenError(f"PROC STDIZE {key.upper()}= requires a numeric value")
+            if key == "location":
+                location = value
+            else:
+                scale = value
+        missing = None
+        if proc.options.get("missing") is not None:
+            try:
+                missing = float(proc.options.get("missing"))
+            except (TypeError, ValueError):
+                raise CodegenError("PROC STDIZE MISSING= requires a numeric value")
+        replace = bool(proc.options.get("replace"))
+        self.w(f"_df = ({self._proc_src(proc, dsname)}).copy()")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_df = _r.proc_stdize(_df, {var_list!r}, method={method!r}, "
+            f"location={location!r}, scale={scale!r}, replace={replace!r}, missing={missing!r})"
+        )
         self._store_out(
             proc.options.get("out") if isinstance(proc.options.get("out"), str) else None,
             out, "_df",
@@ -10241,6 +11016,98 @@ class CodeGen:
             if lib.lower() in self.db_libs and lib.lower() != "work":
                 self.w(f"_r.db_write_table({lib.lower()!r}, {tbl.lower()!r}, _DS[{base!r}])")
         self.last_ds_name = base
+
+
+# ---------------------------------------------------------------------------
+# New procedures, part 1: utilities (COPY, PRINTTO, JSON, HTTP).
+# ---------------------------------------------------------------------------
+
+    @staticmethod
+    def _strip_stmt_keyword(raw: str | None, keyword: str) -> str:
+        """Drop a leading statement keyword from a generic raw clause.
+
+        The parser's catch-all clause branch retains the keyword itself
+        (e.g. a SELECT payload arrives as ``"select a b"``), so focused
+        statement parsers strip it before reading names/options. The
+        trailing statement ``;`` (retained by that same branch) is stripped
+        too.
+        """
+        text = (raw or "").strip()
+        m = re.match(r"[A-Za-z_]\w*", text)
+        if m and m.group(0).lower() == keyword.lower():
+            text = text[m.end():].strip()
+        return text.rstrip(";").strip()
+
+    @staticmethod
+    def _parse_copy_namelist(label: str, raw: str | None) -> list | None:
+        """Parse a PROC COPY SELECT/EXCLUDE payload into member names.
+
+        A trailing ``/`` starts statement options in real SAS; this focused
+        implementation supports none, so anything after ``/`` is named
+        explicitly instead of silently changing the member list.
+        """
+        if raw is None:
+            return None
+        body, sep, rest = CodeGen._strip_stmt_keyword(raw, label).partition("/")
+        if sep and rest.strip():
+            raise CodegenError(
+                f"PROC COPY {label} options ({rest.strip().upper()}) are not supported"
+            )
+        names = re.findall(r"[A-Za-z_]\w*", body)
+        return [n.lower() for n in names]
+
+    def _gen_proc_copy(self, proc: A.ProcStep):
+        self._validate_proc_options(proc, ("in", "out"), "COPY")
+        selects: list[str] = []
+        excludes: list[str] = []
+        for ckw, raw in proc.clauses:
+            if ckw == "select":
+                selects.extend(self._parse_copy_namelist("SELECT", raw) or [])
+            elif ckw == "exclude":
+                excludes.extend(self._parse_copy_namelist("EXCLUDE", raw) or [])
+            else:
+                raise CodegenError(
+                    f"PROC COPY: unsupported {ckw.upper()} statement; "
+                    "supported statements are SELECT, EXCLUDE"
+                )
+        in_raw = proc.options.get("in", "work")
+        out_raw = proc.options.get("out", "work")
+        for label, raw in (("IN", in_raw), ("OUT", out_raw)):
+            if not isinstance(raw, str) or not raw:
+                raise CodegenError(f"PROC COPY {label}= requires a library name")
+            if raw.lower() in self.db_libs and raw.lower() != "work":
+                raise CodegenError(
+                    f"PROC COPY {label}={raw.upper()} names a database-backed library; "
+                    "only WORK-style libraries are supported"
+                )
+        if selects and excludes:
+            raise CodegenError("PROC COPY: SELECT and EXCLUDE are mutually exclusive")
+        self.w(f"_r.proc_copy(_DS, {in_raw!r}, {out_raw!r}, {selects!r}, {excludes!r})")
+
+    def _gen_proc_printto(self, proc: A.ProcStep):
+        self._validate_proc_options(proc, ("print", "log", "new", "mod"), "PRINTTO")
+        if proc.clauses:
+            raise CodegenError("PROC PRINTTO takes no statements")
+        if proc.options.get("new") and proc.options.get("mod"):
+            raise CodegenError("PROC PRINTTO: NEW and MOD are mutually exclusive")
+
+        def _dest(opt, word: str) -> str | None:
+            if opt is None:
+                return None
+            if opt is True:
+                return word
+            if isinstance(opt, str) and opt:
+                return opt
+            raise CodegenError(f"PROC PRINTTO {word}= requires a file path or {word}")
+
+        print_dest = _dest(proc.options.get("print"), "PRINT")
+        log_dest = _dest(proc.options.get("log"), "LOG")
+        reset = print_dest is None and log_dest is None
+        append = bool(proc.options.get("mod"))
+        self.w(
+            f"_r.proc_printto(print_dest={print_dest!r}, log_dest={log_dest!r}, "
+            f"append={append!r}, reset={reset!r})"
+        )
 
 
 def generate(prog: A.Program, nested: bool = False, macro_state: dict | None = None) -> str:

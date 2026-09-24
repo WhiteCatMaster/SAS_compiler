@@ -40,12 +40,14 @@ class Lexer:
         self.text = text.lstrip("\ufeff")
         self.pos = 0
         self.n = len(self.text)
+        self._last_tok: Token | None = None
 
     def tokenize(self) -> list[Token]:
         toks = []
         while True:
             tok = self._next()
             toks.append(tok)
+            self._last_tok = tok
             if tok.type == TokType.EOF:
                 break
         return toks
@@ -63,8 +65,27 @@ class Lexer:
                 continue
             break
 
+    def _skip_stmt_comment(self):
+        """Skip SAS statement comments (`* ... ;`).
+
+        A `*` only starts a comment where a statement can start -- at the
+        start of input or right after `;` -- which is exactly when the
+        previous token is None or SEMI. `a * b`, `2*3`, and `select *`
+        are therefore never mistaken for comments. The comment runs to
+        the first `;` (quotes inside do not protect it, per SAS).
+        """
+        while (
+            (self._last_tok is None or self._last_tok.type == TokType.SEMI)
+            and self.pos < self.n
+            and self.text[self.pos] == "*"
+        ):
+            j = self.text.find(";", self.pos)
+            self.pos = (j + 1) if j != -1 else self.n
+            self._skip_ws_comments()
+
     def _next(self) -> Token:
         self._skip_ws_comments()
+        self._skip_stmt_comment()
         if self.pos >= self.n:
             return Token(TokType.EOF, "", self.pos)
         text = self.text

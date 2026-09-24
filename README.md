@@ -223,8 +223,21 @@ table where both variables share the same set of categories (e.g. two
 raters/methods scoring the same items) — any other table shape prints a
 warning instead of computing them; the Kappa asymptotic standard error
 and confidence interval that real SAS also reports are out of scope), `APPEND`,
+`COPY` (`IN=`/`OUT=` libraries, default `WORK`; `SELECT` names members to
+copy and `EXCLUDE` names members to skip — mutually exclusive, missing
+`SELECT` members warn and are skipped; copies are independent frames),
+`PRINTTO` (`PRINT="file"` redirects the listing there until
+`PRINTTO PRINT=PRINT` restores it, `LOG="file"` does the same for the LOG
+via the compiler's log machinery, `NEW` truncates and `MOD` appends, and
+a bare `PROC PRINTTO;` resets both),
 `TRANSPOSE` (`BY`/`VAR`, with or without `ID`, `PREFIX=`/`SUFFIX=`/`DELIMITER=`), `IMPORT`/`EXPORT`
-(CSV, via `DATAFILE=`/`OUTFILE=`), `DATASETS` (`DELETE`, `CHANGE` —
+(CSV, via `DATAFILE=`/`OUTFILE=`), `JSON` (`OUT="file.json"` required;
+`EXPORT ds1 ds2 ...;` writes one object mapping each dataset name to its
+row list, missing values as `null`, `PRETTY` indents), `HTTP`
+(`URL=` required, `OUT=` takes the response body, `METHOD=` is
+`GET`/`POST`/`PUT`/`DELETE`/`HEAD`/`PATCH`, `IN=` supplies a request-body
+file, `CT=` the content type, `TIMEOUT=` seconds; `file:` URLs read
+locally and failures raise naming the status/reason), `DATASETS` (`DELETE`, `CHANGE` —
 including `libref.table` file/table renames and drops),
 `UNIVARIATE` (moments, mode, quantiles, extreme observations, a Tests for
 Normality section with Shapiro-Wilk and Kolmogorov-Smirnov statistics/
@@ -232,7 +245,15 @@ p-values — Cramer-von Mises and Anderson-Darling are not implemented,
 plus an optional `OUTPUT OUT=` moments dataset), `EXPAND` (numeric time-series
 interpolation/expansion — explicit `DATA=`/`OUT=`, required numeric `ID`,
 optional `BY` groups, `VAR`/`CONVERT` series, `METHOD=LINEAR|JOIN|SPLINE|STEP|NONE`,
-numeric `DELTA=`, and bounded `EXTRAPOLATE`/`LIMIT=`), `RANK` (`VAR`/`RANKS`/`BY`,
+numeric `DELTA=`, and bounded `EXTRAPOLATE`/`LIMIT=`), `VARMAX`
+(vector ARMA via statsmodels `VARMAX` — `MODEL y1 y2 ... / P= Q= DIF=`
+(defaults `P=1 Q=0 DIF=0`); prints estimates/standard errors and the
+information criteria, with `OUTPUT OUT= P=/R=` for in-sample one-step-ahead
+fitted values and residuals), `UCM` (unobserved-components structural time
+series via statsmodels — `MODEL y;` plus `IRREGULAR`/`LEVEL`/`SLOPE`
+stochastic components (all with estimated variances),
+`SEASON(length)`, and `FORECAST LEAD=n OUTFOR=ds` for out-of-sample steps
+with standard errors and 95% limits), `RANK` (`VAR`/`RANKS`/`BY`,
 `DESCENDING`, average-rank ties, `GROUPS=` ntile buckets),
 `STANDARD` (`VAR var1 var2 ...;` required; rescales each VAR column to a
 target `MEAN=`/`STD=` — a z-score transform by default, `MEAN=0 STD=1` —
@@ -240,6 +261,13 @@ target `MEAN=`/`STD=` — a z-score transform by default, `MEAN=0 STD=1` —
 mean before rescaling, and a zero-variance/constant column comes back
 entirely missing instead of dividing by zero; `OUT=` defaults to
 overwriting `DATA=` in place, like `RANK`),
+`STDIZE` (`VAR var1 var2 ...;` required; `METHOD=` selects the
+location/scale — `STD` (default, z-score with the sample standard
+deviation), `MEAN`/`MEDIAN` centering, `RANGE` to 0..1, `MAXABS`, or
+`SUM`; `LOCATION=`/`SCALE=` override the method's own values;
+`REPLACE` fills missing values with the location and `MISSING=value`
+with a constant; a zero scale yields missing rather than dividing by
+zero; `OUT=` defaults to overwriting `DATA=` in place),
 `HPBIN` (`VAR var1 var2 ...;` required; discretizes each VAR column into
 `NUMBIN=` bins, default `NUMBIN=10` (real SAS HPBIN's own default);
 `METHOD=BUCKET` — the default, matching real SAS HPBIN's own default —
@@ -282,7 +310,21 @@ percentile statistics), `SGPLOT` (`SCATTER`,
 group), `REFLINE` — multiple
 plot statements overlay onto one figure; saved to a PNG via
 `OUT="path.png"`, or a default `sgplot_N.png` if omitted, since there's
-no interactive display here), `SHEWHART` (statistical process control
+no interactive display here), `SGPANEL` (the same `SCATTER`/`SERIES`/
+`VBAR`/`HBAR`/`HISTOGRAM`/`DENSITY`/`VBOX`/`HBOX`/`REFLINE` statements,
+one faceted cell per `PANELBY` level combination — one or two variables —
+with shared axes; `PANELBY a / ROWS= COLUMNS=` controls the grid and more
+than 36 cells is rejected; same `OUT=` PNG convention as `SGPLOT`),
+`SGSCATTER` (`MATRIX x y z;` for an all-pairs scatter matrix with
+histograms on the diagonal, `PLOT y*x ...;` for explicit pairs, and
+`COMPARE y=(x1 x2 ...);` for side-by-side comparisons — sections stack
+vertically in one `OUT=` PNG), `PLOT` (character line-printer scatter
+plots on the listing: `PLOT y*x='c' ...;` with a one-character symbol,
+data ranges on the axes, pairwise-missing rows dropped), `GPLOT`
+(legacy `PLOT y*x ...;` overlays rendered to an `OUT=` PNG, with
+`SYMBOLn I=JOIN|NONE V=` markers aligned to pairs by position),
+`GCHART` (legacy `VBAR`/`HBAR`/`PIE var [/ SUMVAR= TYPE=]` charts to an
+`OUT=` PNG; `TYPE=` is `FREQ`/`SUM`/`MEAN`/`PERCENT`), `SHEWHART` (statistical process control
 charts -- `XRCHART measurementvar*subgroupvar;` only: rows are grouped by
 `subgroupvar` in first-appearance order into rational subgroups, each
 subgroup's mean and range are plotted as paired X-bar/R charts with
@@ -350,7 +392,13 @@ candidate gives the lowest entry p-value while it is below `SLENTRY=`
 final selected model is reported through the same summary/VIF/
 `OUTPUT OUT=` machinery as the no-`SELECTION=` path; `SELECTION=STEPWISE`
 (SAS's combined backward+forward algorithm) is a deliberate scope cut
-and raises a compile error rather than being approximated), `SCORE` (a focused linear-scoring subset: `DATA=`, `SCORE=`, and `OUT=` are required, with a required numeric `VAR` list (each name must have a same-named numeric coefficient column in `SCORE=`) and optional `ID` list. `SCORE=` must use the standard `_TYPE_` plus `_NAME_`/`_MODEL_` metadata shape. With no `TYPE=`, only `_TYPE_=SCORE` and `_TYPE_=USCORE` rows become output scores; `MEAN`/`STD` rows center/scale the input, `USTD` scales `USCORE` rows, and `NOSTD` disables that preprocessing. `TYPE=PARMS` applies raw-scale regression coefficients and adds an `INTERCEPT` column when present (zero-intercept convention when it is absent). Missing input values produce missing scores unless their coefficient is zero/missing; missing coefficients are treated as zero, nonnumeric scoring values are errors, and input rows/order are retained. With no `ID`, all input variables are copied; with `ID`, only the listed IDs plus scores are emitted. `BY`, `PREDICT`/`RESIDUAL`, unsupported statistics/statements/options, and other SAS SCORE features raise clear compile errors rather than being approximated; see `examples/proc_score.sas`), `GAM` (a Gaussian/identity
+and raises a compile error rather than being approximated), `SYSLIN`
+(equation-by-equation two-stage least squares via `ENDOGENOUS` (required),
+`INSTRUMENTS`, and one or more `MODEL lhs = rhs ...;` statements —
+`METHOD=2SLS` only, equations without endogenous regressors collapse to
+OLS; reports coefficients/standard errors/t/p, R-square, and the minimum
+first-stage F, with `OUTPUT OUT= P=/R=`; underidentified equations raise
+naming the equation), `SCORE` (a focused linear-scoring subset: `DATA=`, `SCORE=`, and `OUT=` are required, with a required numeric `VAR` list (each name must have a same-named numeric coefficient column in `SCORE=`) and optional `ID` list. `SCORE=` must use the standard `_TYPE_` plus `_NAME_`/`_MODEL_` metadata shape. With no `TYPE=`, only `_TYPE_=SCORE` and `_TYPE_=USCORE` rows become output scores; `MEAN`/`STD` rows center/scale the input, `USTD` scales `USCORE` rows, and `NOSTD` disables that preprocessing. `TYPE=PARMS` applies raw-scale regression coefficients and adds an `INTERCEPT` column when present (zero-intercept convention when it is absent). Missing input values produce missing scores unless their coefficient is zero/missing; missing coefficients are treated as zero, nonnumeric scoring values are errors, and input rows/order are retained. With no `ID`, all input variables are copied; with `ID`, only the listed IDs plus scores are emitted. `BY`, `PREDICT`/`RESIDUAL`, unsupported statistics/statements/options, and other SAS SCORE features raise clear compile errors rather than being approximated; see `examples/proc_score.sas`), `GAM` (a Gaussian/identity
 additive regression-spline baseline: every plain numeric `MODEL y = x1 x2 ...;`
 predictor is expanded into its own deterministic quantile-knot B-spline basis,
 with default `DF=4` and cubic `DEGREE=3`; the native-style
@@ -812,7 +860,11 @@ designs, exact-test controls, confidence intervals, and other
 NPVAR-specific options/statements raise a clear compile error rather
 than being silently ignored; SciPy's two-sided signed-rank p-value
 convention is reported instead of claiming every SAS approximation
-and continuity-correction detail), and `PRINCOMP` (principal
+and continuity-correction detail), and `NESTED` (variance components for
+nested designs — `CLASS` lists nesting factors outer-to-inner and each
+`VAR` response is analyzed by the EMS method; one- and two-level designs
+allow unbalanced data, three or more levels require a balanced design;
+raw EMS estimates may be negative, as in real SAS; print-only), and `PRINCOMP` (principal
 component analysis via scikit-learn — `VAR var1 var2 ...;` for the
 input columns, `N=n` for how many components to compute (default: all
 of them), `COV` to fit PCA on the raw covariance matrix instead of the
@@ -1134,7 +1186,13 @@ curve, so like `TTEST`/`ANOVA`/`CLUSTER`/`LIFETEST` it is print-only.
 Scope cuts: only these three distributions (real SAS RELIABILITY also
 offers `LOGLOGISTIC`/`GAMMA`/`NORMAL`/and more), only a single `CENSOR()`
 value (no left- or interval-censoring), and no `PROBPLOT` or
-goodness-of-fit test statistics), and
+goodness-of-fit test statistics), `SEVERITY` (maximum-likelihood fitting
+of candidate loss distributions — `LOSS y;` names the response and `DIST`
+lists from `EXPONENTIAL`/`LOGNORMAL`/`WEIBULL`/`GAMMA`/`NORMAL`/`PARETO`
+(aliases `EXP`/`LOGN`/`NORM` accepted), fit with `scipy.stats` MLE;
+reports N/log-likelihood/AIC/BIC/parameters per distribution and flags the
+smallest-AIC best, with an optional `OUTEST=` result dataset; strictly
+positive families reject non-positive data), and
 `GENMOD` (generalized linear models via statsmodels `GLM` — generalizes
 `REG` (Gaussian/identity) and `LOGISTIC` (Binomial/logit) to other
 exponential-family distributions with a configurable link: `MODEL y =
@@ -1948,11 +2006,18 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   previous one first rather than erroring or interleaving (HTML, RTF
   and PDF are independent destinations and can all be open at the same
   time).
-- The following additional PROC names are not implemented and raise a clear
+- The following PROC names are not implemented and raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently doing
-  nothing: `VARCOMP`/`HPNEURAL`/`CUSUM`/`HPBIN`/`FACTEX`/`ANOM`/`MI`/`PLAN`.
-  The procedures listed earlier in this section have focused implementations
-  with explicit scope cuts documented beside them.
+  nothing: `GLIMMIX`, `CALIS`, `PANEL`, `TSCSREG`, `SGMAP`, `TEMPLATE`,
+  `DOCUMENT`, `METADATA`, `DS2`, `LUA`, `GROOVY`, `MCMC`, `BCHOICE`,
+  `ICPHREG`, `ADAPTIVEREG`, `TRANSREG`, `PRINQUAL`, `OPTEX`, `SIMLIN`,
+  `SIMSYSTEM`, `SSM`, `X12`, `X13`, `GINSIDE`, `GEOCODE`, `MAPIMPORT`,
+  `TRANTAB`, `TREE`, `TIMEID`, `GANNO`, and the `G*` legacy graphics family
+  members beyond `GPLOT`/`GCHART`/`PLOT` (`GCONTOUR`, `GMAP`, `G3D`, ...),
+  plus windowing/interactive (`DISPLAY`, `PMENU`, `FSVIEW`, ...) and
+  server-backed (`METADATA`, `INFOMAPS`, ...) procedures. The procedures
+  listed earlier in this section have focused implementations with explicit
+  scope cuts documented beside them.
 - **PROC VAR** is a deliberately small metadata viewer rather than a full
   SAS descriptor database. For example:
 

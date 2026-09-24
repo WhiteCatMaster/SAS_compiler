@@ -292,38 +292,104 @@ class MacroProcessor:
         return text[start:i], None
 
     # ---------------- main dispatch loop ----------------
-    def _parse_program(self, sc: Scanner, stop_at_mend: bool) -> str:
+    def _parse_program(self, sc: Scanner, stop_at_mend: bool, fragment: bool = False) -> str:
+        """Scan `sc`, resolving macro triggers into plain SAS text.
+
+        `fragment=True` marks an expression fragment (a quoted-string
+        interior, a `%let` value, a macro argument, a `%if` condition,
+        ...). Statement-level constructs -- SAS `* ... ;` comments and
+        DATALINES/CARDS data protection -- are only recognized when
+        `fragment` is False, so e.g. `"*hi;"` keeps its `*` and a value
+        of `datalines` never swallows following statements.
+        """
         out = []
         text = sc.text
         n = len(text)
+        last_sig = ""  # last non-whitespace char emitted ("" at start)
+        stmt_text = ""  # emitted text since the previous ';'
+        in_cards = False  # inside DATALINES/CARDS data lines
+        at_line_start = False
         while not sc.eof():
             c = sc.peek()
+            if in_cards and not fragment:
+                # DATALINES/CARDS data lines: keep today's macro processing,
+                # but never treat `*` as a comment. The block ends at a line
+                # containing only ';' (same rule as the parser's datalines).
+                if c == "\n":
+                    out.append(c)
+                    stmt_text += c
+                    sc.pos += 1
+                    at_line_start = True
+                    continue
+                if c in " \t\r":
+                    out.append(c)
+                    stmt_text += c
+                    sc.pos += 1
+                    continue
+                if c == ";" and at_line_start:
+                    in_cards = False
+                at_line_start = False
+            if c in " \t\r\n":
+                out.append(c)
+                stmt_text += c
+                sc.pos += 1
+                continue
             if c == "'":
-                out.append(self._consume_quoted(sc, "'"))
+                chunk = self._consume_quoted(sc, "'")
+                out.append(chunk)
+                stmt_text += chunk
+                last_sig = "'"
                 continue
             if c == '"':
-                out.append(self._consume_quoted(sc, '"'))
+                chunk = self._consume_quoted(sc, '"')
+                out.append(chunk)
+                stmt_text += chunk
+                last_sig = '"'
                 continue
             if c == "/" and sc.peek(2) == "/*":
                 j = text.find("*/", sc.pos + 2)
                 sc.pos = (j + 2) if j != -1 else n
+                continue
+            if c == "*" and not fragment and not in_cards and last_sig in ("", ";"):
+                # SAS statement comment: valid only where a statement can
+                # start; runs to the first ';' (quotes do not protect it).
+                j = text.find(";", sc.pos)
+                sc.pos = (j + 1) if j != -1 else n
                 continue
             if c == "%":
                 nxt = text[sc.pos + 1:sc.pos + 2]
                 if nxt == "*":
                     j = text.find(";", sc.pos)
                     sc.pos = (j + 1) if j != -1 else n
+                    last_sig = ";"
                     continue
                 handled, chunk = self._try_dispatch(sc)
                 if handled:
                     out.append(chunk)
+                    stmt_text += chunk
+                    if chunk.strip():
+                        last_sig = chunk.rstrip()[-1]
                     continue
             if c == "&":
                 handled, chunk = self._resolve_amp(sc)
                 if handled:
                     out.append(chunk)
+                    stmt_text += chunk
+                    if chunk.strip():
+                        last_sig = chunk.rstrip()[-1]
                     continue
+            if c == ";":
+                if not fragment and stmt_text.strip().lower() in ("datalines", "cards"):
+                    in_cards = True
+                    at_line_start = False
+                out.append(c)
+                stmt_text = ""
+                last_sig = ";"
+                sc.pos += 1
+                continue
             out.append(c)
+            stmt_text += c
+            last_sig = c
             sc.pos += 1
         return "".join(out)
 
@@ -348,9 +414,9 @@ class MacroProcessor:
         if amp_count >= 2:
             # collapse one level: && -> &, then re-scan from there
             reduced = "&" * (amp_count - 1) + name + ("." if has_dot else "")
-            first_pass = self._parse_program(Scanner(reduced), stop_at_mend=False)
+            first_pass = self._parse_program(Scanner(reduced), stop_at_mend=False, fragment=True)
             sc.pos = end + (1 if has_dot else 0)
-            second = self._parse_program(Scanner(first_pass), stop_at_mend=False)
+            second = self._parse_program(Scanner(first_pass), stop_at_mend=False, fragment=True)
             return True, second
         value = self.get_var(name)
         sc.pos = end + (1 if has_dot else 0)
@@ -369,7 +435,7 @@ class MacroProcessor:
         # double-quoted: resolve macro triggers inside, keep quotes
         inner = raw[1:-1]
         inner_sc = Scanner(inner)
-        resolved = self._parse_program(inner_sc, stop_at_mend=False)
+        resolved = self._parse_program(inner_sc, stop_at_mend=False, fragment=True)
         return '"' + resolved + '"'
 
     def _try_dispatch(self, sc: Scanner) -> tuple[bool, str]:
@@ -552,7 +618,7 @@ class MacroProcessor:
         resolved_args = []
         for a in args_raw:
             a_sc = Scanner(a)
-            resolved_args.append(self._parse_program(a_sc, stop_at_mend=False).strip())
+            resolved_args.append(self._parse_program(a_sc, stop_at_mend=False, fragment=True).strip())
 
         new_scope: dict[str, str] = {}
         # separate keyword args (name=value) from positional
@@ -591,7 +657,7 @@ class MacroProcessor:
         name, value = raw.split("=", 1)
         name = name.strip()
         val_sc = Scanner(value)
-        resolved_value = self._parse_program(val_sc, stop_at_mend=False).strip()
+        resolved_value = self._parse_program(val_sc, stop_at_mend=False, fragment=True).strip()
         self.set_auto(name, resolved_value)
         return ""
 
@@ -641,7 +707,7 @@ class MacroProcessor:
     def _do_if(self, sc: Scanner):
         cond_raw, _ = self._find_top_level(sc, ["%then"])
         cond_sc = Scanner(cond_raw)
-        cond_resolved = self._parse_program(cond_sc, stop_at_mend=False).strip()
+        cond_resolved = self._parse_program(cond_sc, stop_at_mend=False, fragment=True).strip()
         truth = self._eval_condition(cond_resolved)
         self._skip_ws(sc)
 
@@ -715,7 +781,7 @@ class MacroProcessor:
             out = []
             iterations = 0
             while iterations < 100000:
-                cr = self._parse_program(Scanner(cond_raw), stop_at_mend=False).strip()
+                cr = self._parse_program(Scanner(cond_raw), stop_at_mend=False, fragment=True).strip()
                 truth = self._eval_condition(cr)
                 if is_while and not truth:
                     break
@@ -735,13 +801,13 @@ class MacroProcessor:
         varname = varname.strip()
         rest_sc = Scanner(rest)
         start_raw, kw = self._find_top_level(rest_sc, ["%to"])
-        start_val = self._parse_program(Scanner(start_raw), stop_at_mend=False).strip()
+        start_val = self._parse_program(Scanner(start_raw), stop_at_mend=False, fragment=True).strip()
         stop_raw, kw2 = self._find_top_level(rest_sc, ["%by"])
         by_val = "1"
         if kw2 == "%by":
             by_raw = rest_sc.text[rest_sc.pos:]
-            by_val = self._parse_program(Scanner(by_raw), stop_at_mend=False).strip()
-        stop_val = self._parse_program(Scanner(stop_raw), stop_at_mend=False).strip()
+            by_val = self._parse_program(Scanner(by_raw), stop_at_mend=False, fragment=True).strip()
+        stop_val = self._parse_program(Scanner(stop_raw), stop_at_mend=False, fragment=True).strip()
 
         body = self._find_block_end(sc, "do", "end")
         j = sc.text.find(";", sc.pos)
@@ -782,7 +848,7 @@ class MacroProcessor:
     # ---------------- %put ----------------
     def _do_put(self, sc: Scanner):
         raw, _ = self._find_top_level(sc, [";"])
-        resolved = self._parse_program(Scanner(raw), stop_at_mend=False)
+        resolved = self._parse_program(Scanner(raw), stop_at_mend=False, fragment=True)
         print(resolved)
         return ""
 
@@ -810,23 +876,23 @@ class MacroProcessor:
     def _do_str(self, sc: Scanner, resolve_inner: bool) -> str:
         inner = self._read_call_args(sc)
         if resolve_inner:
-            return self._parse_program(Scanner(inner), stop_at_mend=False)
+            return self._parse_program(Scanner(inner), stop_at_mend=False, fragment=True)
         return inner
 
     def _simple_text_func(self, sc: Scanner, fn) -> str:
         inner = self._read_call_args(sc)
-        resolved = self._parse_program(Scanner(inner), stop_at_mend=False)
+        resolved = self._parse_program(Scanner(inner), stop_at_mend=False, fragment=True)
         return fn(resolved)
 
     def _do_length(self, sc: Scanner) -> str:
         inner = self._read_call_args(sc)
-        resolved = self._parse_program(Scanner(inner), stop_at_mend=False)
+        resolved = self._parse_program(Scanner(inner), stop_at_mend=False, fragment=True)
         return str(len(resolved))
 
     def _do_macro_substr(self, sc: Scanner) -> str:
         inner = self._read_call_args(sc)
         parts = self._split_top_commas(inner)
-        parts = [self._parse_program(Scanner(p), stop_at_mend=False).strip() for p in parts]
+        parts = [self._parse_program(Scanner(p), stop_at_mend=False, fragment=True).strip() for p in parts]
         s = parts[0]
         start = int(self._to_num(parts[1]))
         if len(parts) > 2:
@@ -837,7 +903,7 @@ class MacroProcessor:
     def _do_macro_scan(self, sc: Scanner) -> str:
         inner = self._read_call_args(sc)
         parts = self._split_top_commas(inner)
-        parts = [self._parse_program(Scanner(p), stop_at_mend=False).strip() for p in parts]
+        parts = [self._parse_program(Scanner(p), stop_at_mend=False, fragment=True).strip() for p in parts]
         s = parts[0]
         n = int(self._to_num(parts[1]))
         delims = parts[2] if len(parts) > 2 else " ,;."
@@ -850,13 +916,13 @@ class MacroProcessor:
     def _do_macro_index(self, sc: Scanner) -> str:
         inner = self._read_call_args(sc)
         parts = self._split_top_commas(inner)
-        parts = [self._parse_program(Scanner(p), stop_at_mend=False).strip() for p in parts]
+        parts = [self._parse_program(Scanner(p), stop_at_mend=False, fragment=True).strip() for p in parts]
         pos = parts[0].find(parts[1])
         return str(pos + 1)
 
     def _do_eval(self, sc: Scanner):
         inner = self._read_call_args(sc)
-        resolved = self._parse_program(Scanner(inner), stop_at_mend=False)
+        resolved = self._parse_program(Scanner(inner), stop_at_mend=False, fragment=True)
         val = self._eval_arith(resolved)
         if isinstance(val, float) and val.is_integer():
             return int(val)
@@ -865,7 +931,7 @@ class MacroProcessor:
     def _do_sysevalf(self, sc: Scanner):
         inner = self._read_call_args(sc)
         parts = self._split_top_commas(inner)
-        expr = self._parse_program(Scanner(parts[0]), stop_at_mend=False)
+        expr = self._parse_program(Scanner(parts[0]), stop_at_mend=False, fragment=True)
         val = self._eval_arith(expr, integer_div=False)
         mode = parts[1].strip().lower() if len(parts) > 1 else None
         if mode == "ceil":
@@ -882,7 +948,7 @@ class MacroProcessor:
 
     def _do_sysfunc(self, sc: Scanner) -> str:
         inner = self._read_call_args(sc)
-        resolved = self._parse_program(Scanner(inner), stop_at_mend=False).strip()
+        resolved = self._parse_program(Scanner(inner), stop_at_mend=False, fragment=True).strip()
         m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)\s*(?:,\s*(.*))?$", resolved, re.S)
         if not m:
             return resolved

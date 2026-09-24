@@ -217,6 +217,11 @@ class Parser:
                 steps.append(self.parse_title())
             elif self.peek().type == TokType.SEMI:
                 self.advance()
+            elif self.peek().type == TokType.OP and self.peek().value == "*":
+                # Belt-and-braces: the lexer already strips `* ... ;`
+                # statement comments, so a stray `*` here only arises from
+                # an unusual path -- skip it like any comment.
+                self.skip_to_semi()
             else:
                 token = self.peek()
                 raise self._err(
@@ -3328,6 +3333,10 @@ class Parser:
                         "p", "pred", "predicted", "prediction",
                         "r", "resid", "residual", "blup",
                     }
+                elif name == "varmax":
+                    bare = {"p", "pred", "predicted", "r", "resid", "residual"}
+                elif name == "syslin":
+                    bare = {"p", "pred", "predicted", "r", "resid", "residual"}
                 clauses.append(("output", self._parse_output_clause(bare_stats=bare)))
             elif ckw == "tables":
                 self.advance()
@@ -4557,7 +4566,7 @@ class Parser:
         if self.is_kw("quit"):
             self.advance()
             self.skip_to_semi()
-        return A.ProcStep(name="sql", options=options, clauses=[("sql_stmt", s.strip()) for s in stmts if s.strip()])
+        return A.ProcStep(name="sql", options=options, clauses=[("sql_stmt", s.strip()) for s in stmts if s.strip() and not s.strip().startswith("*")])
 
     @staticmethod
     def _split_top_level_semi(text: str) -> list:
