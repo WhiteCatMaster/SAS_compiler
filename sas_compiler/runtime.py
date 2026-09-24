@@ -7554,6 +7554,334 @@ def proc_surveymeans(df: pd.DataFrame, var_list: list[str], weight: str | None =
     return result
 
 
+# ---------------- PROC SCORE ----------------
+def proc_score(df: pd.DataFrame, score_df: pd.DataFrame, var_names: list,
+               id_vars: list | None = None, type_filter: str | None = None,
+               nostd: bool = False) -> pd.DataFrame:
+    """Apply a SAS-like linear score coefficient data set to ``df``.
+
+    This is a deliberately focused PROC SCORE subset.  ``score_df`` must be
+    a standard coefficient table: it has a character ``_TYPE_`` column and
+    either ``_NAME_`` or ``_MODEL_`` to name the generated variables.  With
+    no explicit ``TYPE=``, only ``SCORE`` and ``USCORE`` observations are
+    used; ``MEAN``/``STD``/``USTD`` observations are preprocessing metadata,
+    never scores.  ``TYPE=PARMS`` is supported as a small regression
+    convenience: named coefficient columns are applied to the raw VAR
+    columns and an ``INTERCEPT`` column, when present, is added as a constant.
+    If no ``INTERCEPT`` column exists, this implementation uses the explicit
+    zero-intercept convention (the focused grammar does not infer a response
+    variable or a NOINT model).
+
+    For SCORE rows, a MEAN row subtracts the supplied means and a STD row
+    divides by the supplied standard deviations; with only MEAN, variables
+    are centered; with neither, raw values are used.  USCORE rows use USTD
+    as an uncorrected divisor and do not subtract MEAN.  ``NOSTD`` disables
+    all of this preprocessing.  Missing input values make a score missing
+    when their coefficient is nonzero (a zero/missing coefficient contributes
+    zero), while missing coefficients are treated as zero, matching the SAS
+    missing-value rules.  Input rows are never dropped or reordered.
+
+    The output contains all DATA= variables when no ID statement is used, or
+    exactly the requested ID variables followed by the score variables when
+    one is supplied.
+    """
+    if not isinstance(df, pd.DataFrame) or not isinstance(score_df, pd.DataFrame):
+        raise RuntimeError("PROC SCORE: DATA= and SCORE= must resolve to pandas DataFrames")
+
+    if isinstance(var_names, str):
+        var_names = [var_names]
+    if isinstance(id_vars, str):
+        id_vars = [id_vars]
+    var_names = [str(name).strip().lower() for name in (var_names or [])]
+    id_vars = [str(name).strip().lower() for name in (id_vars or [])]
+    if not var_names:
+        raise RuntimeError("PROC SCORE: VAR must name at least one scoring variable")
+    if len(set(var_names)) != len(var_names):
+        raise RuntimeError("PROC SCORE: VAR contains duplicate variable names")
+    if len(set(id_vars)) != len(id_vars):
+        raise RuntimeError("PROC SCORE: ID contains duplicate variable names")
+    if not isinstance(nostd, (bool, np.bool_)):
+        raise RuntimeError("PROC SCORE: NOSTD must be a flag")
+
+    def _column_map(frame: pd.DataFrame, label: str) -> dict[str, object]:
+        result = {}
+        for column in frame.columns:
+            key = str(column).strip().lower()
+            if not key:
+                raise RuntimeError(f"PROC SCORE: {label} contains an empty column name")
+            if key in result:
+                raise RuntimeError(
+                    f"PROC SCORE: {label} contains duplicate column name {key!r}"
+                )
+            result[key] = column
+        return result
+
+    data_columns = _column_map(df, "DATA= data set")
+    score_columns = _column_map(score_df, "SCORE= data set")
+
+    def _input_column(name: str) -> object:
+        actual = data_columns.get(name)
+        if actual is None:
+            raise RuntimeError(
+                f"PROC SCORE: scoring variable {name!r} was not found in DATA= data"
+            )
+        return actual
+
+    actual_var_columns = {name: _input_column(name) for name in var_names}
+    actual_id_columns = {name: data_columns.get(name) for name in id_vars}
+    missing_ids = [name for name, actual in actual_id_columns.items() if actual is None]
+    if missing_ids:
+        raise RuntimeError(
+            "PROC SCORE: ID variable(s) not found in DATA= data: "
+            + ", ".join(repr(name) for name in missing_ids)
+        )
+
+    def _numeric(series: pd.Series, label: str) -> np.ndarray:
+        """Convert a required numeric column without hiding invalid values.
+
+        SAS missing values (NaN/NA) are retained.  A nonnumeric nonmissing
+        value or a nonfinite numeric value is an error rather than being
+        silently coerced to missing.  Numeric-looking values in an imported
+        object column are accepted, which keeps CSV/LIBNAME-backed frames
+        usable while still rejecting actual character garbage.
+        """
+        if not isinstance(series, pd.Series):
+            series = pd.Series([series])
+        try:
+            converted = pd.to_numeric(series, errors="coerce")
+            values = np.asarray(converted, dtype=float)
+        except (TypeError, ValueError, OverflowError):
+            raise RuntimeError(
+                f"PROC SCORE: {label} must be numeric"
+            ) from None
+        missing = np.asarray(series.isna(), dtype=bool)
+        invalid = (~missing) & np.isnan(values)
+        if np.any(invalid):
+            raise RuntimeError(
+                f"PROC SCORE: {label} contains a nonnumeric value"
+            )
+        nonfinite = (~missing) & ~np.isfinite(values)
+        if np.any(nonfinite):
+            raise RuntimeError(
+                f"PROC SCORE: {label} contains a nonfinite numeric value"
+            )
+        return values
+
+    # Resolve and validate the standard metadata columns before selecting rows.
+    type_column = score_columns.get("_type_")
+    if type_column is None:
+        raise RuntimeError(
+            "PROC SCORE: SCORE= data set must contain a _TYPE_ column"
+        )
+    type_values = score_df[type_column]
+    if type_values.isna().any():
+        raise RuntimeError("PROC SCORE: _TYPE_ contains a missing value")
+    type_labels = type_values.map(
+        lambda value: str(value).strip().upper()
+    )
+    if (type_labels == "").any():
+        raise RuntimeError("PROC SCORE: _TYPE_ contains an empty value")
+
+    requested_type = None if type_filter is None else str(type_filter).strip().upper()
+    if requested_type is not None and requested_type not in {"SCORE", "USCORE", "PARMS"}:
+        raise RuntimeError(
+            f"PROC SCORE: unsupported TYPE={requested_type}; expected SCORE, USCORE, or PARMS"
+        )
+    if requested_type is None:
+        selected_mask = type_labels.isin(["SCORE", "USCORE"])
+    else:
+        selected_mask = type_labels == requested_type
+    if not bool(selected_mask.any()):
+        wanted = "SCORE or USCORE" if requested_type is None else requested_type
+        raise RuntimeError(
+            f"PROC SCORE: SCORE= data set has no {wanted} rows to score"
+        )
+
+    # VAR names must be represented by coefficient columns.  Missing
+    # *coefficients* are allowed (SAS treats them as zero), but a missing
+    # coefficient *variable* is a malformed coefficient table, not a zero.
+    coefficient_values: dict[str, np.ndarray] = {}
+    coefficient_columns: dict[str, object] = {}
+    for name in var_names:
+        actual = score_columns.get(name)
+        if actual is None:
+            raise RuntimeError(
+                f"PROC SCORE: SCORE= data set has no coefficient variable {name!r} "
+                "for the VAR statement"
+            )
+        coefficient_columns[name] = actual
+        coefficient_values[name] = _numeric(
+            score_df[actual], f"SCORE= coefficient variable {name!r}"
+        )
+
+    intercept_values = None
+    if requested_type == "PARMS":
+        intercept_column = score_columns.get("intercept")
+        if intercept_column is not None:
+            intercept_values = _numeric(
+                score_df[intercept_column], "SCORE= INTERCEPT coefficient"
+            )
+
+    # Select names only from the rows that will actually be scored.  Prefer
+    # _NAME_ for ordinary OUTSTAT score rows, as SAS does.  Regression OUTEST
+    # rows conventionally use _MODEL_ for the model/score name, so prefer it
+    # for TYPE=PARMS; fall back to the other metadata column when needed.
+    selected_positions = np.flatnonzero(selected_mask.to_numpy())
+    name_column = None
+    name_values = None
+    name_candidates = ("_model_", "_name_") if requested_type == "PARMS" else ("_name_", "_model_")
+    for candidate in name_candidates:
+        actual = score_columns.get(candidate)
+        if actual is None:
+            continue
+        candidate_values = score_df.loc[selected_mask, actual]
+        usable_names = candidate_values.notna() & candidate_values.map(
+            lambda value: bool(str(value).strip())
+        )
+        if bool(usable_names.all()) and bool(usable_names.any()):
+            name_column = actual
+            name_values = candidate_values
+            break
+    if name_column is None:
+        raise RuntimeError(
+            "PROC SCORE: SCORE= data set must contain _NAME_ or _MODEL_ "
+            "to name score variables"
+        )
+
+    score_names: list[str] = []
+    for value in name_values:
+        if pd.isna(value) or not str(value).strip():
+            raise RuntimeError(
+                "PROC SCORE: _NAME_/_MODEL_ contains a missing score-variable name"
+            )
+        score_names.append(str(value).strip())
+    if not score_names:
+        raise RuntimeError("PROC SCORE: no score-variable names were selected")
+    normalized_names = [name.lower() for name in score_names]
+    if len(set(normalized_names)) != len(normalized_names):
+        raise RuntimeError("PROC SCORE: score-variable names must be unique")
+
+    # Locate preprocessing metadata.  More than one row is ambiguous without
+    # BY/model grouping, which this focused grammar deliberately rejects.
+    def _metadata_row(kind: str):
+        positions = np.flatnonzero((type_labels == kind).to_numpy())
+        if len(positions) > 1:
+            raise RuntimeError(
+                f"PROC SCORE: SCORE= data set has multiple {kind} rows; "
+                "model-specific metadata/BY grouping is not supported"
+            )
+        if not len(positions):
+            return None
+        return score_df.iloc[positions[0]]
+
+    # NOSTD explicitly suppresses metadata preprocessing, and PARMS
+    # coefficients are already on the raw regression scale.  Do not inspect
+    # unrelated MEAN/STD values in either mode: this makes NOSTD's semantics
+    # explicit and avoids rejecting an otherwise usable coefficient table just
+    # because an unused metadata row is malformed.
+    if nostd or requested_type == "PARMS":
+        mean_row = std_row = ustd_row = None
+    else:
+        selected_labels = type_labels.loc[selected_mask]
+        has_score_rows = bool((selected_labels == "SCORE").any())
+        has_uscore_rows = bool((selected_labels == "USCORE").any())
+        mean_row = _metadata_row("MEAN") if has_score_rows else None
+        std_row = _metadata_row("STD") if has_score_rows else None
+        ustd_row = _metadata_row("USTD") if has_uscore_rows else None
+
+    def _metadata_values(row, kind: str) -> np.ndarray:
+        if row is None:
+            return None
+        values = []
+        for name in var_names:
+            actual = coefficient_columns[name]
+            converted = _numeric(
+                row[actual], f"SCORE= {kind} value for {name!r}"
+            )
+            # A one-row Series has length one; using the first value keeps this
+            # helper independent of the caller's original DataFrame index.
+            values.append(float(converted[0]))
+        result = np.asarray(values, dtype=float)
+        if np.any(~np.isfinite(result)):
+            raise RuntimeError(f"PROC SCORE: {kind} metadata must be finite")
+        return result
+
+    means = _metadata_values(mean_row, "MEAN")
+    stds = _metadata_values(std_row, "STD")
+    ustds = _metadata_values(ustd_row, "USTD")
+
+    raw_values = np.column_stack([
+        _numeric(df[actual_var_columns[name]], f"DATA= variable {name!r}")
+        for name in var_names
+    ])
+
+    def _prepared(kind: str) -> np.ndarray:
+        values = raw_values.copy()
+        if nostd or kind == "PARMS":
+            return values
+        if kind == "USCORE":
+            if ustds is not None:
+                if np.any(ustds <= 0):
+                    raise RuntimeError(
+                        "PROC SCORE: USTD metadata must contain positive "
+                        "standard deviations"
+                    )
+                values = values / ustds
+            return values
+        # SCORE rows use the standard OUTSTAT convention: center by MEAN when
+        # present and scale by STD when present.  Either row may be omitted.
+        if means is not None:
+            values = values - means
+        if stds is not None:
+            if np.any(stds <= 0):
+                raise RuntimeError(
+                    "PROC SCORE: STD metadata must contain positive "
+                    "standard deviations"
+                )
+            values = values / stds
+        return values
+
+    prepared_cache: dict[str, np.ndarray] = {}
+    score_columns_out: list[np.ndarray] = []
+    for position in selected_positions:
+        kind = str(type_labels.iloc[position])
+        if kind not in prepared_cache:
+            prepared_cache[kind] = _prepared(kind)
+        prepared = prepared_cache[kind]
+        score = np.zeros(len(df), dtype=float)
+        for j, name in enumerate(var_names):
+            coefficient = coefficient_values[name][position]
+            if np.isnan(coefficient) or coefficient == 0:
+                # SAS treats a missing coefficient as zero.  Testing the
+                # coefficient before multiplying also means a missing input
+                # value is harmless when this term contributes zero.
+                continue
+            term = prepared[:, j] * coefficient
+            score += term
+        if requested_type == "PARMS" and intercept_values is not None:
+            intercept = intercept_values[position]
+            if not np.isnan(intercept):
+                score += intercept
+        score_columns_out.append(score)
+
+    # Resolve output columns only after all data checks have succeeded, so a
+    # malformed coefficient table cannot partially mutate the DATA= result.
+    if id_vars:
+        base = df[[actual_id_columns[name] for name in id_vars]].copy().reset_index(drop=True)
+    else:
+        base = df.copy().reset_index(drop=True)
+    base_keys = {str(column).strip().lower() for column in base.columns}
+    collisions = [name for name in normalized_names if name in base_keys]
+    if collisions:
+        raise RuntimeError(
+            "PROC SCORE: score-variable name(s) collide with output columns: "
+            + ", ".join(repr(name) for name in collisions)
+        )
+    for name, values in zip(score_names, score_columns_out):
+        base[name] = values
+    return base
+
+
 # ---------------- PROC PLAN ----------------
 def proc_plan_design(units_name: str, units_n: int, trt_name: str, trt_k: int,
                       seed: int | None = None) -> pd.DataFrame:
