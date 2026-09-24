@@ -1467,6 +1467,8 @@ class CodeGen:
             self._gen_proc_plan(proc)
         elif name == "score":
             self._gen_proc_score(proc)
+        elif name == "catmod":
+            self._gen_proc_catmod(proc)
         else:
             self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
         self.w("_r.ods_proc_boundary()")
@@ -7826,6 +7828,468 @@ class CodeGen:
             f"type_filter={type_filter!r}, nostd={nostd!r})"
         )
         self._store_out(out_raw, out, "_df")
+
+    _CATMOD_OUTPUT_ALIASES = {
+        "p": "predicted",
+        "pred": "predicted",
+        "predicted": "predicted",
+        "prob": "predicted",
+        "probability": "predicted",
+    }
+
+    @staticmethod
+    def _catmod_split_reference_values(text: str) -> list[str]:
+        """Split the contents of a CATMOD ``REF=(...)`` value list."""
+        values: list[str] = []
+        i = 0
+        n = len(text)
+        while i < n:
+            while i < n and (text[i].isspace() or text[i] == ","):
+                i += 1
+            if i >= n:
+                break
+            if text[i] in {"'", '"'}:
+                quote = text[i]
+                i += 1
+                chars = []
+                while i < n and text[i] != quote:
+                    chars.append(text[i])
+                    i += 1
+                if i >= n:
+                    raise CodegenError(
+                        f"PROC CATMOD: unterminated quoted CLASS reference in {text!r}"
+                    )
+                i += 1  # closing quote
+                value = "".join(chars)
+            else:
+                start = i
+                while i < n and not text[i].isspace() and text[i] != ",":
+                    i += 1
+                value = text[start:i]
+            if not value:
+                raise CodegenError(
+                    "PROC CATMOD: CLASS REF= contains an empty reference value"
+                )
+            values.append(value)
+        if not values:
+            raise CodegenError("PROC CATMOD: CLASS REF= requires at least one value")
+        return values
+
+    @classmethod
+    def _parse_catmod_class_clause(cls, raw):
+        """Parse the deliberately small CATMOD CLASS grammar.
+
+        Bare names use deterministic treatment (drop-first) coding.  The
+        only supported option is ``REF=...``.  A reference list is positional
+        when more than one CLASS variable is present, e.g.::
+
+            CLASS group sex / REF=('control' 'female')
+
+        Keeping this as a small raw-text parser is intentional: the generic
+        parser used by older PROCs discards CLASS options, which would make a
+        bad reference indistinguishable from an omitted one.
+        """
+        if isinstance(raw, list):
+            # Defensive compatibility with callers constructing an AST by
+            # hand (the normal CATMOD parser path stores a raw string).
+            names = []
+            for item in raw:
+                if not isinstance(item, (tuple, list)) or len(item) != 2:
+                    raise CodegenError("PROC CATMOD: malformed CLASS statement")
+                name, descending = item
+                if descending:
+                    raise CodegenError(
+                        "PROC CATMOD: CLASS DESCENDING/reference ordering controls "
+                        "are not supported"
+                    )
+                names.append(str(name).lower())
+            if not names:
+                raise CodegenError("PROC CATMOD: CLASS statement names no variables")
+            if len(set(names)) != len(names):
+                raise CodegenError("PROC CATMOD: CLASS statement contains a duplicate variable")
+            return names, {}
+
+        if not isinstance(raw, str) or not raw.strip():
+            raise CodegenError("PROC CATMOD: CLASS statement must name at least one variable")
+
+        text = raw.strip()
+        slash = None
+        quote = None
+        for pos, char in enumerate(text):
+            if quote:
+                if char == quote:
+                    quote = None
+            elif char in {"'", '"'}:
+                quote = char
+            elif char == "/":
+                slash = pos
+                break
+        if slash is None:
+            head, tail = text, ""
+        else:
+            head, tail = text[:slash].strip(), text[slash + 1:].strip()
+        if not re.fullmatch(
+            r"[A-Za-z_]\w*(?:[\s,]+[A-Za-z_]\w*)*", head
+        ):
+            raise CodegenError(
+                "PROC CATMOD: CLASS accepts only plain variable names; "
+                f"got {head!r}"
+            )
+        class_vars = [token.lower() for token in re.split(r"[\s,]+", head) if token]
+        if not class_vars:
+            raise CodegenError("PROC CATMOD: CLASS statement names no variables")
+        if "descending" in class_vars:
+            raise CodegenError(
+                "PROC CATMOD: CLASS DESCENDING is not supported; use the "
+                "documented REF= treatment coding"
+            )
+        if len(set(class_vars)) != len(class_vars):
+            raise CodegenError("PROC CATMOD: CLASS statement contains a duplicate variable")
+        if not tail:
+            return class_vars, {}
+
+        # Parse one or more REF= options.  PARAM= and all other SAS CLASS
+        # coding controls are intentionally rejected rather than guessed.
+        i = 0
+        refs: list[str] = []
+        while i < len(tail):
+            while i < len(tail) and (tail[i].isspace() or tail[i] == ","):
+                i += 1
+            if i >= len(tail):
+                break
+            match = re.match(r"(?i)REF\s*=", tail[i:])
+            if not match:
+                option = re.split(r"[\s,=()]+", tail[i:], maxsplit=1)[0]
+                if option.upper() == "PARAM":
+                    raise CodegenError(
+                        "PROC CATMOD: CLASS PARAM= coding is not supported; "
+                        "use treatment coding with optional REF= only"
+                    )
+                raise CodegenError(
+                    f"PROC CATMOD: unsupported CLASS option {option or tail[i:]!r}; "
+                    "only REF= is supported"
+                )
+            i += match.end()
+            while i < len(tail) and tail[i].isspace():
+                i += 1
+            if i >= len(tail):
+                raise CodegenError("PROC CATMOD: CLASS REF= requires a value")
+            if tail[i] == "(":
+                depth = 1
+                j = i + 1
+                quote = None
+                while j < len(tail) and depth:
+                    ch = tail[j]
+                    if quote:
+                        if ch == quote:
+                            quote = None
+                    elif ch in {"'", '"'}:
+                        quote = ch
+                    elif ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                    j += 1
+                if depth:
+                    raise CodegenError("PROC CATMOD: unterminated CLASS REF= list")
+                refs.extend(cls._catmod_split_reference_values(tail[i + 1:j - 1]))
+                i = j
+            else:
+                if tail[i] in {"'", '"'}:
+                    quote = tail[i]
+                    j = i + 1
+                    while j < len(tail) and tail[j] != quote:
+                        j += 1
+                    if j >= len(tail):
+                        raise CodegenError("PROC CATMOD: unterminated quoted CLASS reference")
+                    refs.append(tail[i + 1:j])
+                    i = j + 1
+                else:
+                    j = i
+                    while j < len(tail) and not tail[j].isspace() and tail[j] != ",":
+                        j += 1
+                    refs.append(tail[i:j])
+                    i = j
+        if len(refs) != len(class_vars):
+            raise CodegenError(
+                "PROC CATMOD: CLASS REF= must provide one reference value per "
+                f"CLASS variable ({len(class_vars)} expected, {len(refs)} supplied)"
+            )
+        return class_vars, dict(zip(class_vars, refs))
+
+    @staticmethod
+    def _parse_catmod_model(raw: str):
+        """Parse only ``MODEL response = effect ...;`` for CATMOD.
+
+        CATMOD's focused implementation deliberately has no response options,
+        interactions, functions, or slash options.  Rejecting those forms is
+        safer than reusing the permissive flat MODEL parser, which would
+        otherwise turn an unsupported effect into a different model.
+        """
+        if not isinstance(raw, str) or not raw.strip():
+            raise CodegenError("PROC CATMOD requires a MODEL statement")
+        text = raw.strip()
+        depth = 0
+        equal_at = None
+        slash_at = None
+        for pos, char in enumerate(text):
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth < 0:
+                    raise CodegenError(
+                        f"PROC CATMOD: unbalanced parentheses in MODEL statement: {raw!r}"
+                    )
+            elif depth == 0 and char == "=" and equal_at is None:
+                equal_at = pos
+            elif depth == 0 and char == "/" and slash_at is None:
+                slash_at = pos
+        if depth != 0 or equal_at is None:
+            raise CodegenError(
+                "PROC CATMOD: MODEL must have the form 'response = effect ...'"
+            )
+        lhs = text[:equal_at].strip()
+        if not re.fullmatch(r"[A-Za-z_]\w*", lhs):
+            raise CodegenError(
+                "PROC CATMOD: MODEL response must be a plain variable name; "
+                f"got {lhs!r}"
+            )
+        response = lhs.lower()
+        rhs_all = text[equal_at + 1:].strip()
+        if slash_at is not None:
+            rhs = text[equal_at + 1:slash_at].strip()
+            options = text[slash_at + 1:].strip()
+            if not options:
+                raise CodegenError("PROC CATMOD: MODEL slash options are not supported")
+            raise CodegenError(
+                "PROC CATMOD: MODEL option(s) "
+                f"{options!r} are not supported; use a plain effect list"
+            )
+        rhs = rhs_all
+        if not rhs:
+            predictors: list[str] = []
+        else:
+            tokens = re.findall(r"[A-Za-z_]\w*", rhs)
+            if not tokens or not re.fullmatch(
+                r"[A-Za-z_]\w*(?:[\s,+]+[A-Za-z_]\w*)*", rhs
+            ):
+                bad_text = re.findall(r"[^\s,+]+", rhs) or [rhs.strip()]
+                raise CodegenError(
+                    "PROC CATMOD: MODEL effects must be plain numeric variable "
+                    f"names; unsupported effect token(s): {', '.join(bad_text)}"
+                )
+            predictors = [token.lower() for token in tokens]
+        if len(set(predictors)) != len(predictors):
+            raise CodegenError("PROC CATMOD: MODEL contains a duplicate predictor")
+        if response in predictors:
+            raise CodegenError(
+                "PROC CATMOD: the response variable cannot also be a MODEL predictor"
+            )
+        return response, predictors
+
+    @classmethod
+    def _catmod_output_stats(cls, output_clause: dict) -> dict[str, list[str]]:
+        """Validate and normalize CATMOD's predicted-probability OUTPUT stats."""
+        if output_clause.get("unsupported_tokens"):
+            tokens = ", ".join(
+                str(token).upper() for token in output_clause["unsupported_tokens"]
+            )
+            raise CodegenError(
+                f"PROC CATMOD: unsupported OUTPUT token(s): {tokens}; supported "
+                "statistics are P/PREDICTED/PROB"
+            )
+        result: dict[str, list[str]] = {}
+        for statkw, var, names in output_clause.get("stats", []):
+            key = str(statkw).lower()
+            canonical = cls._CATMOD_OUTPUT_ALIASES.get(key)
+            if canonical is None:
+                raise CodegenError(
+                    f"PROC CATMOD: unsupported OUTPUT statistic {str(statkw).upper()!r}; "
+                    "supported statistics are P/PREDICTED/PROB"
+                )
+            if var is not None:
+                raise CodegenError(
+                    f"PROC CATMOD: OUTPUT {str(statkw).upper()}(...) form is not "
+                    "supported; use PREDICTED=column-name"
+                )
+            if isinstance(names, str):
+                names = [names]
+            if not names:
+                raise CodegenError(
+                    f"PROC CATMOD: OUTPUT {str(statkw).upper()}= requires a column name"
+                )
+            for name in names:
+                name = str(name).lower()
+                if not re.fullmatch(r"[a-z_]\w*", name):
+                    raise CodegenError(
+                        f"PROC CATMOD: invalid OUTPUT column name {name!r}"
+                    )
+                result.setdefault(canonical, []).append(name)
+        return result
+
+    def _gen_proc_catmod(self, proc: A.ProcStep):
+        """Generate the focused multinomial-logit PROC CATMOD subset.
+
+        Supported source is a nominal/categorical ``MODEL response = ...``
+        with plain numeric predictors.  A bare ``CLASS`` statement may mark
+        selected predictors as categorical; treatment coding uses the first
+        sorted observed level as the reference, and the documented
+        ``CLASS ... / REF=...`` form may select references explicitly.
+        ``OUTPUT OUT=`` writes complete-case rows augmented by one predicted
+        probability column per response level for each requested base name.
+
+        The implementation is intentionally ML/MNLogit-only.  Statements and
+        options for SAS CATMOD's direct matrices, population scores, response
+        declarations, repeated measures, weights, contrasts, and alternate
+        estimation/reporting modes are rejected explicitly.
+        """
+        # Validate the complete statement surface before resolving DATA= so a
+        # malformed PROC reports the CATMOD diagnostic rather than a secondary
+        # dataset lookup error.
+        allowed_clauses = {"model", "class", "output", "where"}
+        for kind, _payload in proc.clauses:
+            if kind in allowed_clauses:
+                continue
+            if kind == "weight":
+                raise CodegenError(
+                    "PROC CATMOD: WEIGHT is not supported; this focused subset "
+                    "fits an unweighted multinomial-logit model"
+                )
+            if kind == "direct":
+                raise CodegenError(
+                    "PROC CATMOD: DIRECT is not supported; supply response and "
+                    "predictor variables through DATA= and MODEL"
+                )
+            if kind == "response":
+                raise CodegenError(
+                    "PROC CATMOD: RESPONSE is not supported; name the response "
+                    "on the MODEL statement"
+                )
+            if kind == "population":
+                raise CodegenError(
+                    "PROC CATMOD: POPULATION is not supported; this subset does "
+                    "not accept population scores/values"
+                )
+            raise CodegenError(
+                f"PROC CATMOD: {kind.upper()} statement is not supported; "
+                "supported statements are MODEL, CLASS, OUTPUT, and WHERE"
+            )
+        for statement in ("model", "class", "output", "where"):
+            count = sum(kind == statement for kind, _payload in proc.clauses)
+            if count > 1:
+                raise CodegenError(
+                    f"PROC CATMOD: specify at most one {statement.upper()} statement"
+                )
+        if not any(kind == "model" for kind, _payload in proc.clauses):
+            raise CodegenError("PROC CATMOD requires exactly one MODEL statement")
+
+        allowed_options = {
+            "data", "obs", "firstobs", "_data_where", "_data_options",
+            "_extra", "_duplicate_options",
+        }
+        for key, value in proc.options.items():
+            if key not in allowed_options:
+                raise CodegenError(
+                    f"PROC CATMOD: unsupported PROC option {key.upper()}"
+                    + (f"={value!r}" if value is not True else "")
+                    + "; supported options are DATA=, OBS=, and FIRSTOBS="
+                )
+        if proc.options.get("_extra"):
+            raise CodegenError(
+                "PROC CATMOD: unsupported or malformed PROC option token(s): "
+                f"{proc.options['_extra']!r}"
+            )
+        if proc.options.get("_duplicate_options"):
+            duplicates = ", ".join(
+                sorted({str(key).upper() for key in proc.options["_duplicate_options"]})
+            )
+            raise CodegenError(
+                f"PROC CATMOD: option(s) may be specified only once: {duplicates}"
+            )
+        if proc.options.get("_data_options"):
+            names = ", ".join(
+                sorted(str(key).upper() for key in proc.options["_data_options"])
+            )
+            raise CodegenError(
+                "PROC CATMOD: DATA= options support only WHERE=, OBS=, and "
+                f"FIRSTOBS=; unsupported option(s): {names}"
+            )
+        if "data" in proc.options and proc.options["data"] is not None:
+            data_value = proc.options["data"]
+            if not isinstance(data_value, str) or not data_value.strip():
+                raise CodegenError("PROC CATMOD: DATA= requires a dataset name")
+        for option_name in ("obs", "firstobs"):
+            if option_name not in proc.options:
+                continue
+            raw = proc.options[option_name]
+            if isinstance(raw, bool):
+                raise CodegenError(
+                    f"PROC CATMOD: {option_name.upper()}= requires a positive integer"
+                )
+            try:
+                numeric = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                raise CodegenError(
+                    f"PROC CATMOD: {option_name.upper()}= must be a positive integer"
+                ) from None
+            if not math.isfinite(numeric) or numeric < 1 or numeric != int(numeric):
+                raise CodegenError(
+                    f"PROC CATMOD: {option_name.upper()}= must be a positive integer"
+                )
+            proc.options[option_name] = int(numeric)
+
+        model_raw = self._clause(proc, "model")
+        response, predictors = self._parse_catmod_model(model_raw)
+        class_vars, class_refs = ([], {})
+        class_clause = self._clause(proc, "class")
+        if class_clause is not None:
+            class_vars, class_refs = self._parse_catmod_class_clause(class_clause)
+        class_set = set(class_vars)
+        if class_set - set(predictors):
+            missing = sorted(class_set - set(predictors))
+            raise CodegenError(
+                "PROC CATMOD: every CLASS variable must also occur in MODEL; "
+                f"missing from MODEL: {', '.join(missing)}"
+            )
+        if response in class_set:
+            raise CodegenError(
+                "PROC CATMOD: the response variable cannot also be a CLASS variable"
+            )
+
+        output_clause = self._clause(proc, "output")
+        out_stats = None
+        out = None
+        out_raw = None
+        if output_clause is not None:
+            if not output_clause.get("out"):
+                raise CodegenError("PROC CATMOD: OUTPUT requires OUT=<dataset>")
+            out_stats = self._catmod_output_stats(output_clause)
+            out = output_clause["out"]
+            out_raw = output_clause.get("out_raw")
+            if (
+                not isinstance(out_raw, str)
+                or not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?", out_raw)
+            ):
+                raise CodegenError("PROC CATMOD: OUTPUT requires OUT=<dataset>")
+
+        dsname = self._resolve_ds(proc)
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        data_where = proc.options.get("_data_where")
+        if data_where is not None:
+            self.w(
+                "_df = _r.apply_ds_opts(_df, where=(lambda row: "
+                f"_r.truthy({self.gen_expr(data_where, varmap='row')})))"
+            )
+        self._gen_proc_filters(proc)
+        out_stats_lit = "None" if out_stats is None else repr(out_stats)
+        self.w(
+            f"_scored = _r.proc_catmod_fit(_df, {response!r}, {predictors!r}, "
+            f"class_vars={class_vars!r}, class_refs={class_refs!r}, "
+            f"out_stats={out_stats_lit})"
+        )
+        if out is not None:
+            self._store_out(out_raw, out, "_scored")
 
     def _gen_proc_surveyselect(self, proc: A.ProcStep):
         dsname = self._resolve_ds(proc)

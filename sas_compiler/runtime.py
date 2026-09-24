@@ -6393,6 +6393,566 @@ def proc_glm_fit(df: pd.DataFrame, y: str, xs: list, class_vars: list | None = N
     return result
 
 
+_CATMOD_OUTPUT_ALIASES = {
+    "p": "predicted",
+    "pred": "predicted",
+    "predicted": "predicted",
+    "prob": "predicted",
+    "probability": "predicted",
+}
+
+
+def _catmod_missing_mask(series: pd.Series) -> np.ndarray:
+    """Return a scalar missing-value mask without converting values to text.
+
+    In particular, this must be called before a categorical value is passed
+    through ``astype(str)``: doing that first turns a genuine NaN/NA into the
+    literal level ``'nan'``.  Empty/whitespace character values follow this
+    compiler's ordinary SAS missing-value convention; the literal string
+    ``'nan'`` remains a valid character level.
+    """
+    try:
+        mask = series.isna()
+        if isinstance(mask, pd.Series):
+            mask = mask.to_numpy(dtype=bool, na_value=True)
+        else:
+            mask = np.asarray(mask, dtype=bool)
+    except (TypeError, ValueError):
+        mask = np.zeros(len(series), dtype=bool)
+    values = list(series)
+    for pos, value in enumerate(values):
+        if mask[pos]:
+            continue
+        if isinstance(value, str) and value.strip() == "":
+            mask[pos] = True
+    return np.asarray(mask, dtype=bool)
+
+
+def _catmod_label(value) -> str:
+    """Convert one nonmissing response/CLASS value to a stable level label."""
+    import numbers
+
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bool, np.bool_)):
+        return "1" if bool(value) else "0"
+    if isinstance(value, numbers.Integral):
+        return str(int(value))
+    if isinstance(value, numbers.Real):
+        number = float(value)
+        if np.isfinite(number) and number.is_integer():
+            return str(int(number))
+        if np.isfinite(number):
+            return format(number, ".15g")
+    return str(value)
+
+
+def _catmod_level_order(labels: list[str]) -> list[str]:
+    """Order levels deterministically, using numeric order for numeric labels."""
+    unique = list(dict.fromkeys(str(label) for label in labels))
+    numeric: list[tuple[float, str]] = []
+    for label in unique:
+        try:
+            value = float(label)
+        except (TypeError, ValueError, OverflowError):
+            numeric = []
+            break
+        if not np.isfinite(value):
+            numeric = []
+            break
+        numeric.append((value, label))
+    if numeric and len(numeric) == len(unique):
+        return [label for _value, label in sorted(numeric, key=lambda item: (item[0], item[1]))]
+    return sorted(unique)
+
+
+def _catmod_reject_nonfinite(series: pd.Series, role: str):
+    """Reject infinities while allowing ordinary NaN/NA missing markers."""
+    if pd.api.types.is_numeric_dtype(series):
+        try:
+            converted = pd.to_numeric(series, errors="coerce")
+            try:
+                values = converted.to_numpy(dtype=float, na_value=np.nan)
+            except TypeError:  # older/non-extension pandas Series
+                values = np.asarray(converted, dtype=float)
+        except (TypeError, ValueError, OverflowError):
+            raise RuntimeError(f"PROC CATMOD: variable {role!r} must be numeric") from None
+        if np.any(np.isinf(values)):
+            raise RuntimeError(
+                f"PROC CATMOD: variable {role!r} contains a non-finite numeric value"
+            )
+        return
+    for value in series:
+        if _catmod_missing_mask(pd.Series([value], dtype=object))[0]:
+            continue
+        if isinstance(value, (float, np.floating)) and not np.isfinite(value):
+            raise RuntimeError(
+                f"PROC CATMOD: variable {role!r} contains a non-finite numeric value"
+            )
+
+
+def _catmod_numeric_array(series: pd.Series, name: str) -> np.ndarray:
+    """Validate a plain numeric predictor and return a float array."""
+    if not pd.api.types.is_numeric_dtype(series):
+        raise RuntimeError(
+            f"PROC CATMOD: predictor {name!r} must be numeric; character values "
+            "are not valid plain MODEL predictors (declare a character "
+            "predictor in CLASS to use categorical coding)"
+        )
+    try:
+        converted = pd.to_numeric(series, errors="coerce")
+        try:
+            values = converted.to_numpy(dtype=float, na_value=np.nan)
+        except TypeError:
+            values = np.asarray(converted, dtype=float)
+    except (TypeError, ValueError, OverflowError):
+        raise RuntimeError(
+            f"PROC CATMOD: predictor {name!r} must be numeric"
+        ) from None
+    if np.any(np.isinf(values)):
+        raise RuntimeError(
+            f"PROC CATMOD: predictor {name!r} contains a non-finite numeric value"
+        )
+    return np.asarray(values, dtype=float)
+
+
+def _catmod_output_names(out_stats) -> list[str]:
+    """Validate the runtime OUTPUT mapping and return base names in source order."""
+    if not isinstance(out_stats, dict):
+        raise RuntimeError("PROC CATMOD: OUTPUT statistics must be supplied as a mapping")
+    names: list[str] = []
+    for stat, requested in out_stats.items():
+        key = str(stat).lower()
+        if key not in _CATMOD_OUTPUT_ALIASES:
+            raise RuntimeError(
+                f"PROC CATMOD: unsupported OUTPUT statistic {stat!r}; supported "
+                "statistics are P/PREDICTED/PROB"
+            )
+        if isinstance(requested, str):
+            requested = [requested]
+        if requested is None:
+            requested = []
+        try:
+            requested = list(requested)
+        except TypeError:
+            raise RuntimeError(
+                f"PROC CATMOD: OUTPUT statistic {stat!r} must name one or more columns"
+            ) from None
+        if not requested:
+            raise RuntimeError(
+                f"PROC CATMOD: OUTPUT statistic {stat!r} requires a column name"
+            )
+        for name in requested:
+            name = str(name).lower()
+            if not re.fullmatch(r"[a-z_]\w*", name):
+                raise RuntimeError(
+                    f"PROC CATMOD: invalid OUTPUT column name {name!r}"
+                )
+            if name not in names:
+                names.append(name)
+    return names
+
+
+def proc_catmod_fit(
+    df: pd.DataFrame,
+    y: str,
+    xs: list,
+    class_vars: list | None = None,
+    out_stats: dict | None = None,
+    class_refs: dict | None = None,
+):
+    """Fit the focused PROC CATMOD multinomial-logit model.
+
+    The response is treated as nominal regardless of whether its source column
+    is numeric or character.  Predictors not named in ``class_vars`` must be
+    numeric; predictors named there are treatment-coded with the first sorted
+    observed level as the reference, or with an explicitly requested reference
+    from ``class_refs``.  ``class_refs`` is a mapping from class variable name
+    to the requested reference value; a list is also accepted for direct
+    callers and is interpreted positionally.
+
+    Missing response, numeric-predictor, and CLASS values are removed jointly
+    *before* any categorical values are converted to strings.  Thus a missing
+    numeric/character response or CLASS value can never become a literal
+    ``'nan'`` response level.  The retained rows remain in their original
+    input order.  An OUTPUT result contains those complete-case rows (not the
+    discarded rows), followed by one ``<base>_<response-level>`` probability
+    column per requested output base name; this is the documented compiler
+    extension for a nominal response.
+
+    The fit is statsmodels' maximum-likelihood MNLogit.  Only an intercept
+    and the validated main-effect design are supported; no SAS estimation
+    method, weighting, repeated-measures, direct-matrix, or population-score
+    extensions are implied.  Non-finite numeric values, rank deficiency,
+    insufficient observations, invalid reference levels, non-finite fitted
+    results, and optimizer failures raise clear ``RuntimeError`` messages.
+    """
+    import warnings
+    import statsmodels.api as sm
+    from statsmodels.discrete.discrete_model import MNLogit
+
+    if not isinstance(df, pd.DataFrame):
+        raise RuntimeError("PROC CATMOD: input must be a pandas DataFrame")
+    if not isinstance(y, str) or not y.strip():
+        raise RuntimeError("PROC CATMOD: a MODEL response variable is required")
+    response = y.strip().lower()
+    if xs is None:
+        predictors: list[str] = []
+    elif isinstance(xs, str):
+        predictors = [xs]
+    else:
+        try:
+            predictors = [str(name).strip().lower() for name in xs]
+        except TypeError:
+            raise RuntimeError("PROC CATMOD: MODEL predictors must be variable names") from None
+    if any(not name for name in predictors):
+        raise RuntimeError("PROC CATMOD: MODEL contains an empty predictor name")
+    if len(set(predictors)) != len(predictors):
+        raise RuntimeError("PROC CATMOD: MODEL predictor names must be unique")
+    if response in predictors:
+        raise RuntimeError(
+            "PROC CATMOD: the response variable cannot also be a MODEL predictor"
+        )
+
+    if class_vars is None:
+        class_vars = []
+    elif isinstance(class_vars, str):
+        class_vars = [class_vars]
+    else:
+        class_vars = [str(name).strip().lower() for name in class_vars]
+    if len(set(class_vars)) != len(class_vars):
+        raise RuntimeError("PROC CATMOD: CLASS variable names must be unique")
+    unknown_class = [name for name in class_vars if name not in predictors]
+    if unknown_class:
+        raise RuntimeError(
+            "PROC CATMOD: every CLASS variable must occur in MODEL; missing: "
+            + ", ".join(unknown_class)
+        )
+    if response in class_vars:
+        raise RuntimeError(
+            "PROC CATMOD: the response variable cannot also be a CLASS variable"
+        )
+
+    # Resolve direct-runtime column references case-insensitively while keeping
+    # the original frame (and output column order) untouched.
+    columns = {str(name).lower(): name for name in df.columns}
+    required_logical = [response] + predictors
+    missing = [name for name in required_logical if name not in columns]
+    if missing:
+        raise RuntimeError(
+            "PROC CATMOD: variable(s) not found in input data: "
+            + ", ".join(repr(name) for name in missing)
+        )
+    response_col = columns[response]
+    predictor_cols = {name: columns[name] for name in predictors}
+
+    # A supplied reference mapping is normalized before touching the data, so
+    # malformed direct calls fail clearly as well.
+    if class_refs is None:
+        reference_map: dict[str, object] = {}
+    elif isinstance(class_refs, dict):
+        reference_map = {str(key).strip().lower(): value for key, value in class_refs.items()}
+    elif isinstance(class_refs, (list, tuple)):
+        if len(class_refs) != len(class_vars):
+            raise RuntimeError(
+                "PROC CATMOD: class_refs must have one value per CLASS variable"
+            )
+        reference_map = dict(zip(class_vars, class_refs))
+    else:
+        raise RuntimeError(
+            "PROC CATMOD: class_refs must be a mapping or a positional list"
+        )
+    unknown_refs = [name for name in reference_map if name not in class_vars]
+    if unknown_refs:
+        raise RuntimeError(
+            "PROC CATMOD: reference supplied for a non-CLASS variable: "
+            + ", ".join(unknown_refs)
+        )
+
+    if out_stats is not None:
+        output_names = _catmod_output_names(out_stats)
+    else:
+        output_names = []
+
+    n_read = len(df)
+    missing_mask = np.zeros(n_read, dtype=bool)
+    response_series = df[response_col]
+    missing_mask |= _catmod_missing_mask(response_series)
+    _catmod_reject_nonfinite(response_series, response)
+    numeric_values: dict[str, np.ndarray] = {}
+    class_values: dict[str, list[str]] = {}
+    for name in predictors:
+        series = df[predictor_cols[name]]
+        if name in class_vars:
+            missing_mask |= _catmod_missing_mask(series)
+            _catmod_reject_nonfinite(series, name)
+            # Keep raw values until the joint mask has been applied.  This
+            # ordering is the central CATMOD missing-value safeguard: even a
+            # temporary label conversion must not turn NaN/NA into a level.
+            class_values[name] = list(series)
+        else:
+            values = _catmod_numeric_array(series, name)
+            numeric_values[name] = values
+            missing_mask |= _catmod_missing_mask(series)
+
+    keep_positions = np.flatnonzero(~missing_mask)
+    if len(keep_positions) == 0:
+        required = ", ".join([response] + predictors)
+        raise RuntimeError(
+            "PROC CATMOD: no complete observations remain after dropping missing "
+            f"values in {required}"
+        )
+    sub = df.iloc[keep_positions].copy()
+    n = len(sub)
+
+    # Response levels are built from the retained, already-masked values.
+    response_labels = [_catmod_label(value) for value in sub[response_col]]
+    levels = _catmod_level_order(response_labels)
+    if len(levels) < 2:
+        raise RuntimeError(
+            f"PROC CATMOD: response {response!r} has fewer than 2 distinct "
+            f"non-missing levels ({len(levels)}); a multinomial-logit model "
+            "cannot be fit"
+        )
+    if len(set(response_labels)) != len(set(levels)):
+        raise RuntimeError(
+            f"PROC CATMOD: response {response!r} contains values that collapse "
+            "to the same categorical level after numeric/character normalization"
+        )
+
+    # Build deterministic treatment-coded columns for CLASS predictors and
+    # retain the actual reference used for the report.
+    class_order: dict[str, list[str]] = {}
+    class_reference: dict[str, str] = {}
+    for name in class_vars:
+        labels = [_catmod_label(class_values[name][pos]) for pos in keep_positions]
+        observed = _catmod_level_order(labels)
+        requested = reference_map.get(name)
+        if name not in reference_map:
+            reference = observed[0]
+        else:
+            # CLASS values from a numeric input column are normalized like
+            # MODEL numeric values, so REF=0.0 and REF=0 mean the same thing.
+            # Character CLASS levels, including a literal string such as
+            # ``'01'``, retain their character spelling.
+            if pd.api.types.is_numeric_dtype(df[predictor_cols[name]]):
+                try:
+                    numeric_reference = float(requested)
+                except (TypeError, ValueError, OverflowError):
+                    numeric_reference = float("nan")
+                if not np.isfinite(numeric_reference):
+                    raise RuntimeError(
+                        f"PROC CATMOD: requested reference level for CLASS "
+                        f"variable {name!r} must be finite"
+                    )
+                reference = _catmod_label(numeric_reference)
+            else:
+                reference = _catmod_label(requested)
+            if reference not in observed:
+                raise RuntimeError(
+                    f"PROC CATMOD: requested reference level {reference!r} for "
+                    f"CLASS variable {name!r} is not present among complete cases "
+                    f"(observed: {', '.join(observed)})"
+                )
+        ordered = [reference] + [level for level in observed if level != reference]
+        class_order[name] = ordered
+        class_reference[name] = reference
+
+    design = pd.DataFrame(index=sub.index)
+    design_names: list[str] = []
+    for name in predictors:
+        if name in class_vars:
+            labels = pd.Series(
+                [_catmod_label(class_values[name][pos]) for pos in keep_positions],
+                index=sub.index,
+                dtype=object,
+            )
+            for level in class_order[name][1:]:
+                column_name = f"{name}_{level}"
+                if column_name in design.columns:
+                    raise RuntimeError(
+                        "PROC CATMOD: CLASS coding produces duplicate design "
+                        f"column {column_name!r}"
+                    )
+                design[column_name] = (labels == level).astype(float).to_numpy()
+                design_names.append(column_name)
+        else:
+            if name in design.columns:
+                raise RuntimeError(
+                    f"PROC CATMOD: duplicate design column {name!r}"
+                )
+            design[name] = numeric_values[name][keep_positions]
+            design_names.append(name)
+    if "const" in design.columns:
+        raise RuntimeError(
+            "PROC CATMOD: predictor name 'const' is reserved for the intercept"
+        )
+    X = sm.add_constant(design, has_constant="add")
+    n_design_parameters = X.shape[1]
+    n_parameters = n_design_parameters * (len(levels) - 1)
+    if n <= n_parameters:
+        raise RuntimeError(
+            f"PROC CATMOD: too few complete observations ({n}) to fit a "
+            f"{len(levels)}-level model with {n_parameters} parameter(s)"
+        )
+    try:
+        rank = int(np.linalg.matrix_rank(X.to_numpy(dtype=float)))
+    except Exception as exc:
+        raise RuntimeError(
+            f"PROC CATMOD: could not inspect design-matrix rank: {exc}"
+        ) from exc
+    if rank < n_design_parameters:
+        raise RuntimeError(
+            "PROC CATMOD: design matrix is rank deficient; remove constant/linearly "
+            "dependent predictors or reduce CLASS effects"
+        )
+    if not np.all(np.isfinite(X.to_numpy(dtype=float))):
+        raise RuntimeError("PROC CATMOD: design matrix contains non-finite values")
+
+    # Use an ordered Categorical response so the reference level and output
+    # suffix order remain stable even for numeric labels such as 1, 2, 10.
+    response_categorical = pd.Series(
+        pd.Categorical(response_labels, categories=levels, ordered=True),
+        index=sub.index,
+        name=response_col,
+    )
+    try:
+        model = MNLogit(response_categorical, X)
+    except Exception as exc:
+        raise RuntimeError(f"PROC CATMOD: could not construct the MNLogit model: {exc}") from exc
+
+    fit = None
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            fit = model.fit(method="bfgs", maxiter=1000, disp=0)
+        if any("perfect separation" in str(item.message).lower() for item in caught):
+            raise RuntimeError(
+                "PROC CATMOD: MNLogit fit failed (perfect separation or an "
+                "unidentified response level)"
+            )
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"PROC CATMOD: MNLogit fit failed: {exc}") from exc
+
+    if fit is None:
+        raise RuntimeError("PROC CATMOD: MNLogit fit returned no result")
+    try:
+        retvals = getattr(fit, "mle_retvals", {}) or {}
+        converged = retvals.get("converged", True)
+    except Exception as exc:
+        raise RuntimeError(
+            f"PROC CATMOD: could not inspect the MNLogit fit result: {exc}"
+        ) from exc
+    if not bool(converged):
+        raise RuntimeError(
+            "PROC CATMOD: MNLogit fit failed to converge; the requested model "
+            "cannot be estimated from these data"
+        )
+    try:
+        params = np.asarray(fit.params, dtype=float)
+        bse = np.asarray(fit.bse, dtype=float)
+    except Exception as exc:
+        raise RuntimeError(f"PROC CATMOD: MNLogit parameter estimates are invalid: {exc}") from exc
+    if not np.all(np.isfinite(params)) or not np.all(np.isfinite(bse)):
+        raise RuntimeError(
+            "PROC CATMOD: MNLogit fit produced non-finite parameter estimates"
+        )
+    try:
+        predicted_values = np.asarray(fit.predict(X), dtype=float)
+    except Exception as exc:
+        raise RuntimeError(f"PROC CATMOD: could not compute fitted probabilities: {exc}") from exc
+    if predicted_values.ndim == 1 and len(levels) == 2:
+        predicted_values = predicted_values.reshape(-1, 1)
+    # Depending on the statsmodels version, MNLogit.predict may return all K
+    # category probabilities or only the K-1 non-reference columns.  Accept
+    # both shapes, but never silently guess a malformed result.
+    if predicted_values.shape == (n, len(levels)):
+        probabilities = predicted_values
+    elif predicted_values.shape == (n, len(levels) - 1):
+        predicted_reference = 1.0 - predicted_values.sum(axis=1)
+        probabilities = np.column_stack([predicted_reference, predicted_values])
+    else:
+        raise RuntimeError(
+            "PROC CATMOD: MNLogit returned an invalid predicted-probability shape"
+        )
+    if (
+        not np.all(np.isfinite(probabilities))
+        or np.any(probabilities < -1e-8)
+        or np.any(probabilities > 1.0 + 1e-8)
+        or not np.allclose(probabilities.sum(axis=1), 1.0, atol=1e-7)
+    ):
+        raise RuntimeError(
+            "PROC CATMOD: MNLogit returned invalid fitted probabilities"
+        )
+
+    counts = pd.Series(response_labels, dtype=object).value_counts()
+    print("The CATMOD Procedure")
+    print()
+    print("Model: Multinomial Logit (maximum likelihood)")
+    print(f"Response Variable: {response}")
+    print(f"Observations Read: {n_read}")
+    print(f"Observations Used: {n}")
+    print(f"Observations Excluded: {n_read - n}")
+    print(f"Response Levels: {len(levels)}")
+    print("Response Profile:")
+    for level in levels:
+        print(f"  {level}: {int(counts.get(level, 0))}")
+    print(f"Reference Level: {levels[0]}")
+    if class_vars:
+        print("CLASS Coding (treatment, drop-reference):")
+        for name in class_vars:
+            print(
+                f"  {name}: reference={class_reference[name]}; "
+                f"levels={', '.join(class_order[name])}"
+            )
+    print()
+    try:
+        print(fit.summary())
+    except Exception as exc:
+        # A valid parameter fit should still have a useful report if a
+        # statsmodels summary formatter rejects an unusual but finite label.
+        print("Parameter Estimates")
+        print(fit.params)
+        print(f"Summary formatting warning: {exc}")
+    print()
+    print(f"Convergence: {'converged' if bool(converged) else 'not converged'}")
+    for label, value in (
+        ("Log Likelihood", getattr(fit, "llf", float("nan"))),
+        ("AIC", getattr(fit, "aic", float("nan"))),
+        ("BIC", getattr(fit, "bic", float("nan"))),
+    ):
+        try:
+            print(f"{label}: {float(value):.6g}")
+        except (TypeError, ValueError, OverflowError):
+            print(f"{label}: {value}")
+    pseudo_r2 = getattr(fit, "prsquared", float("nan"))
+    try:
+        print(f"Pseudo R-Square: {float(pseudo_r2):.6g}")
+    except (TypeError, ValueError, OverflowError):
+        print(f"Pseudo R-Square: {pseudo_r2}")
+    print()
+
+    if out_stats is None:
+        return None
+
+    # OUTPUT is explicitly documented as complete-case output.  Copying by
+    # position (rather than a label-based .loc) keeps row order intact even
+    # when the input has duplicate or non-consecutive indexes.
+    result = df.iloc[keep_positions].copy()
+    for base_name in output_names:
+        for level, values in zip(levels, probabilities.T):
+            output_name = f"{base_name}_{level}"
+            if output_name in result.columns:
+                raise RuntimeError(
+                    f"PROC CATMOD: OUTPUT column {output_name!r} already exists "
+                    "in the input data"
+                )
+            result[output_name] = values
+    return result
+
+
 def proc_fastclus_fit(df: pd.DataFrame, cols: list, k: int = 2):
     """K-means clustering (scikit-learn). Prints a cluster-frequency /
     cluster-means summary and returns the input rows augmented with a

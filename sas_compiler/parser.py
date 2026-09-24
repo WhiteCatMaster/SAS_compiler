@@ -1958,18 +1958,18 @@ class Parser:
                         options[key] = self.advance().value
                     else:
                         options[key] = ""
-                elif name in {"ftest", "gam", "tobit", "gee", "score", "spectra", "lifereg"} and key == "data":
+                elif name in {"ftest", "gam", "tobit", "gee", "score", "spectra", "lifereg", "catmod"} and key == "data":
                     # Parse DATA= observation options explicitly for the
                     # focused statistical PROCs so their contents cannot
                     # masquerade as PROC options.  Code generation applies
                     # WHERE/OBS/FIRSTOBS and rejects other dataset options.
                     # LIFEREG also permits DATA=(WHERE=...): the omitted
                     # dataset defaults to the prior WORK dataset.
-                    if name == "lifereg" and self.peek().type == TokType.LPAREN:
+                    if name in {"lifereg", "catmod"} and self.peek().type == TokType.LPAREN:
                         options[key] = None
-                    elif name == "lifereg" and self.peek().type != TokType.IDENT:
+                    elif name in {"lifereg", "catmod"} and self.peek().type != TokType.IDENT:
                         raise self._err(
-                            "PROC LIFEREG DATA= requires a dataset name or "
+                            f"PROC {name.upper()} DATA= requires a dataset name or "
                             "dataset options"
                         )
                     else:
@@ -2112,7 +2112,7 @@ class Parser:
                     options[flag.lower()] = True
             else:
                 extra_tok = self.advance()
-                if name in {"score", "spectra"} or (
+                if name in {"score", "spectra", "catmod"} or (
                     name == "ftest" and extra_tok.value not in ("(", ")", ",")
                 ):
                     proc_option_extras.append(str(extra_tok.value))
@@ -2374,6 +2374,22 @@ class Parser:
                 if invalid:
                     clauses.append(("unsupported", invalid))
                 self.skip_to_semi()
+            elif ckw == "class" and name == "catmod":
+                # CATMOD's focused CLASS grammar is parsed as raw text so
+                # reference-coding options remain visible to code generation.
+                # The generic CLASS parser intentionally keeps only bare names;
+                # silently dropping ``/ REF=...`` here would make an
+                # unsupported or invalid reference look like a valid
+                # drop-first model.
+                self.advance()
+                start = self.peek().pos
+                self.skip_to_semi()
+                raw = self.source[start:self.peek().pos].strip().rstrip(";").strip()
+                # The raw slice is used only to retain REF= spelling; discard
+                # block comments so an otherwise valid CLASS statement does
+                # not acquire comment text as if it were a variable/option.
+                raw = re.sub(r"/\*.*?\*/", " ", raw, flags=re.S).strip()
+                clauses.append(("class", raw))
             elif ckw == "class" and name == "gam":
                 # Keep CLASS options in the AST payload.  The generic
                 # VAR/CLASS parser intentionally accepts only bare names for
@@ -2482,6 +2498,8 @@ class Parser:
                 elif name == "lifereg":
                     bare = {"p", "predicted", "cdf", "xbeta", "eta",
                             "censored", "std", "std_err"}
+                elif name == "catmod":
+                    bare = {"p", "pred", "predicted", "prob", "probability"}
                 clauses.append(("output", self._parse_output_clause(bare_stats=bare)))
             elif ckw == "tables":
                 self.advance()
