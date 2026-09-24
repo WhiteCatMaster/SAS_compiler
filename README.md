@@ -138,7 +138,10 @@ including `libref.table` file/table renames and drops),
 `UNIVARIATE` (moments, mode, quantiles, extreme observations, a Tests for
 Normality section with Shapiro-Wilk and Kolmogorov-Smirnov statistics/
 p-values — Cramer-von Mises and Anderson-Darling are not implemented,
-plus an optional `OUTPUT OUT=` moments dataset), `RANK` (`VAR`/`RANKS`/`BY`,
+plus an optional `OUTPUT OUT=` moments dataset), `EXPAND` (numeric time-series
+interpolation/expansion — explicit `DATA=`/`OUT=`, required numeric `ID`,
+optional `BY` groups, `VAR`/`CONVERT` series, `METHOD=LINEAR|JOIN|SPLINE|STEP|NONE`,
+numeric `DELTA=`, and bounded `EXTRAPOLATE`/`LIMIT=`), `RANK` (`VAR`/`RANKS`/`BY`,
 `DESCENDING`, average-rank ties, `GROUPS=` ntile buckets),
 `STANDARD` (`VAR var1 var2 ...;` required; rescales each VAR column to a
 target `MEAN=`/`STD=` — a z-score transform by default, `MEAN=0 STD=1` —
@@ -757,7 +760,30 @@ general nested/crossed multi-factor `FACTORS` syntax, and its
 levels (randomized complete block designs, Latin squares, split-plot
 structures), are not attempted; a treatment level count that doesn't
 evenly divide the unit count is a compile error rather than an uneven
-allocation, as is anything other than exactly two `FACTORS`), and
+allocation, as is anything other than exactly two `FACTORS`),
+`EXPAND` (numeric time-series interpolation/expansion — `DATA=` and an
+explicit `OUT=` (PROC option or `OUTPUT OUT=`) are both required; `ID timevar;`
+is required, and an optional `BY` statement processes each group independently;
+`VAR var1 var2 ...;` and
+`CONVERT source=target ...;` select one or more numeric series, with all
+numeric columns used when neither is supplied. `METHOD=LINEAR` (the
+compiler's default; real SAS's `JOIN` spelling is accepted as an alias),
+`METHOD=STEP`, `METHOD=NONE`, and an unconstrained
+natural `METHOD=SPLINE` are supported. A positive numeric `DELTA=` controls
+the output grid; when omitted, the median positive input spacing is used.
+`DELTA=`/`LIMIT=` are explicit compiler-level grid controls rather than a
+claim to implement every real SAS frequency-conversion option. `EXTRAPOLATE`
+extends the grid by one `DELTA` step on each side, while
+`LIMIT=n` is a bounded-extrapolation shorthand that adds `n` steps on each
+side. Missing source values are used as interpolation knots where a method
+can estimate them, but remain missing at unsupported edges; generated rows
+retain the ID/BY values and carry other input columns forward. IDs must be
+finite and strictly increasing within each group. Scope cuts: real SAS's
+`ID INTERVAL=`, `FROM=`, `TO=`, `FACTOR=`, `ALIGN=`, `OBSERVED=`,
+`OUTEST=`, transformation statements/options, constrained spline forms, and
+explicitly selected character/categorical series are rejected with a clear
+compile-time or runtime error; this subset intentionally uses linear
+interpolation as its default rather than real SAS's spline default), and
 `ARIMA` (ARIMA time series modeling/forecasting via
 statsmodels — scoped hard to a single batch-mode `IDENTIFY`/`ESTIMATE`/
 `FORECAST` block: `IDENTIFY VAR=var;` names the series, `ESTIMATE
@@ -1572,7 +1598,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`SURVEYLOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`NPVAR`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`SURVEYREG`/`ARIMA`/`LIFETEST`/`PHREG`/
-  `DISCRIM`/`STEPDISC`/`MIXED`/`TIMESERIES`/`ESM`/`PLS`/`NLIN`/`CANCORR`/
+  `DISCRIM`/`STEPDISC`/`MIXED`/`TIMESERIES`/`EXPAND`/`ESM`/`PLS`/`NLIN`/`CANCORR`/
   `QUANTREG`/`HPSPLIT`/`HPFOREST`/`MDS`/`COUNTREG`/`VARCLUS`/`KDE`/
   `SURVEYMEANS`/`CORRESP`/`MULTTEST`/`POWER`/`GLMSELECT`/`SHEWHART`/
   `RSREG`/`MODECLUS`/`RELIABILITY`/`MIANALYZE`/`FMM`/`CAPABILITY`/`LOESS`/

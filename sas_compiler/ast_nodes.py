@@ -322,6 +322,28 @@ class DataStep:
 
 
 @dataclass
+class ProcExpandId:
+    """PROC EXPAND ``ID timevar [INTERVAL=...]`` clause.
+
+    ``interval`` is retained when present so code generation can reject the
+    unsupported interval forms with a useful message instead of silently
+    dropping the option while tokenizing the PROC step.
+    """
+    variable: str
+    interval: str | None = None
+    options: dict = field(default_factory=dict)
+
+
+@dataclass
+class ProcExpandConvert:
+    """One PROC EXPAND CONVERT/EXPAND series specification."""
+    source: str
+    target: str
+    method: str | None = None
+    options: dict = field(default_factory=dict)
+
+
+@dataclass
 class ProcStep:
     name: str
     options: dict
