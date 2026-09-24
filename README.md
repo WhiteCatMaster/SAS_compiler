@@ -149,17 +149,23 @@ column-percent, and total tables; one-, two-, and n-way `TABLES ... / OUT=` and
 supported where noted below; `CHISQ` table option on both one-way
 `TABLES` — a Pearson chi-square goodness-of-fit test against equal
 proportions across levels — and two-way `TABLES` — a Pearson chi-square
-test of independence report; `TESTP=` for narrowing the one-way expected
-proportions is out of scope; a `MEASURES` (or `RELRISK`/`RISKDIFF`)
-two-way `TABLES` option reports the odds ratio and relative risk (risk
-ratio), each with a 95% confidence interval, for a strictly 2x2 table —
-any other table shape prints a warning instead of computing them; an
-`AGREE` two-way `TABLES` option reports Cohen's Kappa (Simple Kappa
-Coefficient) plus overall percent agreement, for a square table where
-both variables share the same set of categories (e.g. two raters/methods
-scoring the same items) — any other table shape prints a warning instead
-of computing them; the Kappa asymptotic standard error and confidence
-interval that real SAS also reports are out of scope), `APPEND`,
+test of independence report. For a one-way table, `TESTP=(p1 p2 ...)`
+(or comma-separated proportions) supplies the null expected proportions,
+invokes the goodness-of-fit test even without `CHISQ`, and requires a
+nonempty numeric list with one finite, nonnegative proportion for every
+displayed level; the list must sum to 1 within an absolute tolerance of
+`1e-8` and is interpreted in the table's deterministic displayed level
+order. Malformed TESTP lists are rejected with a clear compile error, and
+`TESTP=` is rejected for two-way tables; a `MEASURES` (or
+`RELRISK`/`RISKDIFF`) two-way `TABLES` option reports the odds ratio and
+relative risk (risk ratio), each with a 95% confidence interval, for a
+strictly 2x2 table — any other table shape prints a warning instead of
+computing them; an `AGREE` two-way `TABLES` option reports Cohen's Kappa
+(Simple Kappa Coefficient) plus overall percent agreement, for a square
+table where both variables share the same set of categories (e.g. two
+raters/methods scoring the same items) — any other table shape prints a
+warning instead of computing them; the Kappa asymptotic standard error
+and confidence interval that real SAS also reports are out of scope), `APPEND`,
 `TRANSPOSE` (`BY`/`VAR`, with or without `ID`, `PREFIX=`/`SUFFIX=`/`DELIMITER=`), `IMPORT`/`EXPORT`
 (CSV, via `DATAFILE=`/`OUTFILE=`), `DATASETS` (`DELETE`, `CHANGE` —
 including `libref.table` file/table renames and drops),

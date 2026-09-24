@@ -3205,23 +3205,88 @@ def proc_freq_agree(df: pd.DataFrame, v1: str, v2: str, *,
     return None
 
 
-def proc_freq_chisq_oneway(df: pd.DataFrame, var: str, *,
-                           order: str = "internal", nlevels: int | None = None):
-    """Print a PROC FREQ CHISQ-style Pearson chi-square goodness-of-fit
-    report for a one-way table (var), testing the null hypothesis that
-    all observed levels are equally likely (SAS's default when no
-    TESTP= option narrows the expected proportions; TESTP= itself is
-    out of scope here). Returns None (real PROC FREQ's CHISQ option has
-    no OUT= dataset)."""
+_FREQ_TESTP_SUM_TOL = 1e-8
+
+
+def _validate_freq_testp(testp):
+    """Validate and normalize a one-way FREQ ``TESTP=`` proportion list."""
+    if testp is None:
+        return None
+    if isinstance(testp, (str, bytes)):
+        raise ValueError(
+            "PROC FREQ TESTP= must be a nonempty list of numeric proportions"
+        )
+    try:
+        raw_values = list(testp)
+    except TypeError:
+        raise ValueError(
+            "PROC FREQ TESTP= must be a nonempty list of numeric proportions"
+        ) from None
+    if not raw_values:
+        raise ValueError("PROC FREQ TESTP= must contain at least one proportion")
+
+    values = []
+    for value in raw_values:
+        if isinstance(value, (str, bytes)):
+            raise ValueError("PROC FREQ TESTP= proportions must be numeric")
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(
+                "PROC FREQ TESTP= proportions must be numeric and finite"
+            ) from None
+        if not math.isfinite(number):
+            raise ValueError("PROC FREQ TESTP= proportions must be finite")
+        if number < 0:
+            raise ValueError("PROC FREQ TESTP= proportions must be nonnegative")
+        values.append(number)
+
+    try:
+        total = math.fsum(values)
+    except OverflowError:
+        total = math.inf
+    if not math.isclose(total, 1.0, rel_tol=0.0, abs_tol=_FREQ_TESTP_SUM_TOL):
+        raise ValueError(
+            "PROC FREQ TESTP= proportions must sum to 1 within "
+            f"{_FREQ_TESTP_SUM_TOL:g}; got {total:.12g}"
+        )
+    return tuple(value / total for value in values)
+
+
+def proc_freq_chisq_oneway(
+    df: pd.DataFrame,
+    var: str,
+    testp=None,
+    *,
+    include_missing: bool = False,
+    order: str = "internal",
+    nlevels: int | None = None,
+):
+    """Print a PROC FREQ CHISQ-style goodness-of-fit report.
+
+    With no ``testp`` argument, the null hypothesis is equal proportions.  A
+    supplied sequence is interpreted in the same deterministic level order as
+    the displayed FREQ table and becomes the expected-count proportions.
+    """
     from scipy import stats as _stats
+
+    if var not in df.columns:
+        raise ValueError(f"PROC FREQ: variable {var!r} not found in DATA=")
+
+    levels, _numeric = _freq_level_counts(
+        df[var], include_missing=include_missing, order=order, nlevels=nlevels
+    )
+    k = len(levels)
+    proportions = _validate_freq_testp(testp)
+    if proportions is not None and len(proportions) != k:
+        raise ValueError(
+            f"PROC FREQ TESTP= has {len(proportions)} proportion(s), but "
+            f"one-way table {var!r} has {k} level(s); its length must match "
+            "the displayed table levels"
+        )
 
     print("Chi-Square Goodness-of-Fit Test")
     print()
-    levels, _numeric = _freq_level_counts(
-        df[var], include_missing=False, order=order, nlevels=nlevels,
-    )
-    observed = np.asarray([count for _value, count in levels], dtype=float)
-    k = len(levels)
     if k < 2:
         log_listing_warning(
             "Variable has fewer than 2 non-missing levels; chi-square "
@@ -3230,13 +3295,35 @@ def proc_freq_chisq_oneway(df: pd.DataFrame, var: str, *,
         print()
         return None
 
-    n = observed.sum()
-    expected = np.full(k, n / k)
-    chi2, p = _stats.chisquare(observed, f_exp=expected)
-    dof = k - 1
+    observed = np.asarray([count for _value, count in levels], dtype=float)
+    n = float(observed.sum())
+    expected = (
+        n * np.asarray(proportions, dtype=float)
+        if proportions is not None
+        else np.full(k, n / k, dtype=float)
+    )
+
+    # Handle zero expected proportions explicitly: scipy returns NaN for a
+    # 0/0 cell, while SAS reports an infinite statistic when an observed cell
+    # has positive frequency where the expected count is zero.
+    zero_expected = expected == 0
+    if np.any(zero_expected):
+        if np.any(observed[zero_expected] > 0):
+            chi2 = float("inf")
+        else:
+            positive = ~zero_expected
+            chi2 = float(np.sum(
+                (observed[positive] - expected[positive]) ** 2
+                / expected[positive]
+            ))
+        p = float(_stats.chi2.sf(chi2, k - 1))
+    else:
+        result = _stats.chisquare(observed, f_exp=expected)
+        chi2 = float(result.statistic)
+        p = float(result.pvalue)
 
     print("Statistic                     DF       Value      Prob")
-    print(f"Chi-Square                    {dof:<8} {chi2:>10.4f}  {p:.4f}")
+    print(f"Chi-Square                    {k - 1:<8} {chi2:>10.4f}  {p:.4f}")
     print()
     return None
 

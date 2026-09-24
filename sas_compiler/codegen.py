@@ -2288,6 +2288,112 @@ class CodeGen:
             line = ("_rows = [{" + mapping_lit + ".get(k, k): v for k, v in r.items()} for r in _rows]")
             self.w(line)
 
+    @staticmethod
+    def _parse_freq_testp_option(table_opts: str):
+        """Parse a TABLES ``TESTP=(...)`` option for one-way PROC FREQ.
+
+        TABLES options are retained as raw text by the general PROC parser.
+        Keep the list grammar strict here rather than accepting a partially
+        numeric value and silently changing the null hypothesis.  SAS accepts
+        blanks or commas between the values, and the values themselves may use
+        ordinary signed decimal/scientific notation.
+        """
+        text = re.sub(r"/\*.*?\*/", " ", table_opts or "", flags=re.S)
+        matches = list(re.finditer(
+            r"(?i)(?<![A-Za-z0-9_])TESTP(?![A-Za-z0-9_])", text
+        ))
+        if not matches:
+            return None
+        if len(matches) > 1:
+            raise CodegenError("PROC FREQ TESTP= may be specified only once")
+
+        match = matches[0]
+        pos = match.end()
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if pos >= len(text) or text[pos] != "=":
+            raise CodegenError(
+                "PROC FREQ TESTP= requires a parenthesized list of numeric "
+                "proportions separated by blanks or commas"
+            )
+        pos += 1
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if pos >= len(text) or text[pos] != "(":
+            raise CodegenError(
+                "PROC FREQ TESTP= requires a parenthesized list of numeric "
+                "proportions separated by blanks or commas"
+            )
+
+        close = text.find(")", pos + 1)
+        if close < 0:
+            raise CodegenError(
+                "PROC FREQ TESTP= has an unterminated parenthesized list"
+            )
+        body = text[pos + 1:close]
+        if "(" in body or ")" in body:
+            raise CodegenError(
+                "PROC FREQ TESTP= must be a parenthesized list of numeric "
+                "proportions separated by blanks or commas"
+            )
+        stripped = body.strip()
+        if not stripped:
+            raise CodegenError(
+                "PROC FREQ TESTP= must contain at least one proportion"
+            )
+
+        # A comma is a separator, so a leading/trailing comma or two commas
+        # in one separator run is malformed.  Whitespace around a single comma
+        # remains valid (``0.2 , 0.8``).
+        if stripped.startswith(",") or stripped.endswith(","):
+            raise CodegenError(
+                "PROC FREQ TESTP= has a malformed proportion list; separate "
+                "values with blanks or commas"
+            )
+        separator_runs = re.findall(r"[,\s]+", body)
+        if any(run.count(",") > 1 for run in separator_runs):
+            raise CodegenError(
+                "PROC FREQ TESTP= has a malformed proportion list; separate "
+                "values with blanks or commas"
+            )
+        parts = [part for part in re.split(r"[,\s]+", stripped) if part]
+        number = re.compile(
+            r"[+-]?(?:(?:\d+(?:\.\d*)?)|(?:\.\d+))(?:[eE][+-]?\d+)?"
+        )
+        values = []
+        nonfinite_words = {
+            "nan", "+nan", "-nan", "inf", "+inf", "-inf",
+            "infinity", "+infinity", "-infinity",
+        }
+        for part in parts:
+            if part.lower() in nonfinite_words:
+                raise CodegenError(
+                    f"PROC FREQ TESTP= proportions must be finite; got {part!r}"
+                )
+            if number.fullmatch(part) is None:
+                raise CodegenError(
+                    "PROC FREQ TESTP= must be a parenthesized list of numeric "
+                    f"proportions; got {part!r}"
+                )
+            values.append(float(part))
+
+        # A second closing parenthesis or a value glued directly to the list
+        # is almost always an omitted option separator.  Reject it rather than
+        # accepting a prefix of malformed input.
+        after = text[close + 1:]
+        if after and not after[0].isspace():
+            raise CodegenError(
+                "PROC FREQ TESTP= has trailing text after its parenthesized "
+                "proportion list"
+            )
+
+        try:
+            # Keep the finite/nonnegative/sum checks in one runtime helper so
+            # direct runtime callers and generated code use identical rules.
+            return list(_rt._validate_freq_testp(values))
+        except ValueError as exc:
+            raise CodegenError(str(exc)) from None
+
     def _gen_proc_freq(self, proc: A.ProcStep):
         dsname = self._resolve_ds(proc)
         self.w(f"_df = {self._proc_src(proc, dsname)}")
@@ -2315,6 +2421,7 @@ class CodeGen:
         table_out_specs = []
         for request_text, raw_options in raw_table_specs:
             option_text = f" {raw_options} "
+            testp = self._parse_freq_testp_option(raw_options)
             # Accept the equivalent PROC-level spellings as well as the usual
             # TABLES option list.  The generic PROC parser retains bare flags
             # and scalar values in ``options`` rather than discarding them.
@@ -2329,7 +2436,7 @@ class CodeGen:
                 elif option_value is not None and option_value is not False:
                     option_text += f" {option_name}={option_value} "
 
-            want_chisq = bool(re.search(r"(?i)\bchisq\b", option_text))
+            want_chisq = bool(re.search(r"(?i)\bchisq\b", option_text)) or testp is not None
             want_measures = bool(re.search(
                 r"(?i)\b(measures|relrisk|riskdiff)\b", option_text
             ))
@@ -2359,6 +2466,7 @@ class CodeGen:
                 table_out_specs.append((tables_out_raw, tables_out))
             options = {
                 "want_chisq": want_chisq,
+                "testp": testp,
                 "want_measures": want_measures,
                 "want_agree": want_agree,
                 "include_missing": include_missing,
@@ -2382,6 +2490,11 @@ class CodeGen:
                     part.strip().lower() for part in request.split("*") if part.strip()
                 )
                 if variables:
+                    if testp is not None and len(variables) != 1:
+                        raise CodegenError(
+                            "PROC FREQ TESTP= is supported only for one-way "
+                            f"TABLES requests, not two-way/n-way tables; got {'*'.join(variables)!r}"
+                        )
                     parsed_requests.append((variables, options))
 
         by_clause = self._clause(proc, "by")
@@ -2452,28 +2565,31 @@ class CodeGen:
                     f"PROC FREQ {option_name} is supported only for one- or two-way "
                     f"TABLES requests; got {'*'.join(variables)!r}"
                 )
-            if not noprint:
-                if len(variables) == 2:
-                    if want_chisq:
-                        self.w(
-                            f"_r.proc_freq_chisq(_freq_df, {variables[0]!r}, {variables[1]!r}, "
-                            f"order={order!r}, nlevels={nlevels!r})"
-                        )
-                    if want_measures:
-                        self.w(
-                            f"_r.proc_freq_measures(_freq_df, {variables[0]!r}, {variables[1]!r}, "
-                            f"order={order!r}, nlevels={nlevels!r})"
-                        )
-                    if want_agree:
-                        self.w(
-                            f"_r.proc_freq_agree(_freq_df, {variables[0]!r}, {variables[1]!r}, "
-                            f"order={order!r}, nlevels={nlevels!r})"
-                        )
-                elif want_chisq:
+            # Statistics remain visible with NOPRINT; only the frequency
+            # tables themselves are suppressed. TESTP= invokes the
+            # goodness-of-fit test even when CHISQ was not repeated.
+            if len(variables) == 2:
+                if want_chisq:
                     self.w(
-                        f"_r.proc_freq_chisq_oneway(_freq_df, {variables[0]!r}, "
+                        f"_r.proc_freq_chisq(_freq_df, {variables[0]!r}, {variables[1]!r}, "
                         f"order={order!r}, nlevels={nlevels!r})"
                     )
+                if want_measures:
+                    self.w(
+                        f"_r.proc_freq_measures(_freq_df, {variables[0]!r}, {variables[1]!r}, "
+                        f"order={order!r}, nlevels={nlevels!r})"
+                    )
+                if want_agree:
+                    self.w(
+                        f"_r.proc_freq_agree(_freq_df, {variables[0]!r}, {variables[1]!r}, "
+                        f"order={order!r}, nlevels={nlevels!r})"
+                    )
+            elif want_chisq:
+                self.w(
+                    f"_r.proc_freq_chisq_oneway(_freq_df, {variables[0]!r}, "
+                    f"testp={options['testp']!r}, include_missing={include_missing!r}, "
+                    f"order={order!r}, nlevels={nlevels!r})"
+                )
         self.indent -= 1
         if has_cell_output:
             # Keep the output dataset's schema useful even when the filtered
