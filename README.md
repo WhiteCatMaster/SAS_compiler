@@ -430,7 +430,8 @@ complete-case counts, coding details, convergence, likelihood/AIC/BIC, and
 parameter estimates. `OUTPUT OUT=ds P=base`, `PREDICTED=base`, or
 `PROB=base` writes only complete-case rows in original order, followed by
 `<base>_<response-level>` probability columns in response-level order (all
-original columns are retained); with no `OUTPUT` statement CATMOD is print-only.
+original columns are retained); `OUTPUT OUT=ds` with no statistic copies the
+complete-case rows without adding columns; with no `OUTPUT` statement CATMOD is print-only.
 `WEIGHT`, `DIRECT`, `RESPONSE`, `POPULATION`, repeated-measures/contrast/
 estimate statements, unsupported MODEL syntax/options/statements, unsupported
 CLASS coding, and unsupported PROC/OUTPUT options are rejected explicitly.
