@@ -64,6 +64,28 @@ def test_freq_twoway_includes_zero_cells_percentages_and_totals(capsys):
     assert "column_percent" in listing.columns
 
 
+def test_freq_renders_all_tables_statements(capsys):
+    source = """
+    data cells;
+      input row $ col $;
+      datalines;
+    A X
+    A Y
+    B X
+    ;
+    run;
+    proc freq data=cells;
+      tables row;
+      tables col;
+    run;
+    """
+    run_sas(source)
+    output = capsys.readouterr().out
+    assert output.count("Frequency table for") == 2
+    assert "row" in output
+    assert "col" in output
+
+
 def test_freq_tables_out_option_writes_cell_dataset():
     source = """
     data cells;
@@ -81,6 +103,31 @@ def test_freq_tables_out_option_writes_cell_dataset():
     datasets = run_sas(source)
     assert len(datasets["cell_listing"]) == 4
     assert int(datasets["cell_listing"]["count"].sum()) == 3
+
+
+def test_freq_nway_table_keeps_every_cell(capsys):
+    source = """
+    data cells;
+      input a $ b $ c $;
+      datalines;
+    A X R
+    A X W
+    A Y R
+    B X R
+    ;
+    run;
+    proc freq data=cells;
+      tables a * b * c;
+      output out=listing;
+    run;
+    """
+    datasets = run_sas(source)
+    listing = datasets["listing"]
+    output = capsys.readouterr().out
+    assert "Table: a*b*c" in output
+    assert len(listing) == 8  # 2 * 2 * 2 Cartesian cells
+    assert int(listing["count"].sum()) == 4
+    assert "Cumulative Frequency" in output
 
 
 def test_freq_missing_option_includes_missing_level(capsys):

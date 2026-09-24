@@ -2715,17 +2715,19 @@ def proc_freq_table(df: pd.DataFrame, variables, *, include_missing: bool = Fals
 
     The default listing mirrors the useful parts of SAS PROC FREQ: every
     observed level (or every Cartesian cell for a two-way table), zero cells,
-    row/column totals, and cumulative one-way values.  ``NOPRINT``, ``NOCUM``,
-    ``NOROW``, ``NOCOL``, ``MISSING``, ``ORDER=`` and ``NLEVELS=`` are accepted
-    by the code generator and handled here.  This is still a focused subset:
-    multi-way tables, sparse-table exact tests, expected-count cell markers,
+    row/column totals, and cumulative one-way values.  Three or more table
+    variables are rendered as a complete long-form cell listing (with
+    cumulative values) rather than being silently discarded. ``NOPRINT``,
+    ``NOCUM``, ``NOROW``, ``NOCOL``, ``MISSING``, ``ORDER=`` and ``NLEVELS=``
+    are accepted by the code generator and handled here.  This is still a
+    focused subset: sparse-table exact tests, expected-count cell markers,
     and several SAS formatting/order refinements remain out of scope.
     """
     if isinstance(variables, str):
         variables = [variables]
     variables = [str(v).lower() for v in variables]
-    if len(variables) not in (1, 2):
-        raise ValueError("PROC FREQ supports one- or two-way TABLES requests")
+    if not variables:
+        raise ValueError("PROC FREQ requires at least one TABLES variable")
     missing_columns = [v for v in variables if v not in df.columns]
     if missing_columns:
         raise ValueError(
@@ -2776,6 +2778,105 @@ def proc_freq_table(df: pd.DataFrame, variables, *, include_missing: bool = Fals
             if not nocum:
                 total_row.extend([str(n), f"{100.0 if n else 0.0:.2f}"])
             rows.append(total_row)
+            _freq_print_grid(headers, rows)
+            print()
+        return records
+
+    if len(variables) > 2:
+        # SAS renders an n-way table as a multidimensional listing.  A flat,
+        # fully materialized cell listing is the least surprising equivalent
+        # for a text/Python backend: every observed level combination is
+        # present (including zero cells), and cumulative values make the
+        # ordering explicit without dropping any observations.
+        levels_by_var = []
+        numeric_by_var = []
+        indexes_by_var = []
+        for var in variables:
+            levels, numeric = _freq_level_counts(
+                df[var], include_missing=include_missing, order=order,
+                nlevels=nlevels,
+            )
+            levels_by_var.append(levels)
+            numeric_by_var.append(numeric)
+            indexes_by_var.append({
+                _freq_value_key(value, numeric): i
+                for i, (value, _count) in enumerate(levels)
+            })
+
+        counts = {}
+        n = 0
+        for values in zip(*(df[var].tolist() for var in variables)):
+            if not include_missing and any(_freq_is_missing(value) for value in values):
+                continue
+            indexes = []
+            for value, numeric, index_by_key in zip(
+                values, numeric_by_var, indexes_by_var
+            ):
+                key = _freq_value_key(value, numeric)
+                index = index_by_key.get(key)
+                if index is None:
+                    # NLEVELS= collapses the tail into the synthetic Other
+                    # level, so an unmapped original value belongs there.
+                    index = index_by_key.get(("text", "Other"))
+                if index is None:
+                    indexes = []
+                    break
+                indexes.append(index)
+            if not indexes:
+                continue
+            cell = tuple(indexes)
+            counts[cell] = counts.get(cell, 0) + 1
+            n += 1
+
+        records = []
+        running = 0
+        for cell in itertools.product(*(
+            range(len(levels)) for levels in levels_by_var
+        )):
+            count = counts.get(cell, 0)
+            running += count
+            record = {
+                var: _freq_output_value(levels_by_var[i][cell[i]][0])
+                for i, var in enumerate(variables)
+            }
+            record.update({
+                "count": int(count),
+                "frequency": int(count),
+                "percent": 100.0 * count / n if n else 0.0,
+                "cumulative_frequency": int(running),
+                "cumulative_percent": 100.0 * running / n if n else 0.0,
+            })
+            records.append(record)
+
+        if not noprint:
+            print(f"Table: {'*'.join(variables)}")
+            print()
+            headers = [""] + variables + ["Frequency", "Percent"]
+            if not nocum:
+                headers.extend(["Cumulative Frequency", "Cumulative Percent"])
+            rows = []
+            running = 0
+            for record in records:
+                row = [""]
+                for var in variables:
+                    row.append(_freq_text(record[var]))
+                count = int(record["count"])
+                running += count
+                row.extend([
+                    str(count),
+                    f"{float(record['percent']):.2f}",
+                ])
+                if not nocum:
+                    row.extend([
+                        str(running),
+                        f"{float(record['cumulative_percent']):.2f}",
+                    ])
+                rows.append(row)
+            rows.append(
+                ["Total"] + [""] * len(variables) +
+                [str(n), f"{100.0 if n else 0.0:.2f}"] +
+                ([str(n), f"{100.0 if n else 0.0:.2f}"] if not nocum else [])
+            )
             _freq_print_grid(headers, rows)
             print()
         return records

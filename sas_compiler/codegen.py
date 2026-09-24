@@ -2292,74 +2292,97 @@ class CodeGen:
         dsname = self._resolve_ds(proc)
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
-        tables_raw = self._clause(proc, "tables")
-        if not tables_raw:
+        # PROC FREQ permits more than one TABLES statement in a step.  Keep
+        # each statement's options attached to its own request(s); otherwise a
+        # CHISQ= option on the first table would incorrectly be applied to a
+        # later n-way table.
+        tables_clauses = [
+            raw for key, raw in proc.clauses
+            if key == "tables" and isinstance(raw, str) and raw.strip()
+        ]
+        if tables_clauses:
+            raw_table_specs = []
+            for raw in tables_clauses:
+                request_part, separator, options_part = raw.partition("/")
+                raw_table_specs.append((request_part.strip(), options_part.strip()))
+        else:
             var_clause = self._clause(proc, "var") or []
-            tables_raw = " ".join(n for n, _ in var_clause)
-        table_part = tables_raw.split("/", 1)[0].strip() if tables_raw else ""
-        table_opts = tables_raw.split("/", 1)[1] if tables_raw and "/" in tables_raw else ""
-        option_text = f" {table_opts} "
-        # Accept the equivalent PROC-level spellings as well as the usual
-        # TABLES option list.  The generic PROC parser retains bare flags and
-        # scalar values in ``options`` rather than discarding them.
-        for option_name in (
-            "missing", "noprint", "nocum", "norow", "nocol", "nlevels", "order",
-        ):
-            if option_name not in proc.options:
-                continue
-            option_value = proc.options[option_name]
-            if option_value is True:
-                option_text += f" {option_name} "
-            elif option_value is not None and option_value is not False:
-                option_text += f" {option_name}={option_value} "
-        want_chisq = bool(re.search(r"(?i)\bchisq\b", option_text))
-        want_measures = bool(re.search(r"(?i)\b(measures|relrisk|riskdiff)\b", option_text))
-        want_agree = bool(re.search(r"(?i)\bagree\b", option_text))
-        include_missing = bool(re.search(r"(?i)\bmissing\b", option_text))
-        noprint = bool(re.search(r"(?i)\bnoprint\b", option_text))
-        nocum = bool(re.search(r"(?i)\bnocum\b", option_text))
-        norow = bool(re.search(r"(?i)\bnorow\b", option_text))
-        nocol = bool(re.search(r"(?i)\bnocol\b", option_text))
-        nlevels = None
-        nlevels_match = re.search(r"(?i)\bnlevels\s*=\s*(\d+)", option_text)
-        if nlevels_match:
-            nlevels = int(nlevels_match.group(1))
-            if nlevels < 1:
-                raise CodegenError("PROC FREQ NLEVELS= must be a positive integer")
-        order_match = re.search(r"(?i)\border\s*=\s*([A-Za-z_][A-Za-z0-9_]*)", option_text)
-        order = order_match.group(1).lower() if order_match else "internal"
-        # SAS also accepts a cell-level OUT= directly on TABLES.  The
-        # compiler's long-form cell rows are used for that destination too;
-        # the separate OUTPUT statement remains supported as the historical
-        # extension used by this project.
-        tables_out_match = re.search(
-            r"(?i)(?<![A-Za-z0-9_])out\s*=\s*([A-Za-z_][A-Za-z0-9_.]*)",
-            option_text,
-        )
-        tables_out_raw = tables_out_match.group(1) if tables_out_match else None
-        tables_out = normalize_dsname(tables_out_raw) if tables_out_raw else None
+            raw_table_specs = [(" ".join(n for n, _ in var_clause), "")]
 
-        # TABLES requests are separated by whitespace, but whitespace is also
-        # allowed on either side of the two-way ``*`` operator (``a * b`` is
-        # the same request as ``a*b``).  Splitting the raw text on whitespace
-        # would turn the operator into a request of its own and eventually
-        # generate lookups such as _df[''].
-        requests = re.findall(
-            r"[A-Za-z_][A-Za-z0-9_]*(?:\s*\*\s*[A-Za-z_][A-Za-z0-9_]*)*",
-            table_part,
-        )
-        parsed_requests: list[tuple[str, ...]] = []
-        for request in requests:
-            variables = tuple(
-                part.strip().lower() for part in request.split("*") if part.strip()
+        # Each entry is (variables, options-dict).  The options dictionary is
+        # consumed by both the table formatter and the statistical reports.
+        parsed_requests = []
+        table_out_specs = []
+        for request_text, raw_options in raw_table_specs:
+            option_text = f" {raw_options} "
+            # Accept the equivalent PROC-level spellings as well as the usual
+            # TABLES option list.  The generic PROC parser retains bare flags
+            # and scalar values in ``options`` rather than discarding them.
+            for option_name in (
+                "missing", "noprint", "nocum", "norow", "nocol", "nlevels", "order",
+            ):
+                if option_name not in proc.options:
+                    continue
+                option_value = proc.options[option_name]
+                if option_value is True:
+                    option_text += f" {option_name} "
+                elif option_value is not None and option_value is not False:
+                    option_text += f" {option_name}={option_value} "
+
+            want_chisq = bool(re.search(r"(?i)\bchisq\b", option_text))
+            want_measures = bool(re.search(
+                r"(?i)\b(measures|relrisk|riskdiff)\b", option_text
+            ))
+            want_agree = bool(re.search(r"(?i)\bagree\b", option_text))
+            include_missing = bool(re.search(r"(?i)\bmissing\b", option_text))
+            noprint = bool(re.search(r"(?i)\bnoprint\b", option_text))
+            nocum = bool(re.search(r"(?i)\bnocum\b", option_text))
+            norow = bool(re.search(r"(?i)\bnorow\b", option_text))
+            nocol = bool(re.search(r"(?i)\bnocol\b", option_text))
+            nlevels = None
+            nlevels_match = re.search(r"(?i)\bnlevels\s*=\s*(\d+)", option_text)
+            if nlevels_match:
+                nlevels = int(nlevels_match.group(1))
+                if nlevels < 1:
+                    raise CodegenError("PROC FREQ NLEVELS= must be a positive integer")
+            order_match = re.search(
+                r"(?i)\border\s*=\s*([A-Za-z_][A-Za-z0-9_]*)", option_text
             )
-            if len(variables) > 2:
-                raise CodegenError(
-                    "PROC FREQ TABLES currently supports only one- or two-way "
-                    f"requests; got {request!r}"
+            order = order_match.group(1).lower() if order_match else "internal"
+            tables_out_match = re.search(
+                r"(?i)(?<![A-Za-z0-9_])out\s*=\s*([A-Za-z_][A-Za-z0-9_.]*)",
+                option_text,
+            )
+            tables_out_raw = tables_out_match.group(1) if tables_out_match else None
+            tables_out = normalize_dsname(tables_out_raw) if tables_out_raw else None
+            if tables_out and (tables_out_raw, tables_out) not in table_out_specs:
+                table_out_specs.append((tables_out_raw, tables_out))
+            options = {
+                "want_chisq": want_chisq,
+                "want_measures": want_measures,
+                "want_agree": want_agree,
+                "include_missing": include_missing,
+                "noprint": noprint,
+                "nocum": nocum,
+                "norow": norow,
+                "nocol": nocol,
+                "nlevels": nlevels,
+                "order": order,
+            }
+
+            # TABLES requests are separated by whitespace, but whitespace is
+            # also allowed on either side of ``*`` (``a * b`` is the same
+            # request as ``a*b``).
+            requests = re.findall(
+                r"[A-Za-z_][A-Za-z0-9_]*(?:\s*\*\s*[A-Za-z_][A-Za-z0-9_]*)*",
+                request_text,
+            )
+            for request in requests:
+                variables = tuple(
+                    part.strip().lower() for part in request.split("*") if part.strip()
                 )
-            if variables:
-                parsed_requests.append(variables)
+                if variables:
+                    parsed_requests.append((variables, options))
 
         by_clause = self._clause(proc, "by")
         by_vars = [n for n, _ in by_clause] if by_clause else []
@@ -2371,13 +2394,13 @@ class CodeGen:
 
         output_clause = self._clause(proc, "output")
         out = output_clause.get("out") if output_clause else None
-        if out or tables_out:
+        has_cell_output = bool(out or table_out_specs)
+        if has_cell_output:
             self.w("_freq_rows = []")
 
         # The procedure heading is printed once per PROC, while each BY group
-        # receives its own table/statistics block below.  This is the same
-        # separation SAS uses between the LOG heading and the LISTING tables.
-        if not noprint:
+        # receives its own table/statistics block below.
+        if any(not options["noprint"] for _variables, options in parsed_requests):
             self.w("_r.proc_freq_header()")
         self.w("for _freq_key, _freq_df in _freq_groups:")
         self.indent += 1
@@ -2392,11 +2415,19 @@ class CodeGen:
 
         if not parsed_requests:
             self.w("_r.log_listing_warning('PROC FREQ requires a TABLES or VAR statement')")
-        for variables in parsed_requests:
+        for variables, options in parsed_requests:
+            include_missing = options["include_missing"]
+            noprint = options["noprint"]
+            nocum = options["nocum"]
+            norow = options["norow"]
+            nocol = options["nocol"]
+            nlevels = options["nlevels"]
+            order = options["order"]
+            want_chisq = options["want_chisq"]
+            want_measures = options["want_measures"]
+            want_agree = options["want_agree"]
             # The runtime formatter returns long-form rows, including complete
-            # percentage/cumulative/total metadata for OUTPUT OUT=.  Keeping
-            # this call in generated code also means direct runtime users can
-            # reuse the same SAS-like listing.
+            # percentage/cumulative/total metadata for OUTPUT OUT=.
             self.w(
                 f"_freq_records = _r.proc_freq_table("
                 f"_freq_df, {list(variables)!r}, "
@@ -2404,7 +2435,7 @@ class CodeGen:
                 f"nocum={nocum!r}, norow={norow!r}, nocol={nocol!r}, "
                 f"order={order!r}, nlevels={nlevels!r})"
             )
-            if out or tables_out:
+            if has_cell_output:
                 if by_vars:
                     self.w(
                         "_freq_rows.extend([{**_freq_byvals, **r} "
@@ -2412,6 +2443,15 @@ class CodeGen:
                     )
                 else:
                     self.w("_freq_rows.extend(_freq_records)")
+            if len(variables) > 2 and (want_chisq or want_measures or want_agree):
+                option_name = (
+                    "CHISQ" if want_chisq else
+                    "MEASURES" if want_measures else "AGREE"
+                )
+                raise CodegenError(
+                    f"PROC FREQ {option_name} is supported only for one- or two-way "
+                    f"TABLES requests; got {'*'.join(variables)!r}"
+                )
             if not noprint:
                 if len(variables) == 2:
                     if want_chisq:
@@ -2435,11 +2475,11 @@ class CodeGen:
                         f"order={order!r}, nlevels={nlevels!r})"
                     )
         self.indent -= 1
-        if out or tables_out:
+        if has_cell_output:
             # Keep the output dataset's schema useful even when the filtered
             # input has no observations (SAS still creates the variables).
             output_columns = list(by_vars)
-            for variables in parsed_requests:
+            for variables, _options in parsed_requests:
                 output_columns.extend(variables)
                 output_columns.extend([
                     "count", "frequency", "percent",
@@ -2451,7 +2491,7 @@ class CodeGen:
             self.w(
                 f"if _freq_output.empty: _freq_output = pd.DataFrame(columns={output_columns!r})"
             )
-            if tables_out:
+            for tables_out_raw, tables_out in table_out_specs:
                 self._store_out(tables_out_raw, tables_out, "_freq_output")
             if out:
                 self._store_out(output_clause.get("out_raw"), out, "_freq_output")

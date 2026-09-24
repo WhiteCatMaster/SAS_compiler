@@ -139,9 +139,10 @@ bounds of a two-sided confidence interval for the mean; omitting `ALPHA=`
 keeps the default 95% level, while a finite numeric `ALPHA=` strictly between
 0 and 1 sets its significance level—for example, `ALPHA=0.10` produces a 90%
 confidence interval and changes no other statistic) — in place of the
-N/MEAN/STD/MIN/MAX default — plus `TYPES`/`WAYS` class-combination control), `FREQ` (one-way
-and two-way `TABLES` with SAS-style frequency, cumulative, row-percent,
-column-percent, and total tables; one- and two-way `TABLES ... / OUT=` and
+N/MEAN/STD/MIN/MAX default — plus `TYPES`/`WAYS` class-combination control), `FREQ` (one-,
+two-, and n-way `TABLES` statements, including multiple `TABLES` statements
+in one PROC step, with SAS-style frequency, cumulative, row-percent,
+column-percent, and total tables; one-, two-, and n-way `TABLES ... / OUT=` and
 `OUTPUT OUT=` datasets retain the same complete long-form statistics, and
 `MISSING`, `NOPRINT`,
 `NOCUM`, `NOROW`, `NOCOL`, `NLEVELS=`, and `ORDER=` table options are
