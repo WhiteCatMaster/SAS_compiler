@@ -23,7 +23,179 @@ import pandas as pd
 MISSING = float("nan")
 SAS_EPOCH = date(1960, 1, 1)
 
+# SAS has two related output streams: the LOG (step boundaries, NOTEs,
+# WARNINGs, and PUT output) and the LISTING (procedure tables and reports).
+# Generated programs historically exposed only the latter on stdout.  Keep a
+# small, dependency-free log channel alongside it so step diagnostics are
+# available without trying to reconstruct them from arbitrary PROC output.
+# The channel is deliberately global: runtime helpers are called by generated
+# code and by callers that execute those helpers directly.
+_LOG_STATE = {
+    "enabled": True,
+    # Library callers historically used stdout for the LISTING only.  Keep
+    # LOG opt-in for that API; the `sasc` CLI explicitly enables echoing so
+    # interactive command-line runs still look like SAS by default.
+    "echo": False,
+    "path": None,
+    "handle": None,
+    "step": 0,
+}
+
 MACRO_VARS: dict = {}
+
+
+def _log_emit(message, *, echo: bool | None = None, newline: bool = True):
+    """Write one LOG message to the configured stream/file.
+
+    ``sys.stdout`` is looked up at call time rather than stored.  That keeps
+    LOG messages compatible with pytest's capture and with the ODS stdout
+    broadcast used by ``ODS HTML/RTF/PDF`` destinations.  Step diagnostics
+    are kept out of an open ODS destination (SAS sends LOG and LISTING to
+    separate destinations); ``log_put`` opts back into echoing because PUT is
+    intentionally part of the captured listing/log text used by this compiler.
+    """
+    if not _LOG_STATE["enabled"]:
+        return
+    text = str(message)
+    if newline and not text.endswith("\n"):
+        text += "\n"
+    if echo is None:
+        should_echo = _LOG_STATE["echo"]
+        if should_echo:
+            # The ODS state objects are defined later in this module.  Use
+            # globals-by-name so this helper remains safe during import and
+            # direct calls made immediately after module initialization.
+            for state_name in ("_ODS_HTML_STATE", "_ODS_RTF_STATE", "_ODS_PDF_STATE"):
+                state = globals().get(state_name)
+                if state and state.get("active"):
+                    should_echo = False
+                    break
+    else:
+        should_echo = bool(echo)
+    if should_echo:
+        print(text, end="")
+    handle = _LOG_STATE["handle"]
+    if handle is not None:
+        handle.write(text)
+        handle.flush()
+
+
+def configure_log(path: str | None = None, *, echo: bool = True):
+    """Configure the execution LOG and return its path.
+
+    With a path, LOG messages are written to that file and, by default, still
+    echoed to stdout.  This is analogous to invoking SAS with a log destination
+    while keeping the compiler's interactive listing behavior useful.  Calling
+    this function again closes the previous handle first.
+    """
+    close_log()
+    _LOG_STATE["echo"] = bool(echo)
+    _LOG_STATE["path"] = str(path) if path is not None else None
+    if path is not None:
+        _LOG_STATE["handle"] = open(path, "w", encoding="utf-8")
+    return _LOG_STATE["path"]
+
+
+def close_log():
+    """Flush and close the optional LOG file and restore library defaults."""
+    handle = _LOG_STATE.get("handle")
+    _LOG_STATE["handle"] = None
+    _LOG_STATE["path"] = None
+    _LOG_STATE["echo"] = False
+    if handle is not None:
+        try:
+            handle.flush()
+            handle.close()
+        except (OSError, ValueError):
+            pass
+
+
+def set_log_enabled(enabled: bool):
+    """Enable/disable LOG messages without changing the configured file."""
+    _LOG_STATE["enabled"] = bool(enabled)
+
+
+def begin_program():
+    """Reset per-program step numbering while retaining CLI log settings."""
+    _LOG_STATE["step"] = 0
+
+
+def log_step_start(step_type: str, label: str):
+    """Emit a SAS-like numbered step header."""
+    _LOG_STATE["step"] += 1
+    kind = step_type.upper()
+    header = str(label).strip()
+    if not header.upper().startswith(kind + " "):
+        header = f"{kind} {header}"
+    _log_emit(f"{_LOG_STATE['step']}: {header};")
+
+
+def log_step_end(step_type: str, outputs=(), datasets: dict | None = None):
+    """Emit completion notes for a DATA/PROC step."""
+    kind = step_type.upper()
+    if kind == "DATA":
+        emitted = False
+        for name in outputs or ():
+            if str(name).lower() == "_null_":
+                continue
+            frame = (datasets or {}).get(name)
+            if frame is None:
+                continue
+            rows = len(frame)
+            variables = frame.shape[1]
+            plural = "s" if rows != 1 else ""
+            _log_emit(
+                f"NOTE: {rows} observation{plural} saved in WORK.{str(name).upper()}."
+            )
+            _log_emit(
+                f"NOTE: The DATA step has {rows} observations and "
+                f"{variables} variables."
+            )
+            emitted = True
+        if not emitted:
+            _log_emit("NOTE: The DATA step completed.")
+    else:
+        _log_emit(f"NOTE: The {kind} step completed.")
+
+
+def log_note(message: str):
+    _log_emit(f"NOTE: {message}")
+
+
+def log_warning(message: str):
+    text = str(message)
+    if not text.upper().startswith("WARNING"):
+        text = "WARNING: " + text
+    _log_emit(text)
+
+
+def log_error(message: str):
+    text = str(message)
+    if not text.upper().startswith("ERROR"):
+        text = "ERROR: " + text
+    _log_emit(text)
+
+
+def log_put(message):
+    """Write a DATA-step PUT line to the LOG/LISTING stream."""
+    _log_emit(message, echo=True)
+
+
+def run_step(function, step_type: str, label: str, outputs=(), datasets=None):
+    """Run a generated step while recording LOG start/end/error records."""
+    log_step_start(step_type, label)
+    try:
+        result = function()
+    except BaseException as exc:
+        log_error(f"{step_type.upper()} {label}: {exc}")
+        raise
+    log_step_end(step_type, outputs=outputs, datasets=datasets)
+    return result
+
+
+# Make an interrupted CLI process finish a requested log file just as the ODS
+# destinations do.  Normal callers close the handle explicitly.
+atexit.register(close_log)
 
 # CALL EXECUTE queue: strings of raw SAS source queued by DATA step CALL
 # EXECUTE(...) statements, drained (compiled + run) right after the
@@ -2326,6 +2498,371 @@ def t_crit(df, alpha=0.05):
     from scipy import stats as _stats
 
     return _stats.t.ppf(1 - alpha / 2, df) if df > 0 else float("nan")
+
+
+# ---------------- PROC FREQ tabular output ----------------
+# The first FREQ implementation in this compiler printed pandas' compact
+# ``Series``/``DataFrame`` reprs.  That representation is useful for a quick
+# smoke test, but it is not the listing produced by SAS: it hides zero cells,
+# cumulative counts, row/column percentages, and totals as soon as a table
+# gets a little larger.  Keep the tabular mechanics here rather than
+# spreading formatting details through code generation.  The helpers return
+# long-form rows for OUTPUT OUT= while printing a SAS-like listing when
+# requested.
+def _freq_is_missing(value) -> bool:
+    """Missing test that also understands pandas' scalar ``pd.NA``.
+
+    ``is_missing`` predates nullable pandas dtypes and intentionally focuses
+    on the scalar values used by the DATA-step runtime.  PROC FREQ can receive
+    a nullable/extension dtype from an imported dataset, so use pandas first
+    and fall back to the DATA-step rule for ordinary scalar objects.
+    """
+    try:
+        result = pd.isna(value)
+        if isinstance(result, (bool, np.bool_)):
+            return bool(result)
+    except (TypeError, ValueError):
+        pass
+    return is_missing(value)
+
+
+def _freq_is_numeric(series: pd.Series) -> bool:
+    """Whether a frequency variable should use SAS numeric ordering."""
+    if pd.api.types.is_numeric_dtype(series):
+        return True
+    values = [v for v in series.tolist() if not _freq_is_missing(v)]
+    if not values:
+        return False
+    try:
+        for value in values:
+            float(value)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _freq_sort_key(value, numeric: bool):
+    if _freq_is_missing(value):
+        return (1, 0.0, "")
+    if numeric:
+        try:
+            return (0, float(value), "")
+        except (TypeError, ValueError):
+            return (0, float("inf"), sas_text(value))
+    return (0, 0.0, sas_text(value))
+
+
+def _freq_value_key(value, numeric: bool):
+    """A hashable key that keeps numeric 1 and character ``"1"`` distinct."""
+    if _freq_is_missing(value):
+        return ("missing",)
+    if numeric:
+        try:
+            return ("number", float(value))
+        except (TypeError, ValueError):
+            return ("text", sas_text(value))
+    return ("text", sas_text(value))
+
+
+def _freq_output_value(value):
+    """Convert numpy scalars to ordinary Python values for an output frame."""
+    if _freq_is_missing(value):
+        return None
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
+def _freq_level_counts(series: pd.Series, include_missing: bool = False,
+                       order: str = "internal", nlevels: int | None = None):
+    """Return ordered ``(value, count)`` levels for one FREQ variable.
+
+    SAS orders levels by their internal value by default; DATA order is
+    accepted as a useful explicit option.  Missing values are omitted unless
+    MISSING= is requested.  NLEVELS= retains the first requested levels and
+    folds the remainder into an ``Other`` level so percentages still sum to
+    100 percent.
+    """
+    values = series.tolist()
+    numeric = _freq_is_numeric(series)
+    order_key = (order or "internal").lower()
+    if order_key not in ("internal", "data", "formatted", "format", "analysis"):
+        raise ValueError(
+            "PROC FREQ: ORDER must be INTERNAL, DATA, or FORMATTED"
+        )
+
+    groups: dict = {}
+    first: list = []
+    for value in values:
+        if not include_missing and _freq_is_missing(value):
+            continue
+        key = _freq_value_key(value, numeric)
+        if key not in groups:
+            groups[key] = {"value": value, "count": 0}
+            first.append(key)
+        groups[key]["count"] += 1
+
+    ordered_keys = (
+        first if order_key == "data"
+        else sorted(groups, key=lambda key: _freq_sort_key(groups[key]["value"], numeric))
+    )
+    levels = [(groups[key]["value"], groups[key]["count"]) for key in ordered_keys]
+
+    if nlevels is not None and nlevels > 0 and len(levels) > nlevels:
+        if nlevels == 1:
+            total = sum(count for _value, count in levels)
+            levels = [("Other", total)]
+        else:
+            kept = levels[:nlevels - 1]
+            remainder = sum(count for _value, count in levels[nlevels - 1:])
+            levels = kept + [("Other", remainder)]
+    return levels, numeric
+
+
+def _freq_text(value) -> str:
+    """Human-readable SAS listing value (missing is displayed as a dot)."""
+    if _freq_is_missing(value):
+        return "."
+    return sas_text(value)
+
+
+def _freq_print_grid(headers: list, rows: list):
+    """Print a compact, complete fixed-width table without pandas truncation."""
+    rendered = [[_freq_text(value) for value in row] for row in rows]
+    widths = [len(str(header)) for header in headers]
+    for row in rendered:
+        for i, value in enumerate(row):
+            if i < len(widths):
+                widths[i] = max(widths[i], len(value))
+    print("  ".join(str(header).ljust(widths[i]) for i, header in enumerate(headers)))
+    print("  ".join("-" * width for width in widths))
+    for row in rendered:
+        cells = []
+        for i, value in enumerate(row):
+            # Numeric columns look much more SAS-like right-aligned; labels
+            # remain left-aligned so level names are easy to scan.
+            cells.append(value.ljust(widths[i]) if i == 0 else value.rjust(widths[i]))
+        print("  ".join(cells))
+
+
+def proc_freq_header():
+    """Print the standard PROC FREQ procedure heading."""
+    print("The FREQ Procedure")
+    print()
+
+
+def proc_freq_table(df: pd.DataFrame, variables, *, include_missing: bool = False,
+                    noprint: bool = False, nocum: bool = False,
+                    norow: bool = False, nocol: bool = False,
+                    order: str = "internal", nlevels: int | None = None):
+    """Print a complete SAS-style one- or two-way FREQ table and return rows.
+
+    ``variables`` is either ``[var]`` or ``[row_var, column_var]``.  The
+    returned list is deliberately long-form: one record per displayed cell,
+    with the conventional ``count`` alias retained for compatibility with
+    earlier versions of this compiler and the more descriptive ``frequency``
+    column added alongside it.  One-way records also carry cumulative
+    frequency/percent; two-way records carry row and column percentages and
+    their denominators.
+
+    The default listing mirrors the useful parts of SAS PROC FREQ: every
+    observed level (or every Cartesian cell for a two-way table), zero cells,
+    row/column totals, and cumulative one-way values.  ``NOPRINT``, ``NOCUM``,
+    ``NOROW``, ``NOCOL``, ``MISSING``, ``ORDER=`` and ``NLEVELS=`` are accepted
+    by the code generator and handled here.  This is still a focused subset:
+    multi-way tables, sparse-table exact tests, expected-count cell markers,
+    and several SAS formatting/order refinements remain out of scope.
+    """
+    if isinstance(variables, str):
+        variables = [variables]
+    variables = [str(v).lower() for v in variables]
+    if len(variables) not in (1, 2):
+        raise ValueError("PROC FREQ supports one- or two-way TABLES requests")
+    missing_columns = [v for v in variables if v not in df.columns]
+    if missing_columns:
+        raise ValueError(
+            "PROC FREQ: variable(s) not found in DATA=: " + ", ".join(missing_columns)
+        )
+
+    if len(variables) == 1:
+        var = variables[0]
+        levels, _numeric = _freq_level_counts(
+            df[var], include_missing=include_missing, order=order, nlevels=nlevels
+        )
+        n = sum(count for _value, count in levels)
+        records = []
+        running = 0
+        for value, count in levels:
+            running += count
+            percent = 100.0 * count / n if n else 0.0
+            cumulative_percent = 100.0 * running / n if n else 0.0
+            record = {
+                var: _freq_output_value(value),
+                "count": int(count),
+                "frequency": int(count),
+                "percent": percent,
+                "cumulative_frequency": int(running),
+                "cumulative_percent": cumulative_percent,
+            }
+            records.append(record)
+
+        if not noprint:
+            print(f"Frequency table for {var}")
+            headers = ["", "Frequency", "Percent"]
+            if not nocum:
+                headers.extend(["Cumulative Frequency", "Cumulative Percent"])
+            rows = []
+            for value, count in levels:
+                row = [_freq_text(value), str(int(count)),
+                       f"{100.0 * count / n if n else 0.0:.2f}"]
+                if not nocum:
+                    running = sum(
+                        int(c) for _v, c in levels[:len(rows) + 1]
+                    )
+                    row.extend([
+                        str(running),
+                        f"{100.0 * running / n if n else 0.0:.2f}",
+                    ])
+                rows.append(row)
+            total_row = ["Total", str(n), f"{100.0 if n else 0.0:.2f}"]
+            if not nocum:
+                total_row.extend([str(n), f"{100.0 if n else 0.0:.2f}"])
+            rows.append(total_row)
+            _freq_print_grid(headers, rows)
+            print()
+        return records
+
+    row_var, col_var = variables
+    row_levels, row_numeric = _freq_level_counts(
+        df[row_var], include_missing=include_missing, order=order, nlevels=nlevels
+    )
+    col_levels, col_numeric = _freq_level_counts(
+        df[col_var], include_missing=include_missing, order=order, nlevels=nlevels
+    )
+    row_keys = [_freq_value_key(value, row_numeric) for value, _count in row_levels]
+    col_keys = [_freq_value_key(value, col_numeric) for value, _count in col_levels]
+    row_index = {key: i for i, key in enumerate(row_keys)}
+    col_index = {key: i for i, key in enumerate(col_keys)}
+    counts = [[0 for _ in col_levels] for _ in row_levels]
+    n = 0
+    for row_value, col_value in zip(df[row_var].tolist(), df[col_var].tolist()):
+        if (not include_missing and
+                (_freq_is_missing(row_value) or _freq_is_missing(col_value))):
+            continue
+        rkey = _freq_value_key(row_value, row_numeric)
+        ckey = _freq_value_key(col_value, col_numeric)
+        # NLEVELS= can collapse values into a synthetic Other level.  Map
+        # those collapsed values to their displayed level below; ordinary
+        # levels take the fast path.
+        if rkey in row_index:
+            ri = row_index[rkey]
+        else:
+            ri = row_index.get(("text", "Other"))
+            if ri is None:
+                continue
+        if ckey in col_index:
+            ci = col_index[ckey]
+        else:
+            ci = col_index.get(("text", "Other"))
+            if ci is None:
+                continue
+        counts[ri][ci] += 1
+        n += 1
+
+    row_totals = [sum(row) for row in counts]
+    col_totals = [sum(row[j] for row in counts) for j in range(len(col_levels))]
+    records = []
+    for ri, (row_value, _row_count) in enumerate(row_levels):
+        for ci, (col_value, _col_count) in enumerate(col_levels):
+            count = counts[ri][ci]
+            records.append({
+                row_var: _freq_output_value(row_value),
+                col_var: _freq_output_value(col_value),
+                "count": int(count),
+                "frequency": int(count),
+                "percent": 100.0 * count / n if n else 0.0,
+                "row_percent": 100.0 * count / row_totals[ri] if row_totals[ri] else 0.0,
+                "column_percent": 100.0 * count / col_totals[ci] if col_totals[ci] else 0.0,
+                "row_total": int(row_totals[ri]),
+                "column_total": int(col_totals[ci]),
+            })
+
+    if not noprint:
+        print(f"Table: {row_var}*{col_var}")
+        print()
+
+        def print_matrix(title: str, values, *, integer: bool = False,
+                         total_values=None, grand_total=None):
+            print(title)
+            headers = [""] + [_freq_text(value) for value, _count in col_levels] + ["Total"]
+            rows = []
+            for ri, (row_value, _count) in enumerate(row_levels):
+                row = [_freq_text(row_value)]
+                for value in values[ri]:
+                    row.append(
+                        str(int(round(value))) if integer
+                        else f"{float(value):.2f}"
+                    )
+                if integer:
+                    row.append(str(int(round(sum(values[ri])))))
+                else:
+                    row.append(f"{float(sum(values[ri])):.2f}")
+                rows.append(row)
+            total_row = ["Total"]
+            if total_values is None:
+                total_values = [
+                    sum(values[ri][ci] for ri in range(len(row_levels)))
+                    for ci in range(len(col_levels))
+                ]
+            for value in total_values:
+                total_row.append(
+                    str(int(round(value))) if integer else f"{float(value):.2f}"
+                )
+            if grand_total is None:
+                grand_total = sum(total_values)
+            total_row.append(
+                str(int(round(grand_total))) if integer else f"{float(grand_total):.2f}"
+            )
+            rows.append(total_row)
+            _freq_print_grid(headers, rows)
+            print()
+
+        print_matrix("Frequency", counts, integer=True, grand_total=n)
+        overall_percent = [
+            [100.0 * counts[ri][ci] / n if n else 0.0
+             for ci in range(len(col_levels))]
+            for ri in range(len(row_levels))
+        ]
+        percent_totals = [
+            100.0 * total / n if n else 0.0 for total in col_totals
+        ]
+        print_matrix(
+            "Percent", overall_percent,
+            total_values=percent_totals, grand_total=100.0 if n else 0.0,
+        )
+        if not norow:
+            row_percent = [
+                [100.0 * counts[ri][ci] / row_totals[ri] if row_totals[ri] else 0.0
+                 for ci in range(len(col_levels))]
+                for ri in range(len(row_levels))
+            ]
+            print_matrix(
+                "Row Percent", row_percent,
+                total_values=percent_totals, grand_total=100.0 if n else 0.0,
+            )
+        if not nocol:
+            col_percent = [
+                [100.0 * counts[ri][ci] / col_totals[ci] if col_totals[ci] else 0.0
+                 for ci in range(len(col_levels))]
+                for ri in range(len(row_levels))
+            ]
+            print_matrix(
+                "Column Percent", col_percent,
+                total_values=[100.0 if col_totals[ci] else 0.0
+                              for ci in range(len(col_levels))],
+                grand_total=100.0 if n else 0.0,
+            )
+    return records
 
 
 def proc_freq_chisq(df: pd.DataFrame, v1: str, v2: str):

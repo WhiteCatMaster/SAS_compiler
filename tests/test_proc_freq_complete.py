@@ -1,0 +1,88 @@
+from sas_compiler import compile_source
+
+
+def run_sas(source: str):
+    namespace = {}
+    exec(compile(compile_source(source), "<freq-complete>", "exec"), namespace)
+    return namespace["_DS"]
+
+
+def test_freq_oneway_prints_cumulative_and_total_columns(capsys):
+    source = """
+    data g;
+      input group $;
+      datalines;
+    A
+    A
+    B
+    C
+    ;
+    run;
+    proc freq data=g;
+      tables group;
+    run;
+    """
+    run_sas(source)
+    output = capsys.readouterr().out
+    assert "The FREQ Procedure" in output
+    assert "Frequency" in output
+    assert "Cumulative Frequency" in output
+    assert "Cumulative Percent" in output
+    assert "Total" in output
+
+
+def test_freq_twoway_includes_zero_cells_percentages_and_totals(capsys):
+    source = """
+    data cells;
+      input row $ col $;
+      datalines;
+    A X
+    A X
+    A Y
+    B X
+    ;
+    run;
+    proc freq data=cells;
+      tables row * col;
+      output out=listing;
+    run;
+    """
+    datasets = run_sas(source)
+    listing = datasets["listing"]
+    output = capsys.readouterr().out
+
+    assert "Row Percent" in output
+    assert "Column Percent" in output
+    assert "Total" in output
+    # The Cartesian product has four cells, including the unobserved B/Y cell.
+    assert len(listing) == 4
+    zero = listing[(listing["row"] == "B") & (listing["col"] == "Y")]
+    assert len(zero) == 1
+    assert int(zero.iloc[0]["count"]) == 0
+    assert "frequency" in listing.columns
+    assert "row_percent" in listing.columns
+    assert "column_percent" in listing.columns
+
+
+def test_freq_missing_option_includes_missing_level(capsys):
+    source = """
+    data g;
+      input group $;
+      datalines;
+    A
+    .
+    A
+    ;
+    run;
+    proc freq data=g;
+      tables group / missing;
+      output out=listing;
+    run;
+    """
+    datasets = run_sas(source)
+    listing = datasets["listing"]
+    output = capsys.readouterr().out
+    assert "Frequency table for group" in output
+    assert len(listing) == 2
+    assert int(listing["count"].sum()) == 3
+    assert listing["percent"].sum() == 100.0

@@ -250,27 +250,51 @@ class CodeGen:
             self.w("_LBL = {}")
             self.w("_TITLES = [''] * 10")
             self.w("_FOOTNOTES = [''] * 10")
+            # Reset the per-program LOG step counter.  Runtime log file
+            # configuration is intentionally retained because the CLI sets it
+            # before executing this generated module.
+            self.w("_r.begin_program()")
         self.w("")
-        fnames = []
+        runnable_steps = []
         for step in prog.steps:
             if isinstance(step, A.DataStep):
-                fnames.append(self.gen_data_step(step))
+                fname = self.gen_data_step(step)
+                names = [name for name, _opts, _db_info in step.outputs]
+                if names:
+                    label = "DATA " + " ".join(
+                        ("_NULL_" if name.lower() == "_null_" else f"WORK.{name.upper()}")
+                        for name in names
+                    )
+                else:
+                    label = "DATA"
+                runnable_steps.append((fname, "DATA", label, names))
             elif isinstance(step, A.ProcStep) and step.name.lower() == "fcmp":
                 # Function defs, not a runnable step: emitted directly at
                 # module level (not wrapped in a _step_N() to call later)
                 # so later DATA steps can call them by name.
                 self.gen_proc_fcmp(step)
             elif isinstance(step, A.ProcStep):
-                fnames.append(self.gen_proc_step(step))
+                fname = self.gen_proc_step(step)
+                proc_data = step.options.get("data")
+                label = f"PROC {step.name.upper()}"
+                if isinstance(proc_data, str):
+                    label += f" DATA={proc_data}"
+                runnable_steps.append((fname, "PROC", label, ()))
             elif isinstance(step, A.LibnameStmt):
-                fnames.append(self.gen_libname_step(step))
+                fname = self.gen_libname_step(step)
+                runnable_steps.append((fname, "LIBNAME", f"LIBNAME {step.libref}", ()))
             elif isinstance(step, A.TitleStmt):
-                fnames.append(self.gen_title_step(step))
+                fname = self.gen_title_step(step)
+                runnable_steps.append((fname, "TITLE", f"{step.kind.upper()}{step.number}", ()))
             elif isinstance(step, A.OdsStmt):
-                fnames.append(self.gen_ods_step(step))
+                fname = self.gen_ods_step(step)
+                runnable_steps.append((fname, "ODS", f"ODS {step.destination.upper()}", ()))
         self.w("")
-        for fn in fnames:
-            self.w(f"{fn}()")
+        for fname, step_type, label, outputs in runnable_steps:
+            self.w(
+                f"_r.run_step({fname}, {step_type!r}, {label!r}, "
+                f"{tuple(outputs)!r}, _DS)"
+            )
             # CALL EXECUTE queues raw SAS text to run after the current
             # step finishes and before the next one; drain it here.
             self.w("if _r._EXECUTE_QUEUE:")
@@ -731,6 +755,8 @@ class CodeGen:
     def _gen_file(self, s: A.FileStmt):
         if s.path.lower() in ("log", "print"):
             self.w("_put_target = None")
+            mode = "log" if s.path.lower() == "log" else "listing"
+            self.w(f"_put_mode = {mode!r}")
             return
         self.w(f"if {s.path!r} not in _file_handles:")
         self.indent += 1
@@ -738,6 +764,7 @@ class CodeGen:
         self.w(f"_file_handles[{s.path!r}] = open({s.path!r}, {mode!r})")
         self.indent -= 1
         self.w(f"_put_target = _file_handles[{s.path!r}]")
+        self.w("_put_mode = 'file'")
         self.w(f"_put_sep = {(s.dlm or ' ')!r}")
 
     def _gen_put(self, s: A.PutStmt):
@@ -753,6 +780,13 @@ class CodeGen:
             self.w(f"_put_target.write(_put_sep.join([{', '.join(parts)}]) + '\\n')")
         else:
             self.w("_put_target.write('\\n')")
+        self.indent -= 1
+        self.w("elif _put_mode == 'log':")
+        self.indent += 1
+        if parts:
+            self.w(f"_r.log_put(_put_sep.join([{', '.join(parts)}]))")
+        else:
+            self.w("_r.log_put('')")
         self.indent -= 1
         self.w("else:")
         self.indent += 1
@@ -944,6 +978,7 @@ class CodeGen:
         self.w("_lag = _r.new_lag_state()")
         self.w("_hashes = {}")
         self.w("_put_target = None")
+        self.w("_put_mode = 'log'")
         self.w("_put_sep = ' '")
         self.w("_file_handles = {}")
         self.w("pdv = {}")
@@ -1881,36 +1916,114 @@ class CodeGen:
             tables_raw = " ".join(n for n, _ in var_clause)
         table_part = tables_raw.split("/", 1)[0].strip() if tables_raw else ""
         table_opts = tables_raw.split("/", 1)[1] if tables_raw and "/" in tables_raw else ""
-        want_chisq = bool(re.search(r"(?i)\bchisq\b", table_opts))
-        want_measures = bool(re.search(r"(?i)\b(measures|relrisk|riskdiff)\b", table_opts))
-        want_agree = bool(re.search(r"(?i)\bagree\b", table_opts))
+        option_text = f" {table_opts} "
+        want_chisq = bool(re.search(r"(?i)\bchisq\b", option_text))
+        want_measures = bool(re.search(r"(?i)\b(measures|relrisk|riskdiff)\b", option_text))
+        want_agree = bool(re.search(r"(?i)\bagree\b", option_text))
+        include_missing = bool(re.search(r"(?i)\bmissing\b", option_text))
+        noprint = bool(re.search(r"(?i)\bnoprint\b", option_text))
+        nocum = bool(re.search(r"(?i)\bnocum\b", option_text))
+        norow = bool(re.search(r"(?i)\bnorow\b", option_text))
+        nocol = bool(re.search(r"(?i)\bnocol\b", option_text))
+        nlevels = None
+        nlevels_match = re.search(r"(?i)\bnlevels\s*=\s*(\d+)", option_text)
+        if nlevels_match:
+            nlevels = int(nlevels_match.group(1))
+            if nlevels < 1:
+                raise CodegenError("PROC FREQ NLEVELS= must be a positive integer")
+        order_match = re.search(r"(?i)\border\s*=\s*([A-Za-z_][A-Za-z0-9_]*)", option_text)
+        order = order_match.group(1).lower() if order_match else "internal"
+
+        # TABLES requests are separated by whitespace, but whitespace is also
+        # allowed on either side of the two-way ``*`` operator (``a * b`` is
+        # the same request as ``a*b``).  Splitting the raw text on whitespace
+        # would turn the operator into a request of its own and eventually
+        # generate lookups such as _df[''].
+        requests = re.findall(
+            r"[A-Za-z_][A-Za-z0-9_]*(?:\s*\*\s*[A-Za-z_][A-Za-z0-9_]*)*",
+            table_part,
+        )
+        parsed_requests: list[tuple[str, ...]] = []
+        for request in requests:
+            variables = tuple(
+                part.strip().lower() for part in request.split("*") if part.strip()
+            )
+            if len(variables) > 2:
+                raise CodegenError(
+                    "PROC FREQ TABLES currently supports only one- or two-way "
+                    f"requests; got {request!r}"
+                )
+            if variables:
+                parsed_requests.append(variables)
+
+        by_clause = self._clause(proc, "by")
+        by_vars = [n for n, _ in by_clause] if by_clause else []
+        self.w(f"_freq_byvars = {by_vars!r}")
+        if by_vars:
+            self.w("_freq_groups = _df.groupby(_freq_byvars, dropna=False, sort=False)")
+        else:
+            self.w("_freq_groups = [((), _df)]")
+
         output_clause = self._clause(proc, "output")
         out = output_clause.get("out") if output_clause else None
         if out:
             self.w("_freq_rows = []")
-        for req in table_part.split():
-            req = req.strip()
-            if not req:
-                continue
-            if "*" in req:
-                v1, v2 = [x.strip() for x in req.split("*", 1)]
-                self.w(f"print(pd.crosstab(_df[{v1!r}], _df[{v2!r}]))")
-                if want_chisq:
-                    self.w(f"_r.proc_freq_chisq(_df, {v1!r}, {v2!r})")
-                if want_measures:
-                    self.w(f"_r.proc_freq_measures(_df, {v1!r}, {v2!r})")
-                if want_agree:
-                    self.w(f"_r.proc_freq_agree(_df, {v1!r}, {v2!r})")
-                if out:
-                    self.w(f"_ct = pd.crosstab(_df[{v1!r}], _df[{v2!r}])")
-                    self.w(f"_freq_rows.extend({{'{v1}': i, '{v2}': c, 'count': int(n), 'percent': 100.0 * n / max(len(_df), 1)}} for (i, c), n in _ct.stack().items())")
-            else:
-                self.w(f"print(_df[{req!r}].value_counts(dropna=False))")
-                if want_chisq:
-                    self.w(f"_r.proc_freq_chisq_oneway(_df, {req!r})")
-                if out:
-                    self.w(f"_vc = _df[{req!r}].value_counts(dropna=False)")
-                    self.w(f"_freq_rows.extend({{'{req}': k, 'count': int(v), 'percent': 100.0 * v / max(len(_df), 1)}} for k, v in _vc.items())")
+
+        # The procedure heading is printed once per PROC, while each BY group
+        # receives its own table/statistics block below.  This is the same
+        # separation SAS uses between the LOG heading and the LISTING tables.
+        if not noprint:
+            self.w("_r.proc_freq_header()")
+        self.w("for _freq_key, _freq_df in _freq_groups:")
+        self.indent += 1
+        self.w("_freq_key = _freq_key if isinstance(_freq_key, tuple) else (_freq_key,)")
+        if by_vars:
+            self.w(
+                "_freq_label = ', '.join(f'{c}={_r.sas_str(v)}' "
+                "for c, v in zip(_freq_byvars, _freq_key))"
+            )
+            self.w("print(f'--- {_freq_label} ---')")
+            self.w("_freq_byvals = dict(zip(_freq_byvars, _freq_key))")
+
+        if not parsed_requests:
+            self.w("print('WARNING: PROC FREQ requires a TABLES or VAR statement')")
+        for variables in parsed_requests:
+            # The runtime formatter returns long-form rows, including complete
+            # percentage/cumulative/total metadata for OUTPUT OUT=.  Keeping
+            # this call in generated code also means direct runtime users can
+            # reuse the same SAS-like listing.
+            self.w(
+                f"_freq_records = _r.proc_freq_table("
+                f"_freq_df, {list(variables)!r}, "
+                f"include_missing={include_missing!r}, noprint={noprint!r}, "
+                f"nocum={nocum!r}, norow={norow!r}, nocol={nocol!r}, "
+                f"order={order!r}, nlevels={nlevels!r})"
+            )
+            if out:
+                if by_vars:
+                    self.w(
+                        "_freq_rows.extend([{**_freq_byvals, **r} "
+                        "for r in _freq_records])"
+                    )
+                else:
+                    self.w("_freq_rows.extend(_freq_records)")
+            if not noprint:
+                if len(variables) == 2:
+                    if want_chisq:
+                        self.w(
+                            f"_r.proc_freq_chisq(_freq_df, {variables[0]!r}, {variables[1]!r})"
+                        )
+                    if want_measures:
+                        self.w(
+                            f"_r.proc_freq_measures(_freq_df, {variables[0]!r}, {variables[1]!r})"
+                        )
+                    if want_agree:
+                        self.w(
+                            f"_r.proc_freq_agree(_freq_df, {variables[0]!r}, {variables[1]!r})"
+                        )
+                elif want_chisq:
+                    self.w(f"_r.proc_freq_chisq_oneway(_freq_df, {variables[0]!r})")
+        self.indent -= 1
         if out:
             self._store_out(output_clause.get("out_raw"), out, "pd.DataFrame(_freq_rows)")
 

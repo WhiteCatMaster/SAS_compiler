@@ -37,6 +37,7 @@ pip install -e .
 
 ```
 sasc program.sas --run                 # compile and execute immediately
+sasc program.sas --run --log run.log   # also save a SAS-style LOG file
 sasc program.sas -o program.py         # write the generated Python
 sasc program.sas --emit-macro          # show macro-expanded SAS (debugging)
 sasc program.sas --check               # parse only; report errors, generate/run nothing
@@ -44,6 +45,13 @@ sasc --version                         # print the installed version and exit
 ```
 
 Or from the repo without installing: `python -m sas_compiler.cli program.sas --run`.
+
+The command-line runner prints SAS-style step headers and `NOTE:` lines to
+its LOG stream (alongside the normal procedure LISTING).  Pass `--log PATH`
+to save the same LOG separately, or `--no-log` to suppress it.  Code that
+embeds the compiler can opt into the same behavior with
+`runtime.configure_log(path, echo=True)`; embedded execution leaves the
+historic stdout-as-LISTING behavior unchanged unless it configures the log.
 
 See `examples/*.sas` for programs covering macros, arrays, DO loops,
 BY-group processing, MERGE, dataset options, and PROC SQL.
@@ -119,8 +127,11 @@ MEDIAN VAR RANGE NMISS P1...P99 LCLM UCLM` (`LCLM`/`UCLM` are the lower/upper
 bounds of a 95% confidence interval for the mean, fixed at 95% — there is no
 `ALPHA=` option to change the confidence level) — in place of the
 N/MEAN/STD/MIN/MAX default — plus `TYPES`/`WAYS` class-combination control), `FREQ` (one-way
-and two-way `TABLES`, one- and two-way `OUTPUT OUT=`
-count/percent datasets, and a `CHISQ` table option on both one-way
+and two-way `TABLES` with SAS-style frequency, cumulative, row-percent,
+column-percent, and total tables; one- and two-way `OUTPUT OUT=` datasets
+retain the same complete long-form statistics, and `MISSING`, `NOPRINT`,
+`NOCUM`, `NOROW`, `NOCOL`, `NLEVELS=`, and `ORDER=` table options are
+supported where noted below; `CHISQ` table option on both one-way
 `TABLES` — a Pearson chi-square goodness-of-fit test against equal
 proportions across levels — and two-way `TABLES` — a Pearson chi-square
 test of independence report; `TESTP=` for narrowing the one-way expected

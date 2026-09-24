@@ -337,3 +337,58 @@ def test_freq_agree_non_square_warns(capsys):
     assert "WARNING" in out
     assert "Percent Agreement" not in out
     assert "Statistic                       Value" not in out
+
+
+def test_freq_two_way_allows_whitespace_around_star(capsys):
+    src = """
+    data one;
+      input sex $ country $;
+      datalines;
+    F AU
+    M AU
+    M US
+    ;
+    run;
+    proc freq data=one;
+      tables sex * country;
+    run;
+    """
+    run_sas(src)
+    out = capsys.readouterr().out
+    assert "AU" in out
+    assert "US" in out
+    assert "F" in out
+    assert "M" in out
+
+
+def test_freq_by_runs_a_separate_table_for_each_group(capsys):
+    src = """
+    data one;
+      input country $ sex $;
+      datalines;
+    AU F
+    AU M
+    AU F
+    US M
+    US M
+    ;
+    run;
+    proc sort data=one out=sorted;
+      by country;
+    run;
+    proc freq data=sorted;
+      tables sex;
+      by country;
+      output out=f;
+    run;
+    """
+    datasets = run_sas(src)
+    result = datasets["f"]
+    counts = {
+        (country, sex): int(count)
+        for country, sex, count in result[["country", "sex", "count"]].itertuples(index=False, name=None)
+    }
+    assert counts == {("AU", "F"): 2, ("AU", "M"): 1, ("US", "M"): 2}
+    out = capsys.readouterr().out
+    assert "--- country=AU ---" in out
+    assert "--- country=US ---" in out

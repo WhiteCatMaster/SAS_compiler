@@ -5,6 +5,7 @@ from . import __version__, compile_source
 from .macro import MacroProcessor, MacroError
 from .parser import parse, ParseError
 from .codegen import generate, CodegenError
+from . import runtime as _runtime
 
 
 def main(argv=None) -> int:
@@ -12,6 +13,18 @@ def main(argv=None) -> int:
     ap.add_argument("input", nargs="?", help="SAS source file")
     ap.add_argument("-o", "--output", help="write generated Python to this file")
     ap.add_argument("--run", action="store_true", help="execute the generated Python immediately")
+    ap.add_argument(
+        "--log",
+        "--log-file",
+        dest="log_file",
+        metavar="PATH",
+        help="write a SAS-style execution LOG to PATH (and echo it to stdout)",
+    )
+    ap.add_argument(
+        "--no-log",
+        action="store_true",
+        help="suppress the default SAS-style LOG messages on stdout",
+    )
     ap.add_argument("--emit-macro", action="store_true", help="print macro-expanded SAS and exit (no compile)")
     ap.add_argument("--check", action="store_true", help="parse only; report errors without generating/running code")
     ap.add_argument("--version", action="version", version=f"sasc {__version__}")
@@ -45,8 +58,15 @@ def main(argv=None) -> int:
         print(f"wrote {args.output}", file=sys.stderr)
 
     if args.run or not args.output:
-        g = {"__name__": "__main__", "__file__": args.input}
-        exec(compile(code, args.input, "exec"), g)
+        # LOG is separate from the generated LISTING/table output.  It is
+        # enabled by default so direct ``--run`` use has the same step/NOTE
+        # trail as SAS; --log additionally persists that trail to disk.
+        _runtime.configure_log(args.log_file, echo=not args.no_log)
+        try:
+            g = {"__name__": "__main__", "__file__": args.input}
+            exec(compile(code, args.input, "exec"), g)
+        finally:
+            _runtime.close_log()
 
     return 0
 
