@@ -978,6 +978,17 @@ class CodeGen:
                 declared_numeric.update(arrstmt.elements)
 
         has_explicit_output = any(isinstance(s, A.Output) for s in walk_stmts(ds.statements))
+        # Keep the compiler's existing per-dataset FORMAT/LABEL metadata
+        # alive across ordinary SET/MERGE/UPDATE copies.  PROC VAR relies on
+        # these maps to report attributes that were not overridden, and SAS
+        # users reasonably expect a plain DATA-step copy to retain them.
+        metadata_sources: list[str] = []
+        if set_stmt is not None:
+            metadata_sources.extend(name for name, _opts, _db in set_stmt.datasets)
+        if merge_stmt is not None:
+            metadata_sources.extend(name for name, _opts, _db in merge_stmt.datasets)
+        if update_stmt is not None:
+            metadata_sources.extend(name for name, _opts, _db in update_stmt.datasets)
         self.current_arrays = arrays
         self.hidden_vars = set()
         self.loop_stack = []
@@ -1129,12 +1140,32 @@ class CodeGen:
             if name != "_null_":
                 self.w(f"_DS[{name!r}] = _df")
                 last_name = name
-                if formats:
-                    ds_formats = {rename_map.get(k, k): v for k, v in formats.items()}
-                    self.w(f"_FMT[{name!r}] = {{k: v for k, v in {ds_formats!r}.items() if k in _df.columns}}")
-                if labels:
-                    ds_labels = {rename_map.get(k, k): v for k, v in labels.items()}
-                    self.w(f"_LBL[{name!r}] = {{k: v for k, v in {ds_labels!r}.items() if k in _df.columns}}")
+                if metadata_sources or formats or labels:
+                    self.w("_var_fmt_meta = {}")
+                    self.w("_var_lbl_meta = {}")
+                    for source_name in metadata_sources:
+                        self.w(f"if {source_name!r} in _FMT:")
+                        self.indent += 1
+                        self.w(
+                            f"_var_fmt_meta.update({{{rename_map!r}.get(k, k): v for k, v in _FMT[{source_name!r}].items() if {rename_map!r}.get(k, k) in _df.columns}})"
+                        )
+                        self.indent -= 1
+                        self.w(f"if {source_name!r} in _LBL:")
+                        self.indent += 1
+                        self.w(
+                            f"_var_lbl_meta.update({{{rename_map!r}.get(k, k): v for k, v in _LBL[{source_name!r}].items() if {rename_map!r}.get(k, k) in _df.columns}})"
+                        )
+                        self.indent -= 1
+                    if formats:
+                        ds_formats = {rename_map.get(k, k): v for k, v in formats.items()}
+                        self.w(f"_var_fmt_meta.update({ds_formats!r})")
+                    if labels:
+                        ds_labels = {rename_map.get(k, k): v for k, v in labels.items()}
+                        self.w(f"_var_lbl_meta.update({ds_labels!r})")
+                    self.w("_var_fmt_meta = {k: v for k, v in _var_fmt_meta.items() if k in _df.columns}")
+                    self.w("_var_lbl_meta = {k: v for k, v in _var_lbl_meta.items() if k in _df.columns}")
+                    self.w(f"if _var_fmt_meta: _FMT[{name!r}] = _var_fmt_meta")
+                    self.w(f"if _var_lbl_meta: _LBL[{name!r}] = _var_lbl_meta")
                 if db_info:
                     libref, table = db_info
                     self.w(f"_r.db_write_table({libref!r}, {table!r}, _df)")
@@ -1343,6 +1374,8 @@ class CodeGen:
             self._gen_proc_print(proc)
         elif name == "contents":
             self._gen_proc_contents(proc)
+        elif name == "var":
+            self._gen_proc_var(proc)
         elif name == "sort":
             self._gen_proc_sort(proc)
         elif name in ("means", "summary"):
@@ -1749,6 +1782,235 @@ class CodeGen:
         self.indent += 1
         self.w("print(f'  {_i}  {_c} ({_df[_c].dtype})')")
         self.indent -= 1
+
+    def _gen_proc_var(self, proc: A.ProcStep):
+        """Generate the focused, read-only PROC VAR metadata report.
+
+        The current runtime has durable per-dataset format and label maps
+        (``_FMT``/``_LBL``), so LABEL and FORMAT statements are meaningful
+        here.  It does not retain SAS variable lengths or informats after a
+        DATA step; those statements are recognized and rejected explicitly
+        instead of being allowed to look as though they changed descriptor
+        metadata.  Character lengths in the report are therefore an honest
+        observed-width estimate, and numeric columns use SAS's conventional
+        8-byte representation.
+        """
+        allowed_options = {
+            "data", "out", "noprint", "_data_options", "_extra",
+            "_duplicate_options",
+        }
+        unknown_options = [key for key in proc.options if key not in allowed_options]
+        if unknown_options:
+            key = unknown_options[0]
+            value = proc.options[key]
+            detail = ""
+            if key == "_extra":
+                detail = " (unexpected PROC option token)"
+            elif key == "_data_options":
+                detail = " (DATA= dataset options are not supported)"
+            rendered = "" if value is True else f"={value!r}"
+            raise CodegenError(
+                f"PROC VAR does not support option {key.upper()}{detail}{rendered}; "
+                "supported options are DATA=, OUT=, and NOPRINT"
+            )
+        if proc.options.get("_extra"):
+            raise CodegenError(
+                "PROC VAR received unsupported or malformed PROC option token(s): "
+                f"{proc.options['_extra']!r}"
+            )
+        if proc.options.get("_duplicate_options"):
+            duplicates = ", ".join(
+                sorted({str(key).upper() for key in proc.options["_duplicate_options"]})
+            )
+            raise CodegenError(
+                f"PROC VAR option(s) may be specified only once: {duplicates}"
+            )
+        if proc.options.get("_data_options"):
+            raise CodegenError(
+                "PROC VAR supports only a plain DATA= member; DATA= dataset "
+                f"options are not supported ({proc.options['_data_options']!r})"
+            )
+
+        data_raw = proc.options.get("data")
+        if not isinstance(data_raw, str) or not data_raw.strip():
+            raise CodegenError("PROC VAR requires DATA=<dataset>")
+        data_raw = data_raw.strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?", data_raw):
+            raise CodegenError(
+                f"PROC VAR DATA= has invalid dataset name {data_raw!r}"
+            )
+        dsname = normalize_dsname(data_raw)
+
+        noprint = proc.options.get("noprint", False)
+        if not isinstance(noprint, bool):
+            raise CodegenError("PROC VAR NOPRINT is a flag and does not take a value")
+
+        output_clauses = [payload for kind, payload in proc.clauses if kind == "output"]
+        if len(output_clauses) > 1:
+            raise CodegenError(
+                "PROC VAR supports at most one OUTPUT statement"
+            )
+        proc_out_raw = proc.options.get("out")
+        if proc_out_raw is not None and not isinstance(proc_out_raw, str):
+            raise CodegenError("PROC VAR OUT= requires a dataset name")
+        if isinstance(proc_out_raw, str):
+            proc_out_raw = proc_out_raw.strip()
+            if not proc_out_raw:
+                raise CodegenError("PROC VAR OUT= requires a dataset name")
+            if not re.fullmatch(
+                r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?",
+                proc_out_raw,
+            ):
+                raise CodegenError(
+                    f"PROC VAR OUT= has invalid dataset name {proc_out_raw!r}"
+                )
+            if normalize_dsname(proc_out_raw) == "_null_":
+                raise CodegenError("PROC VAR OUT= cannot target _NULL_")
+
+        # Validate the complete statement surface before resolving the input
+        # frame.  In particular, an unknown statement must never be reduced to
+        # a generic raw clause and silently ignored.
+        for kind, payload in proc.clauses:
+            if kind == "unsupported":
+                detail = ""
+                if isinstance(payload, dict):
+                    detail = str(payload.get("raw", "")).strip()
+                    name = str(payload.get("name", "unknown")).upper()
+                else:
+                    name = str(kind).upper()
+                    detail = str(payload)
+                suffix = f" ({detail})" if detail else ""
+                raise CodegenError(
+                    f"PROC VAR statement {name} is not supported{suffix}; supported "
+                    "statements are LABEL, FORMAT, and OUTPUT"
+                )
+            if kind not in {"length", "label", "format", "informat", "output"}:
+                raise CodegenError(
+                    f"PROC VAR statement {kind.upper()} is not supported; supported "
+                    "statements are LABEL, FORMAT, and OUTPUT"
+                )
+
+        def collect_metadata(statement: str) -> list:
+            entries: list = []
+            for kind, payload in proc.clauses:
+                if kind != statement:
+                    continue
+                if not isinstance(payload, list):
+                    raise CodegenError(
+                        f"PROC VAR {statement.upper()} has an invalid AST payload"
+                    )
+                entries.extend(payload)
+            seen: set[str] = set()
+            for entry in entries:
+                if not isinstance(entry, (tuple, list)) or not entry:
+                    raise CodegenError(
+                        f"PROC VAR {statement.upper()} contains a malformed metadata entry"
+                    )
+                name = str(entry[0]).lower()
+                if not re.fullmatch(r"[a-z_][a-z0-9_]*", name):
+                    raise CodegenError(
+                        f"PROC VAR {statement.upper()} has invalid variable name {entry[0]!r}"
+                    )
+                if name in seen:
+                    raise CodegenError(
+                        f"PROC VAR {statement.upper()} contains duplicate variable name {name!r}"
+                    )
+                seen.add(name)
+            return entries
+
+        # Check duplicate names in the parsed-but-unsupported metadata forms
+        # too.  This keeps the focused duplicate-name diagnostic useful even
+        # when a caller also supplied an unsupported statement.
+        for metadata_kind in ("length", "informat"):
+            seen_metadata: set[str] = set()
+            for kind, payload in proc.clauses:
+                if kind != metadata_kind:
+                    continue
+                if not isinstance(payload, list):
+                    raise CodegenError(
+                        f"PROC VAR {metadata_kind.upper()} has an invalid AST payload"
+                    )
+                for entry in payload:
+                    if not isinstance(entry, (tuple, list)) or not entry:
+                        raise CodegenError(
+                            f"PROC VAR {metadata_kind.upper()} contains a malformed metadata entry"
+                        )
+                    name = str(entry[0]).lower()
+                    if name in seen_metadata:
+                        raise CodegenError(
+                            f"PROC VAR {metadata_kind.upper()} contains duplicate variable name {name!r}"
+                        )
+                    seen_metadata.add(name)
+
+        # LENGTH and INFORMAT are parsed so their unsupported nature is
+        # explicit at code-generation time; do not silently treat them as
+        # DATA-step declarations or report fabricated metadata.
+        for kind, _payload in proc.clauses:
+            if kind == "length":
+                raise CodegenError(
+                    "PROC VAR LENGTH statements are not supported: this runtime "
+                    "does not retain SAS variable lengths after a DATA step; "
+                    "reported LENGTH values are derived from the stored pandas data"
+                )
+            if kind == "informat":
+                raise CodegenError(
+                    "PROC VAR INFORMAT statements are not supported: this runtime "
+                    "does not retain SAS informats as dataset metadata; only "
+                    "existing FORMAT metadata is available"
+                )
+
+        label_entries = collect_metadata("label")
+        format_entries = collect_metadata("format")
+        labels = {
+            str(name).lower(): str(value)
+            for name, value in label_entries
+        }
+        formats = {
+            str(name).lower(): str(fmt)
+            for name, fmt in format_entries
+        }
+
+        out_raw = proc_out_raw
+        if output_clauses:
+            output = output_clauses[0]
+            if not isinstance(output, dict):
+                raise CodegenError("PROC VAR OUTPUT has an invalid AST payload")
+            if output.get("unsupported"):
+                tokens = ", ".join(str(item) for item in output["unsupported"])
+                raise CodegenError(
+                    f"PROC VAR OUTPUT supports only OUT=; unsupported token(s): {tokens}"
+                )
+            if output.get("duplicate_out"):
+                raise CodegenError("PROC VAR OUTPUT OUT= may be specified only once")
+            if out_raw is not None:
+                raise CodegenError(
+                    "PROC VAR OUT= may be specified either on the PROC statement "
+                    "or in OUTPUT, not both"
+                )
+            out_raw = output.get("out_raw")
+            if not isinstance(out_raw, str) or not out_raw.strip():
+                raise CodegenError("PROC VAR OUTPUT requires OUT=<dataset>")
+            out_raw = out_raw.strip()
+            if not re.fullmatch(
+                r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?",
+                out_raw,
+            ):
+                raise CodegenError(
+                    f"PROC VAR OUTPUT OUT= has invalid dataset name {out_raw!r}"
+                )
+            if normalize_dsname(out_raw) == "_null_":
+                raise CodegenError("PROC VAR OUTPUT OUT= cannot target _NULL_")
+
+        source_expr = self._proc_src(proc, dsname)
+        self.w(
+            f"_var_meta = _r.proc_var_metadata({source_expr}, "
+            f"formats=dict(_FMT.get({dsname!r}, {{}}), **{formats!r}), "
+            f"labels=dict(_LBL.get({dsname!r}, {{}}), **{labels!r}), "
+            f"format_overrides={formats!r}, label_overrides={labels!r}, "
+            f"dataset_name={dsname!r}, noprint={noprint!r})"
+        )
+        if out_raw is not None:
+            self._store_out(out_raw, normalize_dsname(out_raw), "_var_meta")
 
     def _gen_proc_print(self, proc: A.ProcStep):
         dsname = self._resolve_ds(proc)
