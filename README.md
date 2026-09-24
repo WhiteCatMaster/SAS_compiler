@@ -782,14 +782,16 @@ print styling) — the coefficient for each component is computed as
 `numpy.corrcoef` between that component's VAR-side and WITH-side canonical
 variate scores (`CCA` doesn't expose canonical correlations directly).
 `OUTPUT OUT=`/`OUT=` (same dual-form handling as `PRINCOMP`) gets the
-fit-subset rows augmented with 1-based `Can1..CanN` VAR-side canonical
-variate score columns — a documented naming choice of ours, not an attempt
-to reproduce real SAS CANCORR's own `OUT=` column names. Scope cuts: no
-significance testing (no Wilks' Lambda / approximate F tests — only the
-canonical correlation coefficients themselves are printed), and WITH-side
-scores are not included in `OUT=` (real SAS's `OUT=` has both sides; only
-the VAR side is implemented here)), `MDS` (multidimensional scaling via
-scikit-learn's `manifold.MDS` — `VAR var1 var2 ...;` names at least 2
+fit-subset rows augmented with 1-based `Can1..CanN` VAR-side and
+`With1..WithN` WITH-side canonical variate score columns — a documented
+naming choice of ours, not an attempt to reproduce real SAS CANCORR's own
+`OUT=` column names. Both score sets come from the same CCA fit, so
+corresponding variates stay paired; canonical variate signs are inherently
+arbitrary and are left as returned by the fit. Scope cuts: no significance
+testing (no Wilks' Lambda / approximate F tests — only the canonical
+correlation coefficients themselves are printed)), `MDS` (multidimensional
+scaling via scikit-learn's `manifold.MDS` — `VAR var1 var2 ...;` names at
+least 2
 numeric columns (required) treated as raw coordinate data, from which
 `sklearn.manifold.MDS`'s own default `metric='euclidean'` behavior derives
 pairwise Euclidean dissimilarities internally — a deliberate scope cut
