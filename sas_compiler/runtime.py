@@ -3285,6 +3285,172 @@ def proc_varcomp_fit(df: pd.DataFrame, y: str, group_var: str):
     return None
 
 
+# ---------------- PROC CATALOG (current WORK dataset namespace) ----------------
+def _proc_catalog_validate_catalog(catalog: str) -> str:
+    """Validate the intentionally small catalog namespace used by CATALOG.
+
+    The compiler has a single in-memory WORK dictionary and no persistent
+    SAS catalog files.  ``work.formats`` is therefore accepted as a spelling
+    of that namespace (and ``work`` as a convenience), while every other
+    library/catalog is rejected rather than being mistaken for WORK.
+    """
+    if not isinstance(catalog, str):
+        raise RuntimeError("PROC CATALOG CATALOG= requires a catalog name")
+    value = catalog.lower()
+    parts = value.split(".")
+    valid_catalog = parts in (["work"], ["work", "formats"])
+    if not valid_catalog or any(
+        not re.fullmatch(r"[a-z_][a-z0-9_]*", part or "") for part in parts
+    ):
+        raise RuntimeError(
+            "PROC CATALOG supports only the current WORK catalog (WORK or WORK.FORMATS) "
+            f"in this compiler; CATALOG={catalog!r} is not supported"
+        )
+    return value
+
+
+def _proc_catalog_entry_name(name: str) -> str:
+    """Return the normalized WORK dataset name for a CATALOG entry."""
+    if not isinstance(name, str) or not name:
+        raise RuntimeError("PROC CATALOG entry names must be non-empty identifiers")
+    parts = name.lower().split(".")
+    if len(parts) == 1 and re.fullmatch(r"[a-z_][a-z0-9_]*", parts[0]):
+        return parts[0]
+    if (
+        len(parts) == 2
+        and parts[0] == "work"
+        and re.fullmatch(r"[a-z_][a-z0-9_]*", parts[1])
+    ):
+        return parts[1]
+    raise RuntimeError(
+        "PROC CATALOG only supports entries in the current WORK library; "
+        f"got {name!r}"
+    )
+
+
+def _proc_catalog_missing(action: str, names: list[str], DS: dict):
+    missing = [name for name in names if name not in DS]
+    if missing:
+        shown = ", ".join(repr(name) for name in missing)
+        raise RuntimeError(
+            f"PROC CATALOG {action}: catalog entry {shown} was not found in WORK"
+        )
+
+
+def proc_catalog_contents(DS: dict, catalog: str = "work.formats") -> pd.DataFrame:
+    """List the current WORK datasets represented as CATALOG entries.
+
+    Real SAS catalogs contain entries such as FORMAT, MACRO, and MODULE
+    objects.  This compiler deliberately models only its live WORK datasets
+    as ``DATASET`` entries, so the result is a small deterministic listing
+    rather than a claim of full SAS catalog compatibility.  The returned
+    frame is suitable for CONTENTS OUT= and contains ``name``, ``type``, and
+    ``nobs`` columns.
+    """
+    catalog = _proc_catalog_validate_catalog(catalog)
+    label = ".".join(part.upper() for part in catalog.split("."))
+    print(f"Contents of Catalog {label}")
+    print(f"{'#':<4}{'Name':<24}{'Type':<12}{'NOBS':>12}")
+    print("-" * 52)
+    rows = []
+    for i, name in enumerate(sorted(DS, key=lambda value: str(value).casefold()), start=1):
+        try:
+            nobs = int(len(DS[name]))
+        except TypeError as exc:
+            raise RuntimeError(
+                f"PROC CATALOG CONTENTS could not determine observation count for {name!r}"
+            ) from exc
+        rows.append({"name": name, "type": "DATASET", "nobs": nobs})
+        print(f"{i:<4}{name:<24}{'DATASET':<12}{nobs:>12}")
+    if not rows:
+        print("(catalog is empty)")
+    return pd.DataFrame(rows, columns=["name", "type", "nobs"])
+
+
+def proc_catalog_delete(
+    DS: dict,
+    FMT: dict | None,
+    LBL: dict | None,
+    names: list[str],
+    catalog: str = "work.formats",
+) -> list[str]:
+    """Delete named entries from the live WORK catalog namespace.
+
+    Validation is completed for the whole statement before the first
+    mutation, so a missing name cannot leave a partially applied DELETE.
+    Per-dataset format and label maps move with the dataset in CHANGE and are
+    removed with it here.
+    """
+    _proc_catalog_validate_catalog(catalog)
+    normalized = [_proc_catalog_entry_name(name) for name in names]
+    if not normalized:
+        raise RuntimeError("PROC CATALOG DELETE requires at least one entry name")
+    if len(set(normalized)) != len(normalized):
+        raise RuntimeError("PROC CATALOG DELETE does not accept duplicate entry names")
+    _proc_catalog_missing("DELETE", normalized, DS)
+
+    for name in normalized:
+        DS.pop(name, None)
+        if FMT is not None:
+            FMT.pop(name, None)
+        if LBL is not None:
+            LBL.pop(name, None)
+    return normalized
+
+
+def proc_catalog_change(
+    DS: dict,
+    FMT: dict | None,
+    LBL: dict | None,
+    changes: list[tuple[str, str]],
+    catalog: str = "work.formats",
+) -> list[tuple[str, str]]:
+    """Rename entries in the live WORK catalog namespace atomically."""
+    _proc_catalog_validate_catalog(catalog)
+    pairs = [
+        (_proc_catalog_entry_name(old), _proc_catalog_entry_name(new))
+        for old, new in changes
+    ]
+    if not pairs:
+        raise RuntimeError("PROC CATALOG CHANGE/RENAME requires an old=new entry pair")
+    if any(old == new for old, new in pairs):
+        raise RuntimeError("PROC CATALOG CHANGE/RENAME source and target must differ")
+    sources = [old for old, _ in pairs]
+    targets = [new for _, new in pairs]
+    if len(set(sources)) != len(sources) or len(set(targets)) != len(targets):
+        raise RuntimeError("PROC CATALOG CHANGE/RENAME does not accept duplicate names")
+    _proc_catalog_missing("CHANGE/RENAME", sources, DS)
+
+    source_set = set(sources)
+    collisions = [new for new in targets if new in DS and new not in source_set]
+    if collisions:
+        shown = ", ".join(repr(name) for name in collisions)
+        raise RuntimeError(
+            f"PROC CATALOG CHANGE/RENAME target entry {shown} already exists in WORK"
+        )
+    chained = [new for new in targets if new in source_set]
+    if chained:
+        shown = ", ".join(repr(name) for name in chained)
+        raise RuntimeError(
+            "PROC CATALOG CHANGE/RENAME does not support chained/overlapping targets: "
+            + shown
+        )
+
+    for old, new in pairs:
+        DS[new] = DS.pop(old)
+        if FMT is not None:
+            if old in FMT:
+                FMT[new] = FMT.pop(old)
+            else:
+                FMT.pop(new, None)
+        if LBL is not None:
+            if old in LBL:
+                LBL[new] = LBL.pop(old)
+            else:
+                LBL.pop(new, None)
+    return pairs
+
+
 # ---------------- LIBNAME / real database integration ----------------
 DB_LIBS: dict = {}
 

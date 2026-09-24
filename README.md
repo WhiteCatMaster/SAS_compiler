@@ -110,7 +110,9 @@ numeric, date, `LAG`, `DIF`, `IFN`/`IFC`, `COALESCE`,
 **PROC steps:** `PRINT` (with an `Obs` column (or `ID` values) and
 `FORMAT`-aware display,
 plus `VAR`, `WHERE`, `OBS=`/`FIRSTOBS=`, `NOOBS`, and a `SUM` totals row),
-`CONTENTS` (NOBS plus variable names/types), `SORT` (`BY`, `OUT=`,
+`CONTENTS` (NOBS plus variable names/types), `CATALOG` (listing the
+current WORK datasets with `CONTENTS`/`CONTENTS OUT=`, plus safe `DELETE` and
+`CHANGE`/`RENAME` operations on those datasets), `SORT` (`BY`, `OUT=`,
 `NODUPKEY`, `NODUP`/`NODUPRECS`, `DUPOUT=`), `MEANS`/`SUMMARY` (`CLASS`, `VAR`,
 `OUTPUT OUT=`, explicit stat keywords — `N MEAN STD MIN MAX SUM
 MEDIAN VAR RANGE NMISS P1...P99 LCLM UCLM` (`LCLM`/`UCLM` are the lower/upper
@@ -1545,7 +1547,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   previous one first rather than erroring or interleaving (HTML, RTF
   and PDF are independent destinations and can all be open at the same
   time).
-- PROC steps beyond `PRINT`/`CONTENTS`/`SORT`/`MEANS`/`SUMMARY`/`FREQ`/`APPEND`/
+- PROC steps beyond `PRINT`/`CONTENTS`/`CATALOG`/`SORT`/`MEANS`/`SUMMARY`/`FREQ`/`APPEND`/
   `FORMAT`/`TRANSPOSE`/`IMPORT`/`EXPORT`/`DATASETS`/`UNIVARIATE`/`RANK`/
   `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`SURVEYLOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/
   `ANOVA`/`NPAR1WAY`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
@@ -1557,6 +1559,18 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `VARCOMP`/`HPNEURAL`/`CUSUM`/`HPBIN`/`FACTEX`/`ANOM`/`MI`/`PLAN` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
+- **PROC CATALOG** is intentionally scoped to the compiler's live WORK
+  dataset registry: `CATALOG=WORK`/`WORK.FORMATS` (and the `CAT=`/`C=`
+  aliases) lists entries with `CONTENTS`; the PROC-level (and
+  `DELETE`/`CHANGE`) `ENTRYTYPE=`/`ET=` option accepts only `DATASET`.
+  It can write that listing with `CONTENTS OUT=` and supports `DELETE` and
+  `CHANGE` (with `RENAME` as a spelling alias) for current WORK datasets,
+  including their per-dataset format and label metadata. Missing names and
+  rename collisions fail clearly. This is not a persistent SAS catalog
+  implementation: catalogs other than WORK, non-dataset entries such as
+  formats/macros/modules,
+  `COPY`/`EXCHANGE`/`MODIFY`/`SELECT`/`SAVE`, `KILL`/`FORCE`, and
+  `CONTENTS FILE=` are rejected explicitly rather than ignored.
 - **PROC COMPARE** supports `BY` (a separate report per BY-group),
   `CRITERION=` (a numeric fuzzy-equality tolerance), and `TRANSFORM`
   (applies `LOG`/`SQRT`/`EXP`/`ABS` to named variables in both BASE and

@@ -1311,6 +1311,8 @@ class CodeGen:
             self._gen_proc_export(proc)
         elif name == "datasets":
             self._gen_proc_datasets(proc)
+        elif name == "catalog":
+            self._gen_proc_catalog(proc)
         elif name == "univariate":
             self._gen_proc_univariate(proc)
         elif name == "rank":
@@ -1983,6 +1985,210 @@ class CodeGen:
             raise CodegenError(f"PROC EXPORT: DBMS={dbms.upper()} is not supported (use CSV)")
         sep = "\t" if dbms == "tab" else ","
         self.w(f"({self._proc_src(proc, dsname)}).to_csv({outfile!r}, sep={sep!r}, index=False)")
+
+    def _gen_proc_catalog(self, proc: A.ProcStep):
+        """Generate a deliberately narrow PROC CATALOG implementation.
+
+        The compiler has no persistent SAS catalog object model.  This
+        implementation therefore treats the current in-memory WORK library
+        as the catalog namespace: CONTENTS lists those datasets, DELETE
+        removes them (and their per-dataset format/label metadata), and
+        CHANGE/RENAME moves them.  Validation is done here, before Python is
+        emitted, so unsupported catalog objects and options cannot be
+        silently treated as no-ops.
+        """
+        catalog = self._catalog_option(proc)
+        if not proc.clauses:
+            raise CodegenError(
+                "PROC CATALOG requires at least one CONTENTS, DELETE, or "
+                "CHANGE/RENAME action"
+            )
+
+        for clause_name, payload in proc.clauses:
+            if not isinstance(payload, A.CatalogAction):
+                raise CodegenError(
+                    f"PROC CATALOG {clause_name.upper()} clause has invalid AST payload"
+                )
+            action_kind = payload.kind
+            action_options = payload.options
+            entries = payload.entries
+            changes = payload.changes
+
+            if action_kind in ("change", "rename"):
+                self._validate_catalog_action_options(action_options, "CHANGE/RENAME")
+                if not changes:
+                    raise CodegenError("PROC CATALOG CHANGE/RENAME requires an old=new entry pair")
+                pairs = []
+                for pair in changes:
+                    if not isinstance(pair, (tuple, list)) or len(pair) < 2:
+                        raise CodegenError(
+                            "PROC CATALOG CHANGE/RENAME AST entries must contain "
+                            "old and new names"
+                        )
+                    old_raw, new_raw = (
+                        (pair[2], pair[3]) if len(pair) >= 4 else (pair[0], pair[1])
+                    )
+                    old = self._catalog_entry_name(old_raw, "CHANGE/RENAME source")
+                    new = self._catalog_entry_name(new_raw, "CHANGE/RENAME target")
+                    if old == new:
+                        raise CodegenError(
+                            f"PROC CATALOG CHANGE/RENAME source and target are both {old_raw!r}"
+                        )
+                    pairs.append((old, new))
+                self.w(
+                    f"_r.proc_catalog_change(_DS, _FMT, _LBL, {pairs!r}, {catalog!r})"
+                )
+                # Keep compile-time default-DATA= resolution in step with
+                # the runtime mutation for a following PROC with no DATA=.
+                for old, new in pairs:
+                    if self.last_ds_name == old:
+                        self.last_ds_name = new
+                continue
+
+            if action_kind == "delete":
+                self._validate_catalog_action_options(action_options, "DELETE")
+                if not entries:
+                    raise CodegenError("PROC CATALOG DELETE requires at least one entry name")
+                names = []
+                for entry in entries:
+                    if not isinstance(entry, (tuple, list)) or len(entry) < 2:
+                        raise CodegenError(
+                            "PROC CATALOG DELETE AST entries must contain normalized and raw names"
+                        )
+                    names.append(self._catalog_entry_name(entry[1], "DELETE"))
+                self.w(
+                    f"_r.proc_catalog_delete(_DS, _FMT, _LBL, {names!r}, {catalog!r})"
+                )
+                if self.last_ds_name in names:
+                    self.last_ds_name = None
+                continue
+
+            if action_kind == "contents":
+                self._validate_catalog_action_options(action_options, "CONTENTS", contents=True)
+                if "positional" in action_options:
+                    raise CodegenError(
+                        "PROC CATALOG CONTENTS does not accept a positional catalog name; "
+                        "use CATALOG= on the PROC statement"
+                    )
+                out_raw = action_options.get("out_raw", action_options.get("out"))
+                out = None
+                if out_raw is not None:
+                    out = self._catalog_entry_name(out_raw, "CONTENTS OUT= target")
+                self.w(f"_catalog_df = _r.proc_catalog_contents(_DS, {catalog!r})")
+                if out is not None:
+                    self._store_out(out_raw, out, "_catalog_df")
+                continue
+
+            action_label = action_options.get("action", action_kind)
+            raise CodegenError(
+                f"PROC CATALOG action {str(action_label).upper()} is not supported; "
+                "supported actions are CONTENTS, DELETE, and CHANGE/RENAME"
+            )
+
+    @staticmethod
+    def _catalog_entry_name(raw: str, role: str) -> str:
+        if not isinstance(raw, str) or not raw:
+            raise CodegenError(f"PROC CATALOG {role} has an empty entry name")
+        parts = raw.lower().split(".")
+        valid = all(re.fullmatch(r"[a-z_][a-z0-9_]*", part or "") for part in parts)
+        if not valid:
+            raise CodegenError(f"PROC CATALOG {role} has invalid entry name {raw!r}")
+        if len(parts) == 1:
+            return parts[0]
+        if len(parts) == 2 and parts[0] == "work":
+            return parts[1]
+        raise CodegenError(
+            f"PROC CATALOG {role} only supports entries in the current WORK library; "
+            f"got {raw!r}"
+        )
+
+    def _catalog_option(self, proc: A.ProcStep) -> str:
+        aliases = [key for key in ("catalog", "cat", "c") if key in proc.options]
+        if not aliases:
+            catalog = "work.formats"
+        else:
+            values = [proc.options[key] for key in aliases]
+            if any(not isinstance(value, str) for value in values):
+                raise CodegenError("PROC CATALOG CATALOG= requires a catalog name")
+            normalized = [str(value).lower() for value in values]
+            if len(set(normalized)) != 1:
+                raise CodegenError(
+                    "PROC CATALOG CATALOG=, CAT=, and C= aliases specify different catalogs"
+                )
+            catalog = normalized[0]
+        parts = catalog.split(".")
+        valid_catalog = (
+            (len(parts) == 1 and parts[0] == "work")
+            or (len(parts) == 2 and parts[0] == "work" and parts[1] == "formats")
+        )
+        if not valid_catalog or any(
+            not re.fullmatch(r"[a-z_][a-z0-9_]*", part or "") for part in parts
+        ):
+            raise CodegenError(
+                "PROC CATALOG supports only the current WORK catalog (WORK or WORK.FORMATS) "
+                f"in this compiler; CATALOG={catalog!r} is not supported"
+            )
+
+        allowed = {"catalog", "cat", "c", "entrytype", "et"}
+        unknown = sorted(set(proc.options) - allowed)
+        if unknown:
+            raise CodegenError(
+                "PROC CATALOG does not support option(s): "
+                + ", ".join(key.upper() for key in unknown)
+            )
+        self._validate_catalog_entrytype(proc.options, "PROC CATALOG")
+        return catalog
+
+    @staticmethod
+    def _validate_catalog_entrytype(options: dict, action: str):
+        values = [options[key] for key in ("entrytype", "et") if key in options]
+        if not values:
+            return
+        if any(not isinstance(value, str) for value in values):
+            raise CodegenError(f"{action} ENTRYTYPE= requires a value")
+        normalized = [str(value).lower() for value in values]
+        if len(set(normalized)) != 1:
+            raise CodegenError(
+                f"{action} specifies conflicting ENTRYTYPE= and ET= values"
+            )
+        if normalized[0] != "dataset":
+            raise CodegenError(
+                f"{action} only supports ENTRYTYPE=DATASET for the current WORK "
+                f"catalog; got {values[0]!r}"
+            )
+
+    @staticmethod
+    def _validate_catalog_action_options(options: dict, action: str, contents: bool = False):
+        allowed = {"entrytype", "et"}
+        if contents:
+            allowed.update({"out", "out_raw", "file"})
+        unknown = sorted(set(options) - allowed)
+        if unknown:
+            raise CodegenError(
+                f"PROC CATALOG {action} does not support option(s): "
+                + ", ".join(key.upper() for key in unknown)
+            )
+        if "file" in options:
+            raise CodegenError(
+                "PROC CATALOG CONTENTS FILE= is not supported; use OUT= to create a listing dataset"
+            )
+        if contents and ("entrytype" in options or "et" in options):
+            raise CodegenError(
+                "PROC CATALOG CONTENTS does not accept ENTRYTYPE= in this WORK-dataset subset"
+            )
+        et_values = [options[key] for key in ("entrytype", "et") if key in options]
+        if et_values:
+            if any(not isinstance(value, str) for value in et_values):
+                raise CodegenError(f"PROC CATALOG {action} ENTRYTYPE= requires a value")
+            if len(set(str(value).lower() for value in et_values)) != 1:
+                raise CodegenError(
+                    f"PROC CATALOG {action} specifies conflicting ENTRYTYPE= and ET= values"
+                )
+            if str(et_values[0]).lower() != "dataset":
+                raise CodegenError(
+                    f"PROC CATALOG {action} only supports ENTRYTYPE=DATASET for the "
+                    f"current WORK catalog; got {et_values[0]!r}"
+                )
 
     def _gen_proc_datasets(self, proc: A.ProcStep):
         for (kind, payload) in proc.clauses:
