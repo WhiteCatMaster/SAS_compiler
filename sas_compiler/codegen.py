@@ -8086,6 +8086,10 @@ class CodeGen:
             raise CodegenError(
                 "PROC CATMOD: the response variable cannot also be a MODEL predictor"
             )
+        if any(name == "const" for name in predictors):
+            raise CodegenError(
+                "PROC CATMOD: predictor name 'const' is reserved for the intercept"
+            )
         return response, predictors
 
     @classmethod
