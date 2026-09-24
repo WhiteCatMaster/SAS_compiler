@@ -1952,13 +1952,24 @@ class Parser:
                         options[key] = self.advance().value
                     else:
                         options[key] = ""
-                elif name in {"ftest", "gam", "tobit"} and key == "data":
+                elif name in {"ftest", "gam", "tobit", "lifereg"} and key == "data":
                     # Parse DATA= observation options explicitly for the
                     # focused statistical PROCs so their contents cannot
                     # masquerade as PROC options.  Code generation applies
                     # WHERE/OBS/FIRSTOBS and rejects other dataset options.
-                    raw = self._read_dotted_name()
-                    options[key] = raw
+                    # LIFEREG also permits the useful DATA=(WHERE=...) spelling:
+                    # the omitted dataset then defaults to the prior WORK
+                    # dataset, while the parenthesized options are retained.
+                    if name == "lifereg" and self.peek().type == TokType.LPAREN:
+                        options[key] = None
+                    elif name == "lifereg" and self.peek().type != TokType.IDENT:
+                        raise self._err(
+                            "PROC LIFEREG DATA= requires a dataset name or "
+                            "dataset options"
+                        )
+                    else:
+                        raw = self._read_dotted_name()
+                        options[key] = raw
                     if self.peek().type == TokType.LPAREN:
                         data_opts = self._parse_dataset_options()
                         for opt_key in ("obs", "firstobs"):
@@ -2031,6 +2042,17 @@ class Parser:
                         options[key] = (self.advance().value
                                         if self.peek().type not in (TokType.SEMI, TokType.EOF)
                                         else "")
+                elif name == "lifereg" and key in ("d", "dist", "distribution"):
+                    if key in options:
+                        raise self._err(
+                            f"PROC LIFEREG {key.upper()}= may be specified only once"
+                        )
+                    if self.peek().type == TokType.IDENT:
+                        options[key] = self._read_dotted_name()
+                    elif self.peek().type not in (TokType.SEMI, TokType.EOF):
+                        options[key] = self.advance().value
+                    else:
+                        options[key] = None
                 elif name == "expand":
                     # Keep parenthesized METHOD= values (for example
                     # METHOD=SPLINE(NOTAKNOT)) together.  Code generation
@@ -2371,6 +2393,9 @@ class Parser:
                          "probability", "censored", "censor", "lower", "upper",
                          "scale", "sigma"}
                         if name == "tobit" else set())
+                if name == "lifereg":
+                    bare = {"p", "predicted", "cdf", "xbeta", "eta",
+                            "censored", "std", "std_err"}
                 clauses.append(("output", self._parse_output_clause(bare_stats=bare)))
             elif ckw == "tables":
                 self.advance()
