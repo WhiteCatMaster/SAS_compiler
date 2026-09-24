@@ -1375,6 +1375,8 @@ class CodeGen:
             self._gen_proc_gee(proc)
         elif name == "discrim":
             self._gen_proc_discrim(proc)
+        elif name == "candisc":
+            self._gen_proc_candisc(proc)
         elif name == "hpsplit":
             self._gen_proc_hpsplit(proc)
         elif name == "hpforest":
@@ -5467,6 +5469,353 @@ class CodeGen:
         self.w(f"_classified = _r.proc_discrim_fit(_df, {class_var!r}, {var_list!r})")
         if out:
             self._store_out(out_raw, out, "_classified")
+
+    @staticmethod
+    def _candisc_name_list(raw, role: str) -> list[str]:
+        """Parse the deliberately small CANDISC CLASS/VAR name grammar."""
+        if isinstance(raw, list):
+            names: list[str] = []
+            for item in raw:
+                if not isinstance(item, (tuple, list)) or len(item) != 2:
+                    raise CodegenError(f"PROC CANDISC: malformed {role} statement")
+                name, descending = item
+                if descending:
+                    raise CodegenError(
+                        f"PROC CANDISC: {role} DESCENDING is not supported"
+                    )
+                name = str(name).strip().lower()
+                if not re.fullmatch(r"[a-z_]\w*", name):
+                    raise CodegenError(
+                        f"PROC CANDISC: {role} accepts plain variable names only; "
+                        f"got {name!r}"
+                    )
+                names.append(name)
+            return names
+
+        if not isinstance(raw, str) or not raw.strip():
+            raise CodegenError(f"PROC CANDISC requires a nonempty {role} statement")
+        text = raw.strip().rstrip(";").strip()
+        if not text:
+            raise CodegenError(f"PROC CANDISC requires a nonempty {role} statement")
+        if "/" in text or "$" in text or any(ch in text for ch in "()=*+<>%"):
+            raise CodegenError(
+                f"PROC CANDISC: {role} accepts only plain numeric variable names"
+            )
+        if re.search(r"\bdescending\b", text, flags=re.IGNORECASE):
+            raise CodegenError(
+                f"PROC CANDISC: {role} DESCENDING is not supported"
+            )
+        tokens = [token for token in re.split(r"[\s,]+", text) if token]
+        if not tokens:
+            raise CodegenError(f"PROC CANDISC requires a nonempty {role} statement")
+
+        names: list[str] = []
+        range_name = re.compile(
+            r"^([A-Za-z_][A-Za-z0-9_]*?)([0-9]+)-"
+            r"([A-Za-z_][A-Za-z0-9_]*?)([0-9]+)$"
+        )
+        for token in tokens:
+            expanded = None
+            if "-" in token:
+                match = range_name.fullmatch(token)
+                if not match:
+                    raise CodegenError(
+                        f"PROC CANDISC: unsupported {role} name/range {token!r}; "
+                        "use plain names or a simple range such as x1-x3"
+                    )
+                left_prefix, left_num, right_prefix, right_num = match.groups()
+                if left_prefix.lower() != right_prefix.lower():
+                    raise CodegenError(
+                        f"PROC CANDISC: {role} range {token!r} must use one "
+                        "common variable prefix"
+                    )
+                first, last = int(left_num), int(right_num)
+                if first > last:
+                    raise CodegenError(
+                        f"PROC CANDISC: {role} range {token!r} is descending; "
+                        "ranges must be increasing"
+                    )
+                width = len(left_num) if left_num.startswith("0") else 0
+                expanded = [
+                    f"{left_prefix}{number:0{width}d}" if width else
+                    f"{left_prefix}{number}"
+                    for number in range(first, last + 1)
+                ]
+            else:
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", token):
+                    raise CodegenError(
+                        f"PROC CANDISC: {role} accepts plain variable names only; "
+                        f"got {token!r}"
+                    )
+                expanded = [token]
+            names.extend(name.lower() for name in expanded)
+
+        if len(set(names)) != len(names):
+            raise CodegenError(f"PROC CANDISC: {role} statement contains a duplicate variable")
+        return names
+
+    @staticmethod
+    def _candisc_priors(raw):
+        """Parse the supported PRIORS statement forms.
+
+        ``PRIORS EQUAL;`` and ``PRIORS class=value ...;`` are the SAS-style
+        forms.  A whitespace/comma-separated numeric list is accepted as a
+        small explicit compiler extension and is interpreted in deterministic
+        class-level order; it is never guessed from the input frequencies.
+        """
+        if not isinstance(raw, str) or not raw.strip():
+            raise CodegenError("PROC CANDISC: PRIORS statement must not be empty")
+        text = raw.strip().rstrip(";").strip()
+        if text.lower() == "equal":
+            return "equal"
+
+        number = r"[+-]?(?:(?:\d+(?:\.\d*)?)|(?:\.\d+))(?:[eE][+-]?\d+)?"
+        label = (
+            r"(?:'(?:''|[^'])*'|"
+            + r'"(?: ""|[^"])*"'
+            + r"|[A-Za-z_][A-Za-z0-9_.]*|"
+            + number
+            + r")"
+        )
+        assignment = re.compile(rf"(?P<label>{label})\s*=\s*(?P<value>{number})")
+        result: dict[str, float] = {}
+        pos = 0
+        found_assignment = False
+        while pos < len(text):
+            while pos < len(text) and (text[pos].isspace() or text[pos] == ","):
+                pos += 1
+            if pos >= len(text):
+                break
+            match = assignment.match(text, pos)
+            if not match:
+                # A positional list is unambiguous only when every token is
+                # numeric and no assignment was seen.
+                if not found_assignment:
+                    tokens = [part for part in re.split(r"[\s,]+", text) if part]
+                    if tokens and all(re.fullmatch(number, part) for part in tokens):
+                        try:
+                            values = [float(part) for part in tokens]
+                        except (TypeError, ValueError, OverflowError):
+                            values = []
+                        if values and all(math.isfinite(value) for value in values):
+                            return values
+                raise CodegenError(
+                    f"PROC CANDISC: unsupported PRIORS syntax near {text[pos:]!r}; "
+                    "use EQUAL or class=value assignments"
+                )
+            found_assignment = True
+            label_text = match.group("label")
+            if len(label_text) >= 2 and label_text[0] == label_text[-1] and label_text[0] in "'\"":
+                quote = label_text[0]
+                label_text = label_text[1:-1].replace(quote * 2, quote)
+            key = str(label_text)
+            if key in result:
+                raise CodegenError(
+                    f"PROC CANDISC: PRIORS assigns class {key!r} more than once"
+                )
+            try:
+                value = float(match.group("value"))
+            except (TypeError, ValueError, OverflowError):
+                raise CodegenError(
+                    f"PROC CANDISC: invalid PRIORS value {match.group('value')!r}"
+                ) from None
+            if not math.isfinite(value):
+                raise CodegenError("PROC CANDISC: PRIORS values must be finite")
+            result[key] = value
+            pos = match.end()
+            if pos < len(text) and not (text[pos].isspace() or text[pos] == ","):
+                raise CodegenError(
+                    f"PROC CANDISC: PRIORS assignments must be separated by "
+                    "whitespace or commas"
+                )
+        if not result:
+            raise CodegenError(
+                "PROC CANDISC: PRIORS requires EQUAL, class=value assignments, "
+                "or an explicit numeric prior list"
+            )
+        return result
+
+    def _gen_proc_candisc(self, proc: A.ProcStep):
+        """Generate the focused pooled-covariance PROC CANDISC classifier.
+
+        The supported analysis surface is intentionally small: one CLASS
+        variable, a plain numeric VAR list, optional DATA/WHERE/OBS/FIRSTOBS
+        filtering, optional PRIORS, and OUT= (either as a PROC option or an
+        OUTPUT OUT= statement).  Every other SAS CANDISC statement/option is
+        rejected before code generation rather than being silently ignored.
+        """
+        allowed_clauses = {"class", "var", "priors", "output", "where"}
+        for kind, _payload in proc.clauses:
+            if kind in allowed_clauses:
+                continue
+            if kind in {"by", "freq", "weight", "testclass", "testdata", "testout"}:
+                raise CodegenError(
+                    f"PROC CANDISC: {kind.upper()} is not supported; this focused "
+                    "classifier fits one pooled-covariance LDA to DATA= rows"
+                )
+            if kind == "unsupported":
+                raise CodegenError(
+                    "PROC CANDISC received unsupported CLASS/VAR/PRIORS syntax; "
+                    "use plain variable names and the documented PRIORS forms"
+                )
+            raise CodegenError(
+                f"PROC CANDISC: {kind.upper()} statement is not supported; "
+                "supported statements are CLASS, VAR, PRIORS, OUTPUT, and WHERE"
+            )
+        for statement in ("class", "var", "priors", "output", "where"):
+            count = sum(kind == statement for kind, _payload in proc.clauses)
+            if count > 1:
+                raise CodegenError(
+                    f"PROC CANDISC: specify at most one {statement.upper()} statement"
+                )
+
+        class_clause = self._clause(proc, "class")
+        if class_clause is None:
+            raise CodegenError("PROC CANDISC requires a CLASS statement")
+        class_names = self._candisc_name_list(class_clause, "CLASS")
+        if len(class_names) != 1:
+            raise CodegenError(
+                "PROC CANDISC requires a CLASS statement with exactly one variable"
+            )
+        class_var = class_names[0]
+
+        var_clause = self._clause(proc, "var")
+        if var_clause is None:
+            raise CodegenError("PROC CANDISC requires a VAR statement")
+        var_names = self._candisc_name_list(var_clause, "VAR")
+        if not var_names:
+            raise CodegenError("PROC CANDISC requires at least one VAR variable")
+        if class_var in var_names:
+            raise CodegenError(
+                "PROC CANDISC: the CLASS variable cannot also be a VAR predictor"
+            )
+
+        allowed_options = {
+            "data", "out", "obs", "firstobs", "_data_where", "_data_options",
+            "_extra", "_duplicate_options",
+        }
+        for key, value in proc.options.items():
+            if key not in allowed_options:
+                if key == "priors":
+                    raise CodegenError(
+                        "PROC CANDISC: use a PRIORS statement (PRIORS EQUAL; or "
+                        "PRIORS class=value ...;); PRIORS= is not a PROC option"
+                    )
+                raise CodegenError(
+                    f"PROC CANDISC: unsupported PROC option {key.upper()}"
+                    + (f"={value!r}" if value is not True else "")
+                    + "; supported options are DATA=, OUT=, OBS=, and FIRSTOBS="
+                )
+        if proc.options.get("_extra"):
+            raise CodegenError(
+                "PROC CANDISC received unsupported or malformed PROC option "
+                f"token(s): {proc.options['_extra']!r}"
+            )
+        if proc.options.get("_duplicate_options"):
+            duplicates = ", ".join(
+                sorted({str(key).upper() for key in proc.options["_duplicate_options"]})
+            )
+            raise CodegenError(
+                f"PROC CANDISC: option(s) may be specified only once: {duplicates}"
+            )
+        if proc.options.get("_data_options"):
+            names = ", ".join(
+                sorted(str(key).upper() for key in proc.options["_data_options"])
+            )
+            raise CodegenError(
+                "PROC CANDISC: DATA= options support only WHERE=, OBS=, and "
+                f"FIRSTOBS=; unsupported option(s): {names}"
+            )
+        if "data" in proc.options and proc.options["data"] is not None:
+            data_value = proc.options["data"]
+            if not isinstance(data_value, str) or not data_value.strip() or data_value.strip() == ";":
+                raise CodegenError("PROC CANDISC: DATA= requires a dataset name")
+        for option_name in ("obs", "firstobs"):
+            if option_name not in proc.options:
+                continue
+            raw = proc.options[option_name]
+            if isinstance(raw, bool):
+                raise CodegenError(
+                    f"PROC CANDISC: {option_name.upper()}= requires a positive integer"
+                )
+            try:
+                numeric = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                raise CodegenError(
+                    f"PROC CANDISC: {option_name.upper()}= must be a positive integer"
+                ) from None
+            if not math.isfinite(numeric) or numeric < 1 or numeric != int(numeric):
+                raise CodegenError(
+                    f"PROC CANDISC: {option_name.upper()}= must be a positive integer"
+                )
+            proc.options[option_name] = int(numeric)
+
+        priors_clause = self._clause(proc, "priors")
+        priors = (
+            self._candisc_priors(priors_clause)
+            if priors_clause is not None
+            else None
+        )
+        output_clause = self._clause(proc, "output")
+        out = None
+        out_raw = None
+        if output_clause is not None:
+            if not isinstance(output_clause, dict):
+                raise CodegenError("PROC CANDISC: malformed OUTPUT statement")
+            if output_clause.get("unsupported_tokens"):
+                tokens = ", ".join(
+                    str(token).upper() for token in output_clause["unsupported_tokens"]
+                )
+                raise CodegenError(
+                    f"PROC CANDISC: unsupported OUTPUT statistic/token(s): {tokens}; "
+                    "use OUTPUT OUT=<dataset> only"
+                )
+            if output_clause.get("stats"):
+                stats = ", ".join(
+                    str(item[0]).upper() for item in output_clause["stats"]
+                )
+                raise CodegenError(
+                    f"PROC CANDISC: OUTPUT statistics are not supported ({stats}); "
+                    "use OUTPUT OUT=<dataset> only"
+                )
+            if not output_clause.get("out"):
+                raise CodegenError("PROC CANDISC: OUTPUT requires OUT=<dataset>")
+            out = output_clause["out"]
+            out_raw = output_clause.get("out_raw")
+        elif "out" in proc.options:
+            out_raw = proc.options["out"]
+            if not isinstance(out_raw, str) or not out_raw.strip():
+                raise CodegenError("PROC CANDISC: OUT= requires a dataset name")
+            out = normalize_dsname(out_raw)
+        if output_clause is not None and proc.options.get("out") is not None:
+            raise CodegenError(
+                "PROC CANDISC accepts OUTPUT OUT= or the PROC-level OUT= alias, not both"
+            )
+        if out_raw is not None and (
+            not isinstance(out_raw, str)
+            or not re.fullmatch(
+                r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?", out_raw.strip()
+            )
+        ):
+            raise CodegenError(
+                f"PROC CANDISC: invalid OUT= dataset name {out_raw!r}"
+            )
+
+        dsname = self._resolve_ds(proc)
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        data_where = proc.options.get("_data_where")
+        if data_where is not None:
+            self.w(
+                "_df = _r.apply_ds_opts(_df, where=(lambda row: "
+                f"_r.truthy({self.gen_expr(data_where, varmap='row')})))"
+            )
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_candisc_scored = _r.proc_candisc_fit(_df, {class_var!r}, "
+            f"{var_names!r}, priors={priors!r})"
+        )
+        if out is not None:
+            self._store_out(out_raw, out, "_candisc_scored")
 
     def _gen_proc_stepdisc(self, proc: A.ProcStep):
         """PROC STEPDISC (stepwise discriminant variable selection via

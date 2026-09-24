@@ -1923,10 +1923,12 @@ class Parser:
         name = self.advance().value.lower()
         options = {}
         score_seen_options: set[str] = set()
-        # PROC FTEST and PROC SCORE have deliberately small option grammars.
-        # Keep unexpected option tokens for those procedures so code generation
-        # can reject malformed input instead of silently discarding it.  Other
-        # PROCs retain their historical permissive option parsing.
+        candisc_seen_options: set[str] = set()
+        # PROC FTEST, PROC SCORE, and PROC CANDISC have deliberately small
+        # option grammars.  Keep unexpected option tokens for those procedures
+        # so code generation can reject malformed input instead of silently
+        # discarding it.  Other PROCs retain their historical permissive
+        # option parsing.
         proc_option_extras = []
         while self.peek().type not in (TokType.SEMI, TokType.EOF):
             if self.peek().type == TokType.IDENT and self.peek(1).type == TokType.OP and self.peek(1).value == "=":
@@ -1937,6 +1939,11 @@ class Parser:
                         options.setdefault("_duplicate_options", []).append(key)
                     else:
                         score_seen_options.add(key)
+                if name == "candisc":
+                    if key in candisc_seen_options:
+                        options.setdefault("_duplicate_options", []).append(key)
+                    else:
+                        candisc_seen_options.add(key)
                 if name == "ftest" and key in ("h0", "alpha"):
                     if key in options:
                         raise self._err(
@@ -1958,16 +1965,16 @@ class Parser:
                         options[key] = self.advance().value
                     else:
                         options[key] = ""
-                elif name in {"ftest", "gam", "tobit", "gee", "score", "spectra", "lifereg", "catmod"} and key == "data":
+                elif name in {"ftest", "gam", "tobit", "gee", "score", "spectra", "lifereg", "catmod", "candisc"} and key == "data":
                     # Parse DATA= observation options explicitly for the
                     # focused statistical PROCs so their contents cannot
                     # masquerade as PROC options.  Code generation applies
                     # WHERE/OBS/FIRSTOBS and rejects other dataset options.
-                    # LIFEREG also permits DATA=(WHERE=...): the omitted
-                    # dataset defaults to the prior WORK dataset.
-                    if name in {"lifereg", "catmod"} and self.peek().type == TokType.LPAREN:
+                    # LIFEREG/CATMOD/CANDISC also permit DATA=(WHERE=...): the
+                    # omitted dataset defaults to the prior WORK dataset.
+                    if name in {"lifereg", "catmod", "candisc"} and self.peek().type == TokType.LPAREN:
                         options[key] = None
-                    elif name in {"lifereg", "catmod"} and self.peek().type != TokType.IDENT:
+                    elif name in {"lifereg", "catmod", "candisc"} and self.peek().type != TokType.IDENT:
                         raise self._err(
                             f"PROC {name.upper()} DATA= requires a dataset name or "
                             "dataset options"
@@ -2095,6 +2102,12 @@ class Parser:
                         options.setdefault("_duplicate_options", []).append(flag_key)
                     else:
                         score_seen_options.add(flag_key)
+                if name == "candisc":
+                    flag_key = flag.lower()
+                    if flag_key in candisc_seen_options:
+                        options.setdefault("_duplicate_options", []).append(flag_key)
+                    else:
+                        candisc_seen_options.add(flag_key)
                 if flag.lower() == "data":
                     raise self._err(
                         f"PROC {name.upper()} has bare 'DATA' with no '=' "
@@ -2112,11 +2125,11 @@ class Parser:
                     options[flag.lower()] = True
             else:
                 extra_tok = self.advance()
-                if name in {"score", "spectra", "catmod"} or (
+                if name in {"score", "spectra", "catmod", "candisc"} or (
                     name == "ftest" and extra_tok.value not in ("(", ")", ",")
                 ):
                     proc_option_extras.append(str(extra_tok.value))
-        if name in {"ftest", "score", "spectra"} and proc_option_extras:
+        if name in {"ftest", "score", "spectra", "candisc"} and proc_option_extras:
             options["_extra"] = proc_option_extras
         self.skip_to_semi()
 
@@ -2138,7 +2151,14 @@ class Parser:
         clauses = []
         while not self.at_eof() and not self.is_kw("run") and not self.is_kw("quit") and not self.is_kw("data") and not self.is_kw("proc"):
             if self.peek().type != TokType.IDENT:
-                self.skip_to_semi()
+                if name == "candisc":
+                    start = self.peek().pos
+                    self.skip_to_semi()
+                    raw = self.source[start:self.peek().pos].strip()
+                    if raw:
+                        clauses.append(("unsupported", raw))
+                else:
+                    self.skip_to_semi()
                 continue
             ckw = self.peek().value.lower()
             if name == "datasets" and ckw == "delete":
@@ -2466,6 +2486,13 @@ class Parser:
                 if invalid:
                     clauses.append(("unsupported", invalid))
                 self.skip_to_semi()
+            elif name == "candisc" and ckw in ("class", "var", "priors"):
+                # CANDISC has a deliberately small statement grammar.  Keep
+                # the complete payload (rather than using the historical bare
+                # name-list parser) so CLASS/VAR options, malformed tokens,
+                # and PRIORS assignments are visible to code generation and
+                # can be rejected explicitly instead of silently disappearing.
+                clauses.append((ckw, self._parse_candisc_raw_clause(ckw)))
             elif ckw in ("var", "by", "class", "id", "freq", "with", "strata", "weight",
                          "modeleffects", "stderr"):
                 self.advance()
@@ -2620,6 +2647,35 @@ class Parser:
             self.advance()
             self.skip_to_semi()
         return A.ProcStep(name=name, options=options, clauses=clauses)
+
+    def _parse_candisc_raw_clause(self, keyword: str) -> str:
+        """Capture one focused CANDISC statement without losing its options.
+
+        The generic PROC-clause parser intentionally accepts only a permissive
+        subset of variable names for older procedures.  CANDISC uses strict
+        validation in code generation, so retain the source text between the
+        statement keyword and its semicolon.  Stop before ``RUN``/``QUIT`` or
+        the next top-level step when a semicolon is omitted, just as the
+        other tolerant PROC parsers do.
+        """
+        self.advance()  # statement keyword
+        start = self.peek().pos
+        while (
+            self.peek().type not in (TokType.SEMI, TokType.EOF)
+            and not self.is_kw_any({"run", "quit", "data", "proc"})
+        ):
+            self.advance()
+        end = self.peek().pos
+        raw = self.source[start:end].strip()
+        if self.peek().type == TokType.SEMI:
+            self.advance()
+        elif not self.is_kw_any({"run", "quit", "data", "proc"}):
+            self.skip_to_semi()
+        # Comments are not part of the focused grammar.  Removing block
+        # comments here mirrors the CATMOD raw-clause path and prevents a
+        # comment between names from becoming part of a value/option.
+        raw = re.sub(r"/\*.*?\*/", " ", raw, flags=re.S).strip()
+        return raw
 
     def _parse_output_clause(self, bare_stats=()) -> dict:
         # info["stats"]: list of (statkw, var_or_None, newname_or_None)
