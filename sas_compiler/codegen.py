@@ -2266,6 +2266,19 @@ class CodeGen:
         table_part = tables_raw.split("/", 1)[0].strip() if tables_raw else ""
         table_opts = tables_raw.split("/", 1)[1] if tables_raw and "/" in tables_raw else ""
         option_text = f" {table_opts} "
+        # Accept the equivalent PROC-level spellings as well as the usual
+        # TABLES option list.  The generic PROC parser retains bare flags and
+        # scalar values in ``options`` rather than discarding them.
+        for option_name in (
+            "missing", "noprint", "nocum", "norow", "nocol", "nlevels", "order",
+        ):
+            if option_name not in proc.options:
+                continue
+            option_value = proc.options[option_name]
+            if option_value is True:
+                option_text += f" {option_name} "
+            elif option_value is not None and option_value is not False:
+                option_text += f" {option_name}={option_value} "
         want_chisq = bool(re.search(r"(?i)\bchisq\b", option_text))
         want_measures = bool(re.search(r"(?i)\b(measures|relrisk|riskdiff)\b", option_text))
         want_agree = bool(re.search(r"(?i)\bagree\b", option_text))
@@ -2370,18 +2383,24 @@ class CodeGen:
                 if len(variables) == 2:
                     if want_chisq:
                         self.w(
-                            f"_r.proc_freq_chisq(_freq_df, {variables[0]!r}, {variables[1]!r})"
+                            f"_r.proc_freq_chisq(_freq_df, {variables[0]!r}, {variables[1]!r}, "
+                            f"order={order!r}, nlevels={nlevels!r})"
                         )
                     if want_measures:
                         self.w(
-                            f"_r.proc_freq_measures(_freq_df, {variables[0]!r}, {variables[1]!r})"
+                            f"_r.proc_freq_measures(_freq_df, {variables[0]!r}, {variables[1]!r}, "
+                            f"order={order!r}, nlevels={nlevels!r})"
                         )
                     if want_agree:
                         self.w(
-                            f"_r.proc_freq_agree(_freq_df, {variables[0]!r}, {variables[1]!r})"
+                            f"_r.proc_freq_agree(_freq_df, {variables[0]!r}, {variables[1]!r}, "
+                            f"order={order!r}, nlevels={nlevels!r})"
                         )
                 elif want_chisq:
-                    self.w(f"_r.proc_freq_chisq_oneway(_freq_df, {variables[0]!r})")
+                    self.w(
+                        f"_r.proc_freq_chisq_oneway(_freq_df, {variables[0]!r}, "
+                        f"order={order!r}, nlevels={nlevels!r})"
+                    )
         self.indent -= 1
         if out or tables_out:
             # Keep the output dataset's schema useful even when the filtered

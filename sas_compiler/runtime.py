@@ -2883,7 +2883,47 @@ def proc_freq_table(df: pd.DataFrame, variables, *, include_missing: bool = Fals
     return records
 
 
-def proc_freq_chisq(df: pd.DataFrame, v1: str, v2: str):
+def _freq_crosstab(df: pd.DataFrame, row_var: str, col_var: str, *,
+                   order: str = "internal", nlevels: int | None = None):
+    """Build the same complete cell table used by the FREQ listing/statistics.
+
+    Statistical helpers historically called ``pandas.crosstab`` directly,
+    which silently discarded zero cells and ignored FREQ display options.
+    Reusing the structured long-form result keeps CHISQ/MEASURES/AGREE aligned
+    with the table the user actually sees.  Missing observations remain
+    excluded from inference unless a caller explicitly changes that policy.
+    """
+    records = proc_freq_table(
+        df, [row_var, col_var], include_missing=False, noprint=True,
+        order=order, nlevels=nlevels,
+    )
+    row_numeric = _freq_is_numeric(df[row_var])
+    col_numeric = _freq_is_numeric(df[col_var])
+    row_levels = []
+    col_levels = []
+    row_index = {}
+    col_index = {}
+    for record in records:
+        row_value = record.get(row_var)
+        col_value = record.get(col_var)
+        row_key = _freq_value_key(row_value, row_numeric)
+        col_key = _freq_value_key(col_value, col_numeric)
+        if row_key not in row_index:
+            row_index[row_key] = len(row_levels)
+            row_levels.append(row_value)
+        if col_key not in col_index:
+            col_index[col_key] = len(col_levels)
+            col_levels.append(col_value)
+    values = [[0 for _ in col_levels] for _ in row_levels]
+    for record in records:
+        row_key = _freq_value_key(record.get(row_var), row_numeric)
+        col_key = _freq_value_key(record.get(col_var), col_numeric)
+        values[row_index[row_key]][col_index[col_key]] = int(record.get("count", 0))
+    return pd.DataFrame(values, index=row_levels, columns=col_levels)
+
+
+def proc_freq_chisq(df: pd.DataFrame, v1: str, v2: str, *,
+                    order: str = "internal", nlevels: int | None = None):
     """Print a PROC FREQ CHISQ-style Pearson chi-square test of
     independence report for a two-way table (v1 rows x v2 columns).
     Also reports Likelihood Ratio and Mantel-Haenszel chi-square when
@@ -2891,7 +2931,7 @@ def proc_freq_chisq(df: pd.DataFrame, v1: str, v2: str):
     Returns None (real PROC FREQ's CHISQ option has no OUT= dataset)."""
     from scipy import stats as _stats
 
-    ct = pd.crosstab(df[v1], df[v2])
+    ct = _freq_crosstab(df, v1, v2, order=order, nlevels=nlevels)
     print("Statistics for Table")
     print()
     if ct.shape[0] < 2 or ct.shape[1] < 2 or (ct.values == 0).all():
@@ -2943,7 +2983,8 @@ def proc_freq_chisq(df: pd.DataFrame, v1: str, v2: str):
     return None
 
 
-def proc_freq_measures(df: pd.DataFrame, v1: str, v2: str):
+def proc_freq_measures(df: pd.DataFrame, v1: str, v2: str, *,
+                       order: str = "internal", nlevels: int | None = None):
     """Print a PROC FREQ MEASURES-style report of the odds ratio and
     relative risk (risk ratio), each with a 95% confidence interval, for
     a strictly 2x2 table (v1 rows x v2 columns). Real SAS's MEASURES
@@ -2955,7 +2996,7 @@ def proc_freq_measures(df: pd.DataFrame, v1: str, v2: str):
     option has no OUT= dataset)."""
     from statsmodels.stats.contingency_tables import Table2x2
 
-    ct = pd.crosstab(df[v1], df[v2])
+    ct = _freq_crosstab(df, v1, v2, order=order, nlevels=nlevels)
     print("Estimates of the Relative Risk (Row1/Col1)")
     print()
     if ct.shape != (2, 2):
@@ -2986,7 +3027,8 @@ def proc_freq_measures(df: pd.DataFrame, v1: str, v2: str):
     return None
 
 
-def proc_freq_agree(df: pd.DataFrame, v1: str, v2: str):
+def proc_freq_agree(df: pd.DataFrame, v1: str, v2: str, *,
+                    order: str = "internal", nlevels: int | None = None):
     """Print a PROC FREQ AGREE-style report of Cohen's Kappa (Simple Kappa
     Coefficient) and overall percent agreement for a square two-way table
     (v1 rows x v2 columns) where both variables represent the same set of
@@ -3002,7 +3044,7 @@ def proc_freq_agree(df: pd.DataFrame, v1: str, v2: str):
     option has no OUT= dataset for the Kappa statistic)."""
     from sklearn.metrics import cohen_kappa_score
 
-    ct = pd.crosstab(df[v1], df[v2])
+    ct = _freq_crosstab(df, v1, v2, order=order, nlevels=nlevels)
     print("Simple Kappa Coefficient")
     print()
     if ct.shape[0] != ct.shape[1] or set(ct.index) != set(ct.columns):
@@ -3032,7 +3074,8 @@ def proc_freq_agree(df: pd.DataFrame, v1: str, v2: str):
     return None
 
 
-def proc_freq_chisq_oneway(df: pd.DataFrame, var: str):
+def proc_freq_chisq_oneway(df: pd.DataFrame, var: str, *,
+                           order: str = "internal", nlevels: int | None = None):
     """Print a PROC FREQ CHISQ-style Pearson chi-square goodness-of-fit
     report for a one-way table (var), testing the null hypothesis that
     all observed levels are equally likely (SAS's default when no
@@ -3041,11 +3084,13 @@ def proc_freq_chisq_oneway(df: pd.DataFrame, var: str):
     no OUT= dataset)."""
     from scipy import stats as _stats
 
-    s = df[var].dropna()
     print("Chi-Square Goodness-of-Fit Test")
     print()
-    vc = s.value_counts(dropna=True)
-    k = len(vc)
+    levels, _numeric = _freq_level_counts(
+        df[var], include_missing=False, order=order, nlevels=nlevels,
+    )
+    observed = np.asarray([count for _value, count in levels], dtype=float)
+    k = len(levels)
     if k < 2:
         log_listing_warning(
             "Variable has fewer than 2 non-missing levels; chi-square "
@@ -3054,7 +3099,6 @@ def proc_freq_chisq_oneway(df: pd.DataFrame, var: str):
         print()
         return None
 
-    observed = vc.to_numpy(dtype=float)
     n = observed.sum()
     expected = np.full(k, n / k)
     chi2, p = _stats.chisquare(observed, f_exp=expected)
