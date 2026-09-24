@@ -354,7 +354,37 @@ The implementation additionally accepts a small status/endpoint spelling
 than required for the core subset. Scope cuts: no `CLASS`/`STRATA`/`WEIGHT`,
 no alternative distribution or `LINK=` forms, no interactions/transformations,
 and no model-selection/`NOINT` options; unsupported statements/options
-raise a clear compile error rather than being silently ignored), `SURVEYLOGISTIC`
+raise a clear compile error rather than being silently ignored), `GEE`
+(repeated-measures generalized estimating equations via statsmodels `GEE` —
+the focused core requires both a plain numeric `MODEL response = x1 x2 ...;`
+and an explicit cluster identity in standard SAS form:
+`CLASS subject; REPEATED SUBJECT=subject / TYPE=...;`. The response is either
+numeric Normal/Identity or numeric 0/1 Binomial with `LINK=LOGIT`, `PROBIT`, or
+`CLOGLOG`; intercept-only models are supported. `TYPE=`/`CORR=` working
+correlation choices are `IND` (the SAS default), `EXCH` (compound symmetry), and
+`AR`/`AR(1)`. Inference uses the empirical sandwich covariance estimator, and
+the report includes parameter estimates, standard errors, one-degree-of-freedom
+Wald chi-square statistics/p-values, the estimated working-correlation parameter
+when applicable, the Pearson scale estimate, and observation/cluster counts.
+Reliable empirical inference requires more complete subject clusters than
+regression parameters (including the intercept); rank-deficient fits and
+estimated working-correlation parameters outside `[-1,1]` are rejected rather
+than reported as valid covariance structures. Rows missing the response, a
+predictor, or the subject identity are deleted jointly; remaining input order
+is preserved, and for AR(1) that retained order
+within each subject is the measurement order. Nonnumeric model values and
+non-finite numeric values are rejected rather than coerced to missing.
+`OUTPUT OUT=ds P=fit RESIDUAL=resid` (also `PREDICTED=` and `R=`) is a documented
+compiler extension following the other regression PROCs: it writes the
+complete-case rows in input order, fitted values on the response scale (Binomial
+probabilities for a binary model), and `y - fitted` residuals. See
+`examples/proc_gee.sas`. Scope cuts: no categorical/character model effects,
+interactions, character or event/trial responses, Poisson/Gamma/etc.,
+`NOINT`/`OFFSET`/`SCALE`/confidence controls, `WITHIN=`, MDEP/unstructured/fixed
+working correlations, model-based standard errors, `BY`/`FREQ`/`WEIGHT`, SAS's
+weighted GEE for monotone dropout, or PROC/graphics options; each unsupported
+form raises a clear compile error rather than being ignored), and
+`SURVEYLOGISTIC`
 (survey-weighted binary logistic regression -- same `MODEL y = x1 x2
 ...;` parsing as `LOGISTIC`/`REG` (plain numeric predictors, no
 `CLASS` support) plus an optional `WEIGHT wtvar;` statement; fit via
@@ -1411,7 +1441,7 @@ like `SGPLOT`, not a data table) — `ANOM` is chart-/print-only, like
 `TTEST`/`ANOVA`/`CLUSTER`).
 `MODEL y = x1 x2
 ...;` is the shared syntax for `REG`, `LOGISTIC`, `GLM`, `ANOVA`,
-`GENMOD`, `ROBUSTREG`, `QUANTREG`, `COUNTREG`, `TOBIT`, `MIXED`, `PLS`,
+`GENMOD`, `GEE`, `ROBUSTREG`, `QUANTREG`, `COUNTREG`, `TOBIT`, `MIXED`, `PLS`,
 `GLMSELECT`, `GAM`, `RSREG`, `HPSPLIT`, `HPNEURAL`, and `LOESS` (scoped to a
 single predictor for `LOESS` only; `NLIN`
 uses its own `MODEL y = <expr>;` shape, described above, not this shared
@@ -1656,7 +1686,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   time).
 - PROC steps beyond `PRINT`/`CONTENTS`/`CATALOG`/`SORT`/`MEANS`/`SUMMARY`/`FREQ`/`APPEND`/
   `FORMAT`/`TRANSPOSE`/`IMPORT`/`EXPORT`/`DATASETS`/`UNIVARIATE`/`RANK`/
-  `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`TOBIT`/`SURVEYLOGISTIC`/`GLM`/`GAM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/`FTEST`/
+  `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`TOBIT`/`GEE`/`SURVEYLOGISTIC`/`GLM`/`GAM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/`FTEST`/
   `ANOVA`/`NPAR1WAY`/`NPVAR`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`SURVEYREG`/`ARIMA`/`LIFETEST`/`PHREG`/
   `DISCRIM`/`STEPDISC`/`MIXED`/`TIMESERIES`/`EXPAND`/`ESM`/`PLS`/`NLIN`/`CANCORR`/
@@ -1674,6 +1704,17 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   and result `OUTPUT OUT=`/`OUT=`. Paired/BY/FREQ/WEIGHT/MODEL designs,
   one-sided alternatives, robust variance estimators, and other real SAS
   F-test options are rejected explicitly rather than approximated.
+- **PROC GEE** is intentionally limited to a single explicit
+  `REPEATED SUBJECT=` identity declared in `CLASS`, plain numeric model
+  variables, Normal/Identity or 0/1 Binomial/Logit-Probit-CLogLog responses,
+  and Independent/Exchangeable/AR(1) working correlations. The default is
+  Independent, matching SAS. Complete-case deletion is joint across response,
+  predictors, and subject; `WITHIN=` profile reordering, categorical effects,
+  event/trial data, alternative families, offsets, scale/link controls, weights,
+  BY/FREQ, additional correlation structures, and SAS's model-based-standard-
+  error/report-table options are rejected explicitly. `OUTPUT OUT=` is this
+  compiler's documented fitted-value/residual extension, not a claim that the
+  SAS GEE statement grammar itself universally supports it.
 - **PROC CATALOG** is intentionally scoped to the compiler's live WORK
   dataset registry: `CATALOG=WORK`/`WORK.FORMATS` (and the `CAT=`/`C=`
   aliases) lists entries with `CONTENTS`; the PROC-level (and

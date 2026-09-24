@@ -1952,7 +1952,7 @@ class Parser:
                         options[key] = self.advance().value
                     else:
                         options[key] = ""
-                elif name in {"ftest", "gam", "tobit"} and key == "data":
+                elif name in {"ftest", "gam", "tobit", "gee"} and key == "data":
                     # Parse DATA= observation options explicitly for the
                     # focused statistical PROCs so their contents cannot
                     # masquerade as PROC options.  Code generation applies
@@ -2322,6 +2322,27 @@ class Parser:
                 # most PROCs; silently discarding GAM's CLASS(...) options
                 # would make an unsupported model look supported.
                 clauses.append(("class", self._parse_proc_gam_class()))
+            elif ckw == "class" and name == "gee":
+                # PROC GEE's focused subset uses CLASS only to declare the
+                # single SUBJECT= identity variable.  Parse this statement
+                # strictly so CLASS options/effect expressions cannot be
+                # discarded by the generic bare-name parser and then mistaken
+                # for a supported subject declaration at codegen time.
+                self.advance()
+                names = []
+                while (self.peek().type not in (TokType.SEMI, TokType.EOF)
+                       and not self.is_kw_any({"run", "quit", "data", "proc"})):
+                    if self.peek().type != TokType.IDENT:
+                        raise self._err(
+                            "PROC GEE CLASS accepts only the bare subject variable; "
+                            "categorical model effects and CLASS options are not supported"
+                        )
+                    names.append((self.advance().value.lower(), False))
+                clauses.append(("class", names))
+                if self.peek().type == TokType.SEMI:
+                    self.advance()
+                elif not self.is_kw_any({"run", "quit", "data", "proc"}):
+                    self.skip_to_semi()
             elif ckw == "var" and name == "tobit":
                 # Legacy PROC TOBIT used VAR for the predictor list.  Accept
                 # both whitespace- and comma-separated names so no predictor
@@ -2371,6 +2392,12 @@ class Parser:
                          "probability", "censored", "censor", "lower", "upper",
                          "scale", "sigma"}
                         if name == "tobit" else set())
+                if name == "gee":
+                    # OUTPUT is a documented compiler extension for GEE (the
+                    # SAS GEE grammar itself has no OUTPUT statement in the
+                    # currently supported syntax), but it follows the same
+                    # regression-PROCs output-statistic shape.
+                    bare = {"p", "pred", "predicted", "residual", "r"}
                 clauses.append(("output", self._parse_output_clause(bare_stats=bare)))
             elif ckw == "tables":
                 self.advance()
