@@ -162,6 +162,47 @@ def test_probit_drops_rows_with_missing_values():
 
 
 # ---------------- compile-time validation ----------------
+def test_probit_rejects_link_option_in_model():
+    src = _SEPARABLE_DATA + """
+    proc probit data=src;
+      model y = x / link=logistic;
+    run;
+    """
+    with pytest.raises(CodegenError, match="LINK"):
+        run_sas(src)
+
+
+def test_probit_rejects_link_option_on_proc_statement():
+    src = _SEPARABLE_DATA + """
+    proc probit data=src link=logistic;
+      model y = x;
+    run;
+    """
+    with pytest.raises(CodegenError, match="LINK"):
+        run_sas(src)
+
+
+def test_probit_rejects_other_unsupported_model_options():
+    src = _SEPARABLE_DATA + """
+    proc probit data=src;
+      model y = x / noint;
+    run;
+    """
+    with pytest.raises(CodegenError, match="MODEL|option"):
+        run_sas(src)
+
+
+def test_probit_rejects_class_statement():
+    src = _SEPARABLE_DATA + """
+    proc probit data=src;
+      model y = x;
+      class response_group;
+    run;
+    """
+    with pytest.raises(CodegenError, match="CLASS"):
+        run_sas(src)
+
+
 def test_probit_requires_model_statement():
     src = """
     data src;

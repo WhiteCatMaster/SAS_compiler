@@ -2256,35 +2256,27 @@ class Parser:
                 # RANDOM INTERCEPT / SUBJECT=subjectvar;
                 # This is the only RANDOM shape PROC MIXED supports here
                 # (single random intercept, no random slopes, no multiple
-                # RANDOM statements). Anything else: skip the clause and let
-                # _gen_proc_mixed's "RANDOM statement required" check raise
-                # a clear compile error instead of mis-parsing it.
+                # RANDOM statements).  Keep the complete raw statement when
+                # it has any other shape instead of dropping it: otherwise a
+                # second, unsupported RANDOM statement could be silently
+                # ignored while a later supported one was used instead.
                 self.advance()
-                if not self.is_kw("intercept"):
-                    self.skip_to_semi()
+                start = self.peek().pos
+                self.skip_to_semi()
+                end_tok_pos = self.peek().pos
+                raw = self.source[start:end_tok_pos].strip()
+                # The lexer ignores block comments, so remove them from the
+                # raw slice before applying the strict shape check as well.
+                raw = re.sub(r"/\*.*?\*/", " ", raw, flags=re.S).strip()
+                raw = raw.rstrip(";").strip()
+                match = re.fullmatch(
+                    r"(?is)intercept\s*/\s*subject\s*=\s*([A-Za-z_]\w*)",
+                    raw,
+                )
+                if match:
+                    clauses.append(("random", match.group(1).lower()))
                 else:
-                    self.advance()  # 'intercept'
-                    ok = True
-                    if self.peek().type == TokType.OP and self.peek().value == "/":
-                        self.advance()
-                    else:
-                        ok = False
-                    if ok and self.is_kw("subject"):
-                        self.advance()
-                    else:
-                        ok = False
-                    if ok and self.peek().type == TokType.OP and self.peek().value == "=":
-                        self.advance()
-                    else:
-                        ok = False
-                    subject_var = ""
-                    if ok and self.peek().type == TokType.IDENT:
-                        subject_var = self.advance().value.lower()
-                    else:
-                        ok = False
-                    if ok and subject_var:
-                        clauses.append(("random", subject_var))
-                    self.skip_to_semi()
+                    clauses.append(("random_unsupported", raw))
             elif ckw == "parms" and name == "nlin":
                 # PARMS name1=start1 name2=start2 ...;
                 # Declares the parameters PROC NLIN estimates, each with a

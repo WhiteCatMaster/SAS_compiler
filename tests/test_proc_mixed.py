@@ -137,9 +137,9 @@ def test_mixed_requires_model_statement():
 def test_mixed_rejects_random_slope_not_bare_intercept():
     # RANDOM x1 / SUBJECT=subj; is a random-slope model, which is out of
     # scope -- the parser must not silently misinterpret this as the
-    # supported RANDOM INTERCEPT shape. It should be skipped (no "random"
-    # clause recorded), so codegen raises the same clear "RANDOM statement
-    # required" error rather than mishandling it.
+    # supported RANDOM INTERCEPT shape. It should be retained as an
+    # unsupported RANDOM clause, so codegen raises a clear error rather
+    # than mishandling it.
     src = """
     data src;
       input subj x1 y;
@@ -153,6 +153,79 @@ def test_mixed_rejects_random_slope_not_bare_intercept():
     proc mixed data=src;
       model y = x1;
       random x1 / subject=subj;
+    run;
+    """
+    with pytest.raises(CodegenError, match="RANDOM"):
+        run_sas(src)
+
+
+@pytest.mark.parametrize(
+    ("statement", "pattern"),
+    [
+        ("class group;", "CLASS"),
+        ("repeated x1 / subject=subj;", "REPEATED"),
+        ("output out=scored;", "OUTPUT"),
+        ("lsmeans x1;", "LSMEANS"),
+        ("foo x1;", "FOO"),
+    ],
+)
+def test_mixed_rejects_unsupported_statements(statement, pattern):
+    src = """
+    data src;
+      input subj x1 y;
+      datalines;
+    1 1 2
+    1 2 3
+    2 1 4
+    2 2 5
+    ;
+    run;
+    proc mixed data=src;
+      model y = x1;
+      random intercept / subject=subj;
+      %s
+    run;
+    """ % statement
+    with pytest.raises(CodegenError, match=pattern):
+        run_sas(src)
+
+
+def test_mixed_rejects_multiple_random_statements():
+    src = """
+    data src;
+      input subj x1 y;
+      datalines;
+    1 1 2
+    1 2 3
+    2 1 4
+    2 2 5
+    ;
+    run;
+    proc mixed data=src;
+      model y = x1;
+      random intercept / subject=subj;
+      random intercept / subject=subj;
+    run;
+    """
+    with pytest.raises(CodegenError, match="RANDOM"):
+        run_sas(src)
+
+
+def test_mixed_does_not_drop_unsupported_random_statement_before_a_valid_one():
+    src = """
+    data src;
+      input subj x1 y;
+      datalines;
+    1 1 2
+    1 2 3
+    2 1 4
+    2 2 5
+    ;
+    run;
+    proc mixed data=src;
+      model y = x1;
+      random x1 / subject=subj;
+      random intercept / subject=subj;
     run;
     """
     with pytest.raises(CodegenError, match="RANDOM"):

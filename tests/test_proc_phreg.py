@@ -60,6 +60,74 @@ def test_phreg_basic_fit_hazard_ratio_and_coefficient_sign(capsys):
     assert hr > 1.0
 
 
+def test_phreg_rejects_strata_statement():
+    src = """
+    data one;
+      input survtime x1 censor stratum;
+      datalines;
+    1 1 0 1
+    2 2 0 1
+    3 3 1 2
+    4 4 1 2
+    ;
+    run;
+    proc phreg data=one;
+      model survtime*censor(0) = x1;
+      strata stratum;
+    run;
+    """
+    with pytest.raises(CodegenError, match="STRATA"):
+        run_sas(src)
+
+
+@pytest.mark.parametrize(
+    ("statement", "pattern"),
+    [
+        ("output out=scores;", "OUTPUT"),
+        ("class group;", "CLASS"),
+        ("weight w;", "WEIGHT"),
+        ("assessment foo;", "ASSESSMENT"),
+    ],
+)
+def test_phreg_rejects_unsupported_statements(statement, pattern):
+    src = """
+    data one;
+      input survtime x1 censor;
+      datalines;
+    1 1 0
+    2 2 0
+    3 3 1
+    4 4 1
+    ;
+    run;
+    proc phreg data=one;
+      model survtime*censor(0) = x1;
+      %s
+    run;
+    """ % statement
+    with pytest.raises(CodegenError, match=pattern):
+        run_sas(src)
+
+
+def test_phreg_rejects_unsupported_model_options():
+    src = """
+    data one;
+      input survtime x1 censor;
+      datalines;
+    1 1 0
+    2 2 0
+    3 3 1
+    4 4 1
+    ;
+    run;
+    proc phreg data=one;
+      model survtime*censor(0) = x1 / noscore;
+    run;
+    """
+    with pytest.raises(CodegenError, match="MODEL|option"):
+        run_sas(src)
+
+
 def test_phreg_malformed_model_statement_raises_codegen_error():
     src = """
     data one;

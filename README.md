@@ -339,8 +339,9 @@ SAS PROBIT's own OUTPUT keyword, and PROC LOGISTIC's) mirrors
 giving the fitted probability Phi(X @ beta). Scope cuts: no `CLASS`
 statement; only the default normal/probit link is supported — real SAS
 PROBIT's `LINK=` option (`LOGISTIC`, `CLOGLOG` and its variants) is not
-implemented, so a probit model is always fit regardless of any `LINK=`
-given), `TOBIT` (normal-latent censored regression via a deterministic
+implemented; `LINK=` and other unsupported `MODEL` options are rejected
+with a clear compile error rather than silently fitting the default
+normal/probit model), `TOBIT` (normal-latent censored regression via a
 SciPy maximum-likelihood fit; the supported forms are summarized below).
 `PROC TOBIT DATA=...;` requires a numeric response and at least
 one plain numeric predictor. With no censoring declaration,
@@ -1015,7 +1016,8 @@ section listing each predictor's `exp(coef)`. Scope cuts: only a
 single censor value is supported (real SAS PHREG allows
 `censor(v1, v2, ...)`), there is no `OUTPUT OUT=` for risk
 scores/residuals, no `STRATA` statement, and no time-dependent
-covariates — print-only, like `TTEST`/`ANOVA`/`CLUSTER`),
+covariates; `STRATA` and other unsupported statements/options are rejected
+with clear compile errors — print-only, like `TTEST`/`ANOVA`/`CLUSTER`),
 `RELIABILITY` (parametric lifetime-distribution fitting by maximum
 likelihood on possibly right-censored data — `VAR time;` names the single
 numeric time-to-event column (required) and an optional

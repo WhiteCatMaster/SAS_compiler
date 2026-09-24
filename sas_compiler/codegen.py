@@ -1555,6 +1555,82 @@ class CodeGen:
                 return v
         return None
 
+    @staticmethod
+    def _validate_proc_options(
+        proc: A.ProcStep, allowed: tuple[str, ...], label: str
+    ):
+        """Reject PROC-statement options outside a procedure's small grammar.
+
+        The generic PROC parser intentionally remains permissive so older
+        procedures can keep their historical option handling.  Focused
+        procedures use this guard before resolving DATA= so an option that
+        would otherwise be silently ignored cannot change the apparent
+        analysis without a diagnostic.
+        """
+        unknown = sorted(set(proc.options) - set(allowed))
+        if not unknown:
+            return
+        rendered = []
+        for key in unknown:
+            value = proc.options[key]
+            rendered.append(
+                key.upper() if value is True else f"{key.upper()}={value!r}"
+            )
+        supported = ", ".join(
+            f"{key.upper()}=" for key in allowed if not key.startswith("_")
+        )
+        detail = "; supported options are " + supported if supported else ""
+        raise CodegenError(
+            f"PROC {label}: unsupported PROC option(s): "
+            + ", ".join(rendered)
+            + detail
+        )
+
+    @staticmethod
+    def _validate_proc_clauses(
+        proc: A.ProcStep,
+        allowed: tuple[str, ...],
+        label: str,
+        supported: str,
+    ):
+        """Reject statements outside a focused PROC's supported surface."""
+        for key, _payload in proc.clauses:
+            if key not in allowed:
+                raise CodegenError(
+                    f"PROC {label}: unsupported {str(key).upper()} statement; "
+                    f"supported statements are {supported}"
+                )
+        for key in allowed:
+            if sum(kind == key for kind, _payload in proc.clauses) > 1:
+                raise CodegenError(
+                    f"PROC {label}: specify at most one {key.upper()} statement"
+                )
+
+    @staticmethod
+    def _reject_unsupported_model_options(label: str, raw: str):
+        """Reject a MODEL ``/`` suffix for a procedure with no MODEL options.
+
+        A few historical model parsers intentionally strip everything after
+        ``/`` before tokenizing predictors.  That is useful for PROCs with
+        real supported options, but unsafe for a focused procedure whose
+        documented grammar has none: doing so would make (for example)
+        ``NOINT`` or ``LINK=`` look like the default analysis.
+        """
+        if "/" not in raw:
+            return
+        option_text = raw.split("/", 1)[1].strip()
+        if label == "PROBIT" and re.search(r"\blink\b", option_text, re.I):
+            raise CodegenError(
+                "PROC PROBIT: unsupported LINK= option; only the default "
+                "normal/probit link is available"
+            )
+        words = re.findall(r"[A-Za-z_]\w*", option_text)
+        detail = ", ".join(word.upper() for word in words) or repr(option_text)
+        raise CodegenError(
+            f"PROC {label}: unsupported MODEL option(s) ({detail}); "
+            "the focused procedure accepts only the plain MODEL form"
+        )
+
     def _gen_proc_filters(self, proc: A.ProcStep):
         """Emit WHERE-statement and OBS=/FIRSTOBS= filtering lines for a
         PROC's already-loaded _df (dataset options flattened into PROC
@@ -3478,10 +3554,20 @@ class CodeGen:
             self._store_out(proc_out, normalize_dsname(proc_out), "_npvar_result")
 
     def _gen_proc_reg(self, proc: A.ProcStep):
-        dsname = self._resolve_ds(proc)
-        model_raw = self._clause(proc, "model")
-        if not model_raw:
-            raise CodegenError("PROC REG requires a MODEL statement")
+        self._validate_proc_options(proc, ("data", "obs", "firstobs"), "REG")
+        self._validate_proc_clauses(
+            proc,
+            ("model", "output", "where"),
+            "REG",
+            "MODEL, OUTPUT, and WHERE",
+        )
+        model_clauses = [payload for kind, payload in proc.clauses if kind == "model"]
+        if len(model_clauses) != 1 or not model_clauses[0]:
+            if not model_clauses:
+                raise CodegenError("PROC REG requires a MODEL statement")
+            raise CodegenError("PROC REG supports only one MODEL statement")
+
+        model_raw = model_clauses[0]
         y, xs = self._parse_model_stmt(model_raw)
         model_opts = model_raw.split("/", 1)[1] if "/" in model_raw else ""
         want_vif = bool(re.search(r"(?i)\bvif\b", model_opts))
@@ -3501,6 +3587,7 @@ class CodeGen:
         slentry_m = re.search(r"(?i)\bslentry\s*=\s*([\d.]+)", model_opts)
         slentry = float(slentry_m.group(1)) if slentry_m else 0.05
         output_clause = self._clause(proc, "output")
+        dsname = self._resolve_ds(proc)
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         out_stats_lit = "None"
@@ -4210,23 +4297,53 @@ class CodeGen:
         intercept grouping variable is supported: no random slopes, no
         multiple RANDOM statements, no REPEATED, no CLASS. Print-only (no
         OUTPUT OUT=/LSMEANS) -- see runtime.proc_mixed_fit's docstring."""
-        dsname = self._resolve_ds(proc)
-        model_raw = self._clause(proc, "model")
-        if not model_raw:
-            raise CodegenError("PROC MIXED requires a MODEL statement")
+        self._validate_proc_options(proc, ("data", "obs", "firstobs"), "MIXED")
+        allowed_clauses = {"model", "random", "where"}
+        for kind, _payload in proc.clauses:
+            if kind == "random_unsupported":
+                raise CodegenError(
+                    "PROC MIXED: unsupported RANDOM statement; only "
+                    "RANDOM INTERCEPT / SUBJECT=<variable> is supported"
+                )
+            if kind not in allowed_clauses:
+                raise CodegenError(
+                    f"PROC MIXED: unsupported {str(kind).upper()} statement; "
+                    "supported statements are MODEL, RANDOM INTERCEPT / "
+                    "SUBJECT=<variable>, and WHERE"
+                )
+        for statement in ("model", "random", "where"):
+            if sum(kind == statement for kind, _payload in proc.clauses) > 1:
+                raise CodegenError(
+                    f"PROC MIXED: specify at most one {statement.upper()} statement"
+                )
+
+        model_clauses = [payload for kind, payload in proc.clauses if kind == "model"]
+        if len(model_clauses) != 1 or not model_clauses[0]:
+            if not model_clauses:
+                raise CodegenError("PROC MIXED requires a MODEL statement")
+            raise CodegenError("PROC MIXED supports only one MODEL statement")
+        model_raw = model_clauses[0]
+        self._reject_unsupported_model_options("MIXED", model_raw)
         y, xs = self._parse_model_stmt(model_raw)
 
-        subject_var = None
-        for k, v in proc.clauses:
-            if k == "random":
-                subject_var = v
-                break
-        if not subject_var:
+        random_clauses = [payload for kind, payload in proc.clauses if kind == "random"]
+        if len(random_clauses) != 1 or not random_clauses[0]:
+            if not random_clauses:
+                raise CodegenError(
+                    "PROC MIXED requires a RANDOM INTERCEPT / SUBJECT=...; "
+                    "statement (only a single random-intercept model is supported)"
+                )
             raise CodegenError(
-                "PROC MIXED requires a RANDOM INTERCEPT / SUBJECT=...; "
-                "statement (only a single random-intercept model is supported)"
+                "PROC MIXED: the RANDOM statement must be "
+                "RANDOM INTERCEPT / SUBJECT=<variable>"
+            )
+        subject_var = random_clauses[0]
+        if not isinstance(subject_var, str) or not subject_var:
+            raise CodegenError(
+                "PROC MIXED: the RANDOM statement must name one SUBJECT variable"
             )
 
+        dsname = self._resolve_ds(proc)
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         self.w(f"_r.proc_mixed_fit(_df, {y!r}, {xs!r}, {subject_var!r})")
@@ -4295,14 +4412,25 @@ class CodeGen:
         self.w(f"_r.proc_varcomp_fit(_df, {y!r}, {class_var!r})")
 
     def _gen_proc_logistic(self, proc: A.ProcStep):
-        dsname = self._resolve_ds(proc)
-        model_raw = self._clause(proc, "model")
-        if not model_raw:
-            raise CodegenError("PROC LOGISTIC requires a MODEL statement")
+        self._validate_proc_options(proc, ("data", "obs", "firstobs"), "LOGISTIC")
+        self._validate_proc_clauses(
+            proc,
+            ("model", "class", "output", "where"),
+            "LOGISTIC",
+            "MODEL, CLASS, OUTPUT, and WHERE",
+        )
+        model_clauses = [payload for kind, payload in proc.clauses if kind == "model"]
+        if len(model_clauses) != 1 or not model_clauses[0]:
+            if not model_clauses:
+                raise CodegenError("PROC LOGISTIC requires a MODEL statement")
+            raise CodegenError("PROC LOGISTIC supports only one MODEL statement")
+
+        model_raw = model_clauses[0]
         y, xs = self._parse_model_stmt(model_raw)
         class_clause = self._clause(proc, "class")
         class_vars = [n for n, _ in class_clause] if class_clause else []
         output_clause = self._clause(proc, "output")
+        dsname = self._resolve_ds(proc)
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         out_stats_lit = "None"
@@ -4326,18 +4454,36 @@ class CodeGen:
         of a continuous response fit with OLS. Real SAS PROC PROBIT's
         LINK= option (LOGISTIC/CLOGLOG/CLOGLOG-alternatives) is a
         deliberate scope cut -- only the default normal/probit link is
-        supported, so LINK= is not even parsed.
+        supported, so LINK= and other MODEL options are rejected instead of
+        being silently ignored.
 
         OUTPUT OUT= P= reuses the same generic _output_stat_dict/
         _store_out machinery PROC REG/QUANTREG/COUNTREG use for their
         OUTPUT OUT= statistics, with P= (matching PROC LOGISTIC's own
         OUTPUT keyword for a fitted probability) as the recognized
         statistic for the fitted probability Phi(X @ beta)."""
-        dsname = self._resolve_ds(proc)
-        model_raw = self._clause(proc, "model")
-        if not model_raw:
-            raise CodegenError("PROC PROBIT requires a MODEL statement")
+        if "link" in proc.options:
+            raise CodegenError(
+                "PROC PROBIT: unsupported LINK= option; only the default "
+                "normal/probit link is available"
+            )
+        self._validate_proc_options(proc, ("data", "obs", "firstobs"), "PROBIT")
+        self._validate_proc_clauses(
+            proc,
+            ("model", "output", "where"),
+            "PROBIT",
+            "MODEL, OUTPUT, and WHERE",
+        )
+        model_clauses = [payload for kind, payload in proc.clauses if kind == "model"]
+        if len(model_clauses) != 1 or not model_clauses[0]:
+            if not model_clauses:
+                raise CodegenError("PROC PROBIT requires a MODEL statement")
+            raise CodegenError("PROC PROBIT supports only one MODEL statement")
+        model_raw = model_clauses[0]
+        self._reject_unsupported_model_options("PROBIT", model_raw)
         y, xs = self._parse_model_stmt(model_raw)
+
+        dsname = self._resolve_ds(proc)
         output_clause = self._clause(proc, "output")
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
@@ -5342,14 +5488,25 @@ class CodeGen:
             self._store_out(output_clause.get("out_raw"), out, "_scored")
 
     def _gen_proc_glm(self, proc: A.ProcStep):
-        dsname = self._resolve_ds(proc)
-        model_raw = self._clause(proc, "model")
-        if not model_raw:
-            raise CodegenError("PROC GLM requires a MODEL statement")
+        self._validate_proc_options(proc, ("data", "obs", "firstobs"), "GLM")
+        self._validate_proc_clauses(
+            proc,
+            ("model", "class", "output", "where"),
+            "GLM",
+            "MODEL, CLASS, OUTPUT, and WHERE",
+        )
+        model_clauses = [payload for kind, payload in proc.clauses if kind == "model"]
+        if len(model_clauses) != 1 or not model_clauses[0]:
+            if not model_clauses:
+                raise CodegenError("PROC GLM requires a MODEL statement")
+            raise CodegenError("PROC GLM supports only one MODEL statement")
+
+        model_raw = model_clauses[0]
         y, xs = self._parse_model_stmt(model_raw)
         class_clause = self._clause(proc, "class")
         class_vars = [n for n, _ in class_clause] if class_clause else []
         output_clause = self._clause(proc, "output")
+        dsname = self._resolve_ds(proc)
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         out_stats_lit = "None"
@@ -5376,10 +5533,21 @@ class CodeGen:
         censor value (matching PROC LIFETEST's convention in this
         codebase, if present), no OUTPUT OUT=, no STRATA, no
         time-dependent covariates."""
-        dsname = self._resolve_ds(proc)
-        model_raw = self._clause(proc, "model")
-        if not model_raw:
-            raise CodegenError("PROC PHREG requires a MODEL statement")
+        self._validate_proc_options(proc, ("data", "obs", "firstobs"), "PHREG")
+        self._validate_proc_clauses(
+            proc,
+            ("model", "where"),
+            "PHREG",
+            "MODEL and WHERE",
+        )
+        model_clauses = [payload for kind, payload in proc.clauses if kind == "model"]
+        if len(model_clauses) != 1 or not model_clauses[0]:
+            if not model_clauses:
+                raise CodegenError("PROC PHREG requires a MODEL statement")
+            raise CodegenError("PROC PHREG supports only one MODEL statement")
+        model_raw = model_clauses[0]
+        self._reject_unsupported_model_options("PHREG", model_raw)
+
         m = re.match(
             r"^\s*([A-Za-z_]\w*)\s*\*\s*([A-Za-z_]\w*)\s*\(\s*([\d.]+)\s*\)\s*=\s*(.+)$",
             model_raw,
@@ -5395,11 +5563,13 @@ class CodeGen:
         censorvar = m.group(2).lower()
         censorvalue = float(m.group(3))
         rhs = m.group(4)
-        # Strip a trailing `/ options` clause, mirroring _parse_model_stmt.
+        # MODEL options were rejected above; keep this split for the clean
+        # predictor text and as a defensive guard for future parser changes.
         rhs = rhs.split("/", 1)[0]
         xs = [tok.lower() for tok in re.split(r"[\s+]+", rhs.strip()) if tok and tok != "+"]
         if not xs:
             raise CodegenError("PROC PHREG: MODEL statement has no predictors")
+        dsname = self._resolve_ds(proc)
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         self.w(
