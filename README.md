@@ -139,8 +139,9 @@ bounds of a 95% confidence interval for the mean, fixed at 95% — there is no
 `ALPHA=` option to change the confidence level) — in place of the
 N/MEAN/STD/MIN/MAX default — plus `TYPES`/`WAYS` class-combination control), `FREQ` (one-way
 and two-way `TABLES` with SAS-style frequency, cumulative, row-percent,
-column-percent, and total tables; one- and two-way `OUTPUT OUT=` datasets
-retain the same complete long-form statistics, and `MISSING`, `NOPRINT`,
+column-percent, and total tables; one- and two-way `TABLES ... / OUT=` and
+`OUTPUT OUT=` datasets retain the same complete long-form statistics, and
+`MISSING`, `NOPRINT`,
 `NOCUM`, `NOROW`, `NOCOL`, `NLEVELS=`, and `ORDER=` table options are
 supported where noted below; `CHISQ` table option on both one-way
 `TABLES` — a Pearson chi-square goodness-of-fit test against equal
