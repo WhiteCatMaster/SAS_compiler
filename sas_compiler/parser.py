@@ -790,8 +790,12 @@ class Parser:
             fmt += self.advance().value
         elif self.peek().type == TokType.OP and self.peek().value == ".":
             self.advance()
+            # Preserve the bare dot as part of the SAS format spelling.  The
+            # old path consumed it without appending anything, turning
+            # ``best.`` into ``best`` and making metadata reports lossy.
+            fmt += "."
             if self.peek().type == TokType.NUMBER:
-                fmt += "." + self.advance().value
+                fmt += self.advance().value
         return fmt
 
     def _looks_like_format_entry(self) -> bool:
@@ -830,13 +834,20 @@ class Parser:
                 pending = []
                 continue
             name = self.advance().value.lower()
-            # `$` immediately after a var means `var $fmt.` char format.
+            # `$` immediately after a var means `var $fmt.` (or the
+            # common character width form `var $8.`).  Keep the width
+            # form in the per-dataset FORMAT map as well; silently dropping
+            # it would make a later metadata report lose a representable
+            # character format.
             if self.peek().type == TokType.OP and self.peek().value == "$":
                 self.advance()
-                if self.peek().type != TokType.IDENT:
+                if self.peek().type == TokType.IDENT:
+                    fmt = "$" + self.advance().value
+                elif self.peek().type == TokType.NUMBER:
+                    fmt = "$" + self.advance().value
+                else:
                     pending.append(name)
                     continue
-                fmt = "$" + self.advance().value
                 fmt = self._consume_format_suffix(fmt)
                 pending.append(name)
                 for v in pending:
@@ -1923,10 +1934,12 @@ class Parser:
         name = self.advance().value.lower()
         options = {}
         score_seen_options: set[str] = set()
-        # PROC FTEST and PROC SCORE have deliberately small option grammars.
-        # Keep unexpected option tokens for those procedures so code generation
-        # can reject malformed input instead of silently discarding it.  Other
-        # PROCs retain their historical permissive option parsing.
+        var_seen_options: set[str] = set()
+        # PROC FTEST, PROC SCORE, and PROC VAR have deliberately small option
+        # grammars.  Keep unexpected option tokens for those procedures so
+        # code generation can reject malformed input instead of silently
+        # discarding it.  Other PROCs retain their historical permissive
+        # option parsing.
         proc_option_extras = []
         while self.peek().type not in (TokType.SEMI, TokType.EOF):
             if self.peek().type == TokType.IDENT and self.peek(1).type == TokType.OP and self.peek(1).value == "=":
@@ -1937,7 +1950,28 @@ class Parser:
                         options.setdefault("_duplicate_options", []).append(key)
                     else:
                         score_seen_options.add(key)
-                if name == "ftest" and key in ("h0", "alpha"):
+                if name == "var":
+                    if key in var_seen_options:
+                        options.setdefault("_duplicate_options", []).append(key)
+                    else:
+                        var_seen_options.add(key)
+                if name == "var" and key == "data":
+                    # PROC VAR accepts a plain DATA= member only.  Consume a
+                    # parenthesized dataset-option span so its tokens cannot
+                    # masquerade as later PROC options; CodeGen gives the
+                    # focused unsupported-option diagnostic.
+                    if self.peek().type == TokType.LPAREN:
+                        options[key] = None
+                        options["_data_options"] = self._consume_var_parenthesized()
+                    elif self.peek().type == TokType.IDENT:
+                        options[key] = self._read_dotted_name()
+                        if self.peek().type == TokType.LPAREN:
+                            options["_data_options"] = self._consume_var_parenthesized()
+                    elif self.peek().type not in (TokType.SEMI, TokType.EOF):
+                        options[key] = self.advance().value
+                    else:
+                        options[key] = ""
+                elif name == "ftest" and key in ("h0", "alpha"):
                     if key in options:
                         raise self._err(
                             f"PROC FTEST {key.upper()}= may be specified only once"
@@ -2095,6 +2129,12 @@ class Parser:
                         options.setdefault("_duplicate_options", []).append(flag_key)
                     else:
                         score_seen_options.add(flag_key)
+                if name == "var":
+                    flag_key = flag.lower()
+                    if flag_key in var_seen_options:
+                        options.setdefault("_duplicate_options", []).append(flag_key)
+                    else:
+                        var_seen_options.add(flag_key)
                 if flag.lower() == "data":
                     raise self._err(
                         f"PROC {name.upper()} has bare 'DATA' with no '=' "
@@ -2112,14 +2152,16 @@ class Parser:
                     options[flag.lower()] = True
             else:
                 extra_tok = self.advance()
-                if name in {"score", "spectra", "catmod"} or (
+                if name in {"score", "spectra", "catmod", "var"} or (
                     name == "ftest" and extra_tok.value not in ("(", ")", ",")
                 ):
                     proc_option_extras.append(str(extra_tok.value))
-        if name in {"ftest", "score", "spectra"} and proc_option_extras:
+        if name in {"ftest", "score", "spectra", "var"} and proc_option_extras:
             options["_extra"] = proc_option_extras
         self.skip_to_semi()
 
+        if name == "var":
+            return self._parse_proc_var(options)
         if name == "sql":
             return self._parse_proc_sql(options)
         if name == "format":
@@ -2700,6 +2742,313 @@ class Parser:
         if self.peek().type not in (TokType.SEMI, TokType.EOF):
             self.advance()
         return (0.0, excl)
+
+    # ------------- focused PROC VAR metadata grammar -------------
+    #
+    # PROC VAR is intentionally handled separately from the historical generic
+    # PROC-clause parser.  The generic parser is permissive by design for
+    # many statistical procedures, but silently dropping a misspelled metadata
+    # statement would make a metadata report look authoritative when it is
+    # not.  Keep the supported statement payloads structured and retain an
+    # ``unsupported`` clause for everything else so CodeGen can issue a
+    # procedure-specific diagnostic before emitting Python.
+    def _parse_var_length_entries(self) -> list:
+        """Parse the small LENGTH statement surface used by PROC VAR.
+
+        The parser keeps entries even when a name is repeated.  Duplicate
+        names are a semantic error and are diagnosed by CodeGen, where the
+        same validation is also applied to hand-built ASTs.
+        """
+        entries: list = []
+        pending: list[str] = []
+        is_char = False
+        length: int | None = None
+
+        def flush():
+            nonlocal pending, is_char, length
+            for name in pending:
+                entries.append((name, bool(is_char), 8 if length is None else length))
+            pending = []
+            is_char = False
+            length = None
+
+        while not self._var_statement_end():
+            if self.peek().type == TokType.COMMA:
+                self.advance()
+                continue
+            if self.peek().type == TokType.IDENT:
+                # ``a 8 b 10`` starts a new declaration after a complete
+                # numeric length.  Grouped names (``a b 8``) remain pending.
+                if pending and length is not None:
+                    flush()
+                pending.append(self.advance().value.lower())
+                continue
+            if self.peek().type == TokType.OP and self.peek().value == "$":
+                self.advance()
+                is_char = True
+                continue
+            if self.peek().type == TokType.NUMBER:
+                if not pending:
+                    raise self._err(
+                        "PROC VAR LENGTH length must follow at least one variable name"
+                    )
+                raw = self.advance().value
+                try:
+                    value = float(raw)
+                except (TypeError, ValueError, OverflowError):
+                    value = float("nan")
+                if not value.is_integer() or value < 1:
+                    raise self._err(
+                        f"PROC VAR LENGTH length must be a positive integer; got {raw!r}"
+                    )
+                length = int(value)
+                continue
+            raise self._err(
+                "PROC VAR LENGTH accepts variable names, an optional '$', and a "
+                f"positive integer length; found {self.peek().value!r}"
+            )
+
+        if pending:
+            flush()
+        elif not entries:
+            raise self._err("PROC VAR LENGTH statement names no variables")
+        self._consume_var_statement_semicolon()
+        return entries
+
+    def _parse_var_label_entries(self) -> list:
+        """Parse strict ``LABEL variable="text"`` entries."""
+        entries: list = []
+        saw_entry = False
+        while not self._var_statement_end():
+            if self.peek().type == TokType.COMMA:
+                self.advance()
+                continue
+            if self.peek().type != TokType.IDENT:
+                raise self._err(
+                    "PROC VAR LABEL expects a variable name followed by '=' and a "
+                    f"quoted label; found {self.peek().value!r}"
+                )
+            name = self.advance().value.lower()
+            if not (self.peek().type == TokType.OP and self.peek().value == "="):
+                raise self._err(
+                    f"PROC VAR LABEL variable {name!r} must be followed by '=' and a quoted label"
+                )
+            self.advance()
+            if self.peek().type != TokType.STRING:
+                raise self._err(
+                    f"PROC VAR LABEL variable {name!r} requires a quoted label; "
+                    f"found {self.peek().value!r}"
+                )
+            entries.append((name, self.advance().value))
+            saw_entry = True
+        if not saw_entry:
+            raise self._err("PROC VAR LABEL statement names no variables")
+        self._consume_var_statement_semicolon()
+        return entries
+
+    def _parse_var_format_entries(self, statement: str) -> list:
+        """Parse a strict FORMAT/INFORMAT assignment list.
+
+        A format token is an identifier (optionally preceded by ``$``)
+        followed by a dot suffix.  Names before that token are the variables
+        receiving the format, which permits both ``FORMAT a b best.;`` and
+        ``FORMAT a b $gender.;`` without relying on the permissive DATA-step
+        FORMAT parser.
+        """
+        pending: list[str] = []
+        entries: list = []
+
+        def assign(fmt: str):
+            if not pending:
+                raise self._err(
+                    f"PROC VAR {statement.upper()} format {fmt!r} has no variable name"
+                )
+            for name in pending:
+                entries.append((name, fmt))
+            pending.clear()
+
+        while not self._var_statement_end():
+            if self.peek().type == TokType.COMMA:
+                self.advance()
+                continue
+            if self.peek().type == TokType.OP and self.peek().value == "$":
+                self.advance()
+                if self.peek().type == TokType.IDENT:
+                    fmt_name = self.advance().value.lower()
+                elif self.peek().type == TokType.NUMBER:
+                    # Character width formats such as `$8.` are represented
+                    # by the existing FORMAT runtime and are safe metadata.
+                    fmt_name = self.advance().value
+                else:
+                    raise self._err(
+                        f"PROC VAR {statement.upper()} '$' must be followed by a format name or width"
+                    )
+                if not self._peek_format_suffix():
+                    raise self._err(
+                        f"PROC VAR {statement.upper()} format '${fmt_name}' requires a "
+                        "dot suffix (for example $8. or $gender.)"
+                    )
+                assign("$" + fmt_name + self._consume_format_suffix(""))
+                continue
+            if self.peek().type == TokType.NUMBER:
+                # A width-only numeric format (``8.``/``8.2``) is a valid
+                # format spelling understood by the existing runtime.  It is
+                # unambiguous here because variable names cannot begin with a
+                # number.
+                raw = self.advance().value
+                if "." in raw:
+                    assign(raw)
+                elif self._peek_format_suffix():
+                    assign(raw + self._consume_format_suffix(""))
+                else:
+                    raise self._err(
+                        f"PROC VAR {statement.upper()} numeric format {raw!r} requires a dot suffix"
+                    )
+                continue
+            if self.peek().type != TokType.IDENT:
+                raise self._err(
+                    f"PROC VAR {statement.upper()} expects variable names followed by "
+                    f"a format name; found {self.peek().value!r}"
+                )
+            name = self.advance().value.lower()
+            if self._peek_format_suffix():
+                assign(name + self._consume_format_suffix(""))
+            else:
+                pending.append(name)
+
+        if pending:
+            raise self._err(
+                f"PROC VAR {statement.upper()} statement has variables without a format: "
+                + ", ".join(pending)
+            )
+        if not entries:
+            raise self._err(f"PROC VAR {statement.upper()} statement names no variables")
+        self._consume_var_statement_semicolon()
+        return entries
+
+    def _parse_var_output_clause(self) -> dict:
+        """Parse ``OUTPUT OUT=metadata`` for PROC VAR.
+
+        No result-statistic keywords belong in this focused metadata output.
+        Keep them in ``unsupported`` rather than silently dropping them.
+        """
+        out_raw: str | None = None
+        unsupported: list[str] = []
+        duplicate_out = False
+        while not self._var_statement_end():
+            if self.peek().type == TokType.COMMA:
+                self.advance()
+                continue
+            if (
+                self.peek().type == TokType.IDENT
+                and self.peek(1).type == TokType.OP
+                and self.peek(1).value == "="
+            ):
+                key = self.advance().value.lower()
+                self.advance()
+                if key == "out":
+                    if out_raw is not None:
+                        duplicate_out = True
+                    if self.peek().type != TokType.IDENT:
+                        raise self._err(
+                            "PROC VAR OUTPUT OUT= requires a dataset name"
+                        )
+                    out_raw = self._read_dotted_name()
+                    if self.peek().type == TokType.LPAREN:
+                        # Consume the malformed suffix so the next statement
+                        # is not mistaken for a PROC option; CodeGen will
+                        # report the unsupported dataset option.
+                        unsupported.append("OUT= dataset options")
+                        self._consume_var_parenthesized()
+                    continue
+                # Consume a value token for a useful diagnostic, while never
+                # treating an unknown OUTPUT keyword as an assignment.
+                if not self._var_statement_end():
+                    value = str(self.advance().value)
+                    unsupported.append(f"{key}={value}")
+                else:
+                    unsupported.append(f"{key}=")
+                continue
+            if self.peek().type == TokType.IDENT:
+                unsupported.append(str(self.advance().value))
+                continue
+            unsupported.append(str(self.advance().value))
+        self._consume_var_statement_semicolon()
+        return {
+            "out": normalize_dsname(out_raw) if out_raw else None,
+            "out_raw": out_raw,
+            "unsupported": unsupported,
+            "duplicate_out": duplicate_out,
+        }
+
+    def _var_statement_end(self) -> bool:
+        """Whether the cursor is at a PROC VAR statement terminator."""
+        return (
+            self.peek().type in (TokType.SEMI, TokType.EOF)
+            or self.is_kw_any({"run", "quit", "data", "proc"})
+        )
+
+    def _consume_var_statement_semicolon(self):
+        if self.peek().type == TokType.SEMI:
+            self.advance()
+
+    def _consume_var_parenthesized(self) -> str:
+        """Consume one parenthesized token span and return its raw spelling."""
+        if self.peek().type != TokType.LPAREN:
+            return ""
+        start = self.peek().pos
+        depth = 0
+        while not self.at_eof():
+            if self.peek().type == TokType.LPAREN:
+                depth += 1
+            elif self.peek().type == TokType.RPAREN:
+                depth -= 1
+                self.advance()
+                if depth == 0:
+                    return self.source[start:self.peek().pos]
+                continue
+            self.advance()
+        return self.source[start:]
+
+    def _parse_var_unknown_tail(self) -> str:
+        parts: list[str] = []
+        while not self._var_statement_end():
+            parts.append(str(self.advance().value))
+        self._consume_var_statement_semicolon()
+        return " ".join(parts).strip()
+
+    def _parse_proc_var(self, options: dict) -> A.ProcStep:
+        """Parse the deliberately focused PROC VAR metadata grammar."""
+        clauses: list = []
+        while True:
+            self.skip_semis()
+            if self._var_statement_end():
+                break
+            if self.peek().type != TokType.IDENT:
+                raise self._err(
+                    "PROC VAR expected a metadata statement (LENGTH, LABEL, "
+                    "FORMAT, INFORMAT, or OUTPUT); "
+                    f"found {self.peek().value!r}"
+                )
+            keyword = self.advance().value.lower()
+            if keyword == "length":
+                clauses.append(("length", self._parse_var_length_entries()))
+            elif keyword == "label":
+                clauses.append(("label", self._parse_var_label_entries()))
+            elif keyword in ("format", "informat"):
+                clauses.append((keyword, self._parse_var_format_entries(keyword)))
+            elif keyword == "output":
+                clauses.append(("output", self._parse_var_output_clause()))
+            else:
+                clauses.append((
+                    "unsupported",
+                    {"name": keyword, "raw": self._parse_var_unknown_tail()},
+                ))
+
+        if self.is_kw("run") or self.is_kw("quit"):
+            self.advance()
+            self._consume_var_statement_semicolon()
+        return A.ProcStep(name="var", options=options, clauses=clauses)
 
     def _parse_proc_format(self, options) -> A.ProcStep:
         clauses = []

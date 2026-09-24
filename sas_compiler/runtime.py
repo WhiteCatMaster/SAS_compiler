@@ -6228,6 +6228,153 @@ def db_read_table(libref: str, table: str) -> pd.DataFrame:
     return df
 
 
+def _var_scalar_is_missing(value) -> bool:
+    """Missing check for one metadata-length inspection value.
+
+    ``pd.NA`` cannot be coerced with ``bool(pd.isna(value))`` directly, and
+    treating it as the literal text ``'<NA>'`` would invent a character width.
+    """
+    try:
+        missing = pd.isna(value)
+        if isinstance(missing, (bool, np.bool_)):
+            return bool(missing)
+    except (TypeError, ValueError):
+        pass
+    return value is None or (isinstance(value, str) and value.strip() == "")
+
+
+def _var_metadata_lookup(mapping: dict, name: str):
+    """Case-insensitive lookup for the compiler's flat metadata maps."""
+    if name in mapping:
+        return mapping[name]
+    for key, value in mapping.items():
+        if str(key).lower() == name.lower():
+            return value
+    return None
+
+
+def _var_metadata_text(value) -> str:
+    if value is None:
+        return ""
+    return str(value)
+
+
+def proc_var_metadata(
+    df: pd.DataFrame,
+    formats: dict | None = None,
+    labels: dict | None = None,
+    dataset_name: str | None = None,
+    noprint: bool = False,
+    format_overrides: dict | None = None,
+    label_overrides: dict | None = None,
+) -> pd.DataFrame:
+    """Build the focused PROC VAR metadata dataset.
+
+    The runtime has two durable per-variable metadata maps, ``formats`` and
+    ``labels``.  They are copied before applying the optional statement
+    overrides, so a report without overrides preserves the source dataset's
+    existing FORMAT/LABEL attributes.  ``format_overrides`` and
+    ``label_overrides`` are kept separate only to validate that explicitly
+    supplied names really exist in the source frame; stale entries in an
+    existing map (for example after a prior rename) are simply ignored.
+
+    SAS variable lengths and informats are not durable in this runtime.  The
+    output therefore reports numeric columns as ``num`` with length 8 and
+    character columns as ``char`` with the maximum observed nonmissing string
+    width (minimum 1).  This is deliberately labeled as an observed-width
+    estimate by the compiler documentation rather than presented as a lost
+    descriptor attribute.
+    """
+    if not isinstance(df, pd.DataFrame):
+        raise RuntimeError("PROC VAR input must be a pandas DataFrame")
+    if not isinstance(noprint, bool):
+        raise RuntimeError("PROC VAR NOPRINT must be a boolean")
+
+    def normalize_map(value, role: str) -> dict:
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise RuntimeError(f"PROC VAR {role} metadata must be a mapping")
+        return dict(value)
+
+    base_formats = normalize_map(formats, "FORMAT")
+    base_labels = normalize_map(labels, "LABEL")
+    explicit_formats = normalize_map(format_overrides, "FORMAT")
+    explicit_labels = normalize_map(label_overrides, "LABEL")
+    effective_formats = dict(base_formats)
+    effective_formats.update(explicit_formats)
+    effective_labels = dict(base_labels)
+    effective_labels.update(explicit_labels)
+
+    names = [str(column) for column in df.columns]
+    lower_names = [name.lower() for name in names]
+    if len(set(lower_names)) != len(lower_names):
+        duplicates = sorted({name for name in lower_names if lower_names.count(name) > 1})
+        raise RuntimeError(
+            "PROC VAR cannot describe DATA= with duplicate column name(s): "
+            + ", ".join(duplicates)
+        )
+    known = set(lower_names)
+    for role, overrides in (("FORMAT", explicit_formats), ("LABEL", explicit_labels)):
+        unknown = sorted(
+            str(name) for name in overrides
+            if str(name).lower() not in known
+        )
+        if unknown:
+            raise RuntimeError(
+                f"PROC VAR {role} statement names variable(s) not present in DATA=: "
+                + ", ".join(unknown)
+            )
+
+    rows: list[dict] = []
+    for position, (name, lower_name) in enumerate(zip(names, lower_names), start=1):
+        # Positional indexing is important: a malformed frame with duplicate
+        # columns is rejected above, and avoids any label-based column lookup.
+        series = df.iloc[:, position - 1]
+        numeric = pd.api.types.is_numeric_dtype(series)
+        if numeric:
+            var_type = "num"
+            length = 8
+        else:
+            var_type = "char"
+            length = 1
+            for value in series.tolist():
+                if _var_scalar_is_missing(value):
+                    continue
+                try:
+                    text = sas_text(value)
+                except Exception:
+                    text = str(value)
+                length = max(length, len(text))
+        rows.append(
+            {
+                "position": position,
+                "name": name,
+                "type": var_type,
+                "length": int(length),
+                "label": _var_metadata_text(_var_metadata_lookup(effective_labels, lower_name)),
+                "format": _var_metadata_text(_var_metadata_lookup(effective_formats, lower_name)),
+            }
+        )
+
+    result = pd.DataFrame(
+        rows,
+        columns=["position", "name", "type", "length", "label", "format"],
+    )
+    if not noprint:
+        print("The VAR Procedure")
+        print(f"Data Set: {dataset_name or 'WORK'}")
+        print(f"Number of Variables: {len(result)}")
+        print(result.to_string(index=False))
+    return result
+
+
+# Descriptive aliases are convenient for callers that treat PROC VAR as a
+# report procedure, while the generated code uses the metadata-oriented name.
+proc_var_report = proc_var_metadata
+proc_var = proc_var_metadata
+
+
 def get_proc_df(DS: dict, flat_name: str) -> pd.DataFrame:
     """Fetch a PROC's DATA= dataset tolerantly: exact match first, then a
     same-table fallback (any key ending with the same table suffix), then

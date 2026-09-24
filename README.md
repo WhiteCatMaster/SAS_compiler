@@ -46,7 +46,8 @@ sasc --version                         # print the installed version and exit
 Or from the repo without installing: `python -m sas_compiler.cli program.sas --run`.
 
 See `examples/*.sas` for programs covering macros, arrays, DO loops,
-BY-group processing, MERGE, dataset options, and PROC SQL.
+BY-group processing, MERGE, dataset options, PROC SQL, and the focused
+metadata report in `examples/proc_var.sas`.
 
 ## What's supported
 
@@ -112,7 +113,17 @@ numeric, date, `LAG`, `DIF`, `IFN`/`IFC`, `COALESCE`,
 plus `VAR`, `WHERE`, `OBS=`/`FIRSTOBS=`, `NOOBS`, and a `SUM` totals row),
 `CONTENTS` (NOBS plus variable names/types), `CATALOG` (listing the
 current WORK datasets with `CONTENTS`/`CONTENTS OUT=`, plus safe `DELETE` and
-`CHANGE`/`RENAME` operations on those datasets), `SORT` (`BY`, `OUT=`,
+`CHANGE`/`RENAME` operations on those datasets), `VAR` (a focused, read-only
+variable-metadata report: `DATA=` is required; `NOPRINT` suppresses the
+report; `LABEL` and `FORMAT` statements override the corresponding existing
+metadata for the report without rewriting the source dataset; `OUTPUT OUT=`
+(or the `OUT=` PROC-statement alias) writes one row per column with
+`position`, `name`, `type` (`num`/`char`), `length`, `label`, and `format`).
+Numeric lengths use the conventional 8-byte value, while character lengths
+are the maximum observed nonmissing string width (minimum 1), because this
+runtime does not retain SAS descriptor lengths. `LENGTH` and `INFORMAT`
+statements are recognized but rejected explicitly rather than being silently
+ignored, since the runtime has no persistent representation for them), `SORT` (`BY`, `OUT=`,
 `NODUPKEY`, `NODUP`/`NODUPRECS`, `DUPOUT=`), `MEANS`/`SUMMARY` (`CLASS`, `VAR`,
 `OUTPUT OUT=`, explicit stat keywords — `N MEAN STD MIN MAX SUM
 MEDIAN VAR RANGE NMISS P1...P99 LCLM UCLM` (`LCLM`/`UCLM` are the lower/upper
@@ -1790,7 +1801,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   previous one first rather than erroring or interleaving (HTML, RTF
   and PDF are independent destinations and can all be open at the same
   time).
-- PROC steps beyond `PRINT`/`CONTENTS`/`CATALOG`/`SORT`/`MEANS`/`SUMMARY`/`FREQ`/`APPEND`/
+- PROC steps beyond `PRINT`/`CONTENTS`/`CATALOG`/`VAR`/`SORT`/`MEANS`/`SUMMARY`/`FREQ`/`APPEND`/
   `FORMAT`/`TRANSPOSE`/`IMPORT`/`EXPORT`/`DATASETS`/`UNIVARIATE`/`RANK`/`SCORE`/
   `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`TOBIT`/`LIFEREG`/`CATMOD`/`GEE`/`SURVEYLOGISTIC`/`GLM`/`GAM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/`FTEST`/
   `ANOVA`/`NPAR1WAY`/`NPVAR`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
@@ -1802,6 +1813,26 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `VARCOMP`/`HPNEURAL`/`CUSUM`/`HPBIN`/`FACTEX`/`ANOM`/`MI`/`PLAN` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
+- **PROC VAR** is a deliberately small metadata viewer rather than a full
+  SAS descriptor database. For example:
+
+  ```sas
+  proc var data=work.people noprint;
+    label age = "Age in years";
+    format age comma8.1;
+    output out=work.people_meta;
+  run;
+  ```
+
+  `OUTPUT OUT=` produces exactly one row per input column, in the stored
+  column order, with `position`, `name`, `type`, `length`, `label`, and
+  `format`. Existing `_FMT`/`_LBL` metadata is retained when a statement is
+  omitted; `LABEL`/`FORMAT` statements are report-local overrides. The runtime
+  has no persistent SAS variable-length or informat registry, so `LENGTH` and
+  `INFORMAT` are rejected explicitly. Character `length` is an observed-width
+  estimate, not a claim to recover a declared descriptor length. Unknown
+  statements/options, duplicate metadata names, missing `DATA=`, and malformed
+  statements fail with a PROC VAR diagnostic instead of being ignored.
 - **PROC FTEST** is intentionally limited to one-sample variance tests and
   independent two-sample tests with exactly one CLASS variable and two
   observed levels. It uses the unbiased (`ddof=1`) sample variance,
