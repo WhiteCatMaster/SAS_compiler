@@ -120,14 +120,18 @@ def begin_program():
     _LOG_STATE["step"] = 0
 
 
-def log_step_start(step_type: str, label: str):
-    """Emit a SAS-like numbered step header."""
-    _LOG_STATE["step"] += 1
+def _step_label(step_type: str, label: str) -> str:
     kind = step_type.upper()
     header = str(label).strip()
     if not header.upper().startswith(kind + " "):
         header = f"{kind} {header}"
-    _log_emit(f"{_LOG_STATE['step']}: {header};")
+    return header
+
+
+def log_step_start(step_type: str, label: str):
+    """Emit a SAS-like numbered step header."""
+    _LOG_STATE["step"] += 1
+    _log_emit(f"{_LOG_STATE['step']}: {_step_label(step_type, label)};")
 
 
 def log_step_end(step_type: str, outputs=(), datasets: dict | None = None):
@@ -187,7 +191,7 @@ def run_step(function, step_type: str, label: str, outputs=(), datasets=None):
     try:
         result = function()
     except BaseException as exc:
-        log_error(f"{step_type.upper()} {label}: {exc}")
+        log_error(f"{_step_label(step_type, label)}: {exc}")
         raise
     log_step_end(step_type, outputs=outputs, datasets=datasets)
     return result
