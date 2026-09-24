@@ -68,7 +68,8 @@ _DIRECT_FUNCS = {
 # PROC MEANS/SUMMARY statistic keyword -> Python expression computing it
 # from `_s` (the analysis variable's non-missing values as a pandas Series),
 # for "nmiss" only the ungrouped `_grp[_v]`, and for "lclm"/"uclm" the
-# runtime module `_r` (imported as `_r` at the top of generated code).
+# runtime module `_r` plus the validated `_means_alpha` emitted by
+# `_gen_proc_means`.
 _STAT_EXPR = {
     "n": "float(len(_s))",
     "mean": "_s.mean() if len(_s) else float('nan')",
@@ -81,8 +82,8 @@ _STAT_EXPR = {
     "var": "_s.var() if len(_s) > 1 else float('nan')",
     "range": "(_s.max() - _s.min()) if len(_s) else float('nan')",
     "nmiss": "float(len(_grp[_v]) - len(_s))",
-    "lclm": "_s.mean() - _r.t_crit(len(_s) - 1) * (_s.std() / len(_s) ** 0.5) if len(_s) > 1 else float('nan')",
-    "uclm": "_s.mean() + _r.t_crit(len(_s) - 1) * (_s.std() / len(_s) ** 0.5) if len(_s) > 1 else float('nan')",
+    "lclm": "_s.mean() - _r.t_crit(len(_s) - 1, alpha=_means_alpha) * (_s.std() / len(_s) ** 0.5) if len(_s) > 1 else float('nan')",
+    "uclm": "_s.mean() + _r.t_crit(len(_s) - 1, alpha=_means_alpha) * (_s.std() / len(_s) ** 0.5) if len(_s) > 1 else float('nan')",
 }
 for _p in (1, 5, 10, 25, 50, 75, 90, 95, 99):
     _STAT_EXPR[f"p{_p}"] = f"_s.quantile({_p / 100}) if len(_s) else float('nan')"
@@ -1899,6 +1900,34 @@ class CodeGen:
             out, "_df",
         )
 
+    @staticmethod
+    def _validate_means_alpha(proc: A.ProcStep) -> float:
+        """Return PROC MEANS/SUMMARY's validated significance level."""
+        label = f"PROC {proc.name.upper()} ALPHA="
+        if "alpha" not in proc.options:
+            return 0.05
+
+        raw = proc.options["alpha"]
+        if raw is None or (isinstance(raw, str) and raw.strip() in {"", "."}):
+            raise CodegenError(
+                f"{label} requires a finite numeric value strictly between 0 and 1"
+            )
+        if isinstance(raw, bool):
+            raise CodegenError(f"{label} must be finite and numeric")
+        try:
+            alpha = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            raise CodegenError(
+                f"{label} must be finite and numeric, got {raw!r}"
+            ) from None
+        if not math.isfinite(alpha):
+            raise CodegenError(f"{label} must be finite, got {raw!r}")
+        if not 0.0 < alpha < 1.0:
+            raise CodegenError(
+                f"{label} must be strictly between 0 and 1, got {raw!r}"
+            )
+        return alpha
+
     def _requested_stats(self, proc: A.ProcStep) -> list:
         requested = [s for s in _STAT_EXPR if proc.options.get(s) is True]
         return requested or list(_DEFAULT_MEANS_STATS)
@@ -1933,6 +1962,7 @@ class CodeGen:
         return combos or [class_list]
 
     def _gen_proc_means(self, proc: A.ProcStep):
+        alpha = self._validate_means_alpha(proc)
         dsname = self._resolve_ds(proc)
         class_clause = self._clause(proc, "class") or self._clause(proc, "by")
         var_clause = self._clause(proc, "var")
@@ -1949,6 +1979,7 @@ class CodeGen:
         class_list = [n for n, _ in class_clause] if class_clause else []
         combos = self._means_combos(proc, class_list) if class_list else [[]]
 
+        self.w(f"_means_alpha = {alpha!r}")
         self.w("_rows = []")
         for combo in combos:
             if combo:

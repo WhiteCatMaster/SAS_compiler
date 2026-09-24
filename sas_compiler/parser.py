@@ -1937,7 +1937,30 @@ class Parser:
                         options.setdefault("_duplicate_options", []).append(key)
                     else:
                         score_seen_options.add(key)
-                if name == "ftest" and key in ("h0", "alpha"):
+                if name in {"means", "summary"} and key == "alpha":
+                    # ALPHA= is a signed numeric constant.  Keep the sign with
+                    # the number and, importantly, leave a missing value at
+                    # the PROC-statement terminator for CodeGen to diagnose;
+                    # the generic option parser would otherwise consume the
+                    # semicolon and mistake the following statement for more
+                    # PROC options.
+                    sign = 1.0
+                    if (self.peek().type == TokType.OP
+                            and self.peek().value in ("-", "+")):
+                        if self.advance().value == "-":
+                            sign = -1.0
+                    if self.peek().type == TokType.NUMBER:
+                        options[key] = sign * float(self.advance().value)
+                    elif (self.peek().type == TokType.OP
+                          and self.peek().value == "."):
+                        options[key] = self.advance().value
+                    elif self.peek().type == TokType.IDENT:
+                        options[key] = self._read_dotted_name()
+                    elif self.peek().type not in (TokType.SEMI, TokType.EOF):
+                        options[key] = self.advance().value
+                    else:
+                        options[key] = ""
+                elif name == "ftest" and key in ("h0", "alpha"):
                     if key in options:
                         raise self._err(
                             f"PROC FTEST {key.upper()}= may be specified only once"
