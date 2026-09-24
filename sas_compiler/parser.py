@@ -1849,6 +1849,8 @@ class Parser:
             return self._parse_proc_arima(options)
         if name == "expand":
             return self._parse_proc_expand(options)
+        if name == "catalog":
+            return self._parse_proc_catalog(options)
 
         clauses = []
         while not self.at_eof() and not self.is_kw("run") and not self.is_kw("quit") and not self.is_kw("data") and not self.is_kw("proc"):
@@ -2456,6 +2458,261 @@ class Parser:
             self.advance()
             self.skip_to_semi()
         return A.ProcStep(name="arima", options=options, clauses=clauses)
+
+    def _parse_proc_catalog(self, options) -> A.ProcStep:
+        """Parse the supported PROC CATALOG action grammar.
+
+        CATALOG is statement-driven rather than a normal data-processing
+        PROC.  Keep its entries as structured AST data so code generation
+        can validate the action at compile time and emit one runtime call
+        per action, in source order.  Unsupported actions are retained as
+        structured ``unsupported`` clauses and are rejected by code
+        generation instead of being silently skipped.
+        """
+        clauses = []
+        terminators = {"run", "quit", "data", "proc", "libname", "ods", "title", "footnote"}
+
+        while True:
+            self.skip_semis()
+            if self._catalog_step_boundary():
+                break
+            if self.is_kw("run"):
+                # A CATALOG step may contain several interactive RUN groups;
+                # retain all actions in this one AST step so their generated
+                # calls remain in source order.
+                self.advance()
+                if self.peek().type == TokType.SEMI:
+                    self.advance()
+                continue
+            if self.is_kw("quit"):
+                self.advance()
+                if self.peek().type == TokType.SEMI:
+                    self.advance()
+                break
+            if self.peek().type != TokType.IDENT:
+                raise self._err(
+                    f"expected a PROC CATALOG action, found {self.peek().value!r}"
+                )
+
+            action_kw = self.peek().value.lower()
+            self.advance()
+
+            if action_kw == "contents":
+                action_options = {}
+                positional = []
+                while not self._catalog_clause_end(terminators):
+                    if (
+                        self.peek().type == TokType.IDENT
+                        and self.peek(1).type == TokType.OP
+                        and self.peek(1).value == "="
+                    ):
+                        key = self.advance().value.lower()
+                        self.advance()  # '='
+                        value = self._parse_catalog_option_value()
+                        action_options[key] = value
+                        if key == "out":
+                            action_options["out_raw"] = value
+                    elif self.peek().type == TokType.IDENT:
+                        positional.append(self._read_dotted_name())
+                    elif (
+                        self.peek().type == TokType.OP and self.peek().value == "/"
+                    ) or self.peek().type == TokType.LPAREN:
+                        self._parse_catalog_inline_options(action_options)
+                    else:
+                        raise self._err(
+                            f"unsupported syntax in PROC CATALOG CONTENTS: {self.peek().value!r}"
+                        )
+                if positional:
+                    action_options["positional"] = positional
+                self._consume_catalog_semicolon(terminators, "CONTENTS")
+                clauses.append(
+                    ("contents", A.CatalogAction(kind="contents", options=action_options))
+                )
+
+            elif action_kw == "delete":
+                entries = []
+                action_options = {}
+                while not self._catalog_clause_end(terminators):
+                    if self.peek().type == TokType.IDENT:
+                        raw = self._read_dotted_name()
+                        entries.append((normalize_dsname(raw), raw))
+                        self._parse_catalog_inline_options(action_options, allow_bare=True)
+                        if self.peek().type == TokType.COMMA:
+                            self.advance()
+                    elif (
+                        self.peek().type == TokType.OP and self.peek().value == "/"
+                    ) or self.peek().type == TokType.LPAREN:
+                        self._parse_catalog_inline_options(action_options)
+                    else:
+                        raise self._err(
+                            f"expected a WORK catalog entry name in DELETE, "
+                            f"found {self.peek().value!r}"
+                        )
+                self._consume_catalog_semicolon(terminators, "DELETE")
+                clauses.append(
+                    (
+                        "delete",
+                        A.CatalogAction(kind="delete", entries=entries, options=action_options),
+                    )
+                )
+
+            elif action_kw in ("change", "rename"):
+                changes = []
+                action_options = {}
+                while not self._catalog_clause_end(terminators):
+                    if self.peek().type == TokType.IDENT:
+                        old_raw = self._read_dotted_name()
+                        old_options = {}
+                        self._parse_catalog_inline_options(old_options, allow_bare=True)
+                        if old_options:
+                            raise self._err(
+                                "ENTRYTYPE= is not allowed before the '=' in "
+                                "PROC CATALOG CHANGE/RENAME"
+                            )
+                        if not (self.peek().type == TokType.OP and self.peek().value == "="):
+                            raise self._err(
+                                f"expected '=' after catalog entry {old_raw!r} in "
+                                f"{action_kw.upper()}"
+                            )
+                        self.advance()  # '='
+                        if self.peek().type != TokType.IDENT:
+                            raise self._err(
+                                f"expected a new WORK catalog entry name after {old_raw!r}="
+                            )
+                        new_raw = self._read_dotted_name()
+                        changes.append(
+                            (
+                                normalize_dsname(old_raw),
+                                normalize_dsname(new_raw),
+                                old_raw,
+                                new_raw,
+                            )
+                        )
+                        self._parse_catalog_inline_options(action_options, allow_bare=True)
+                        if self.peek().type == TokType.COMMA:
+                            self.advance()
+                    elif (
+                        self.peek().type == TokType.OP and self.peek().value == "/"
+                    ) or self.peek().type == TokType.LPAREN:
+                        self._parse_catalog_inline_options(action_options)
+                    else:
+                        raise self._err(
+                            f"expected an old=new catalog entry pair in "
+                            f"{action_kw.upper()}, found {self.peek().value!r}"
+                        )
+                self._consume_catalog_semicolon(terminators, action_kw.upper())
+                clauses.append(
+                    (
+                        "change" if action_kw == "change" else "rename",
+                        A.CatalogAction(
+                            kind=action_kw, changes=changes, options=action_options
+                        ),
+                    )
+                )
+
+            else:
+                # Keep the action name and tokenized remainder for a precise
+                # compile-time diagnostic (COPY/SAVE/MODIFY/EXCHANGE/etc.).
+                parts = []
+                while not self._catalog_clause_end(terminators):
+                    parts.append(self.advance().value)
+                self._consume_catalog_semicolon(terminators, action_kw.upper())
+                clauses.append(
+                    (
+                        "unsupported",
+                        A.CatalogAction(
+                            kind="unsupported",
+                            options={"action": action_kw},
+                            raw=" ".join(parts).strip(),
+                        ),
+                    )
+                )
+
+        return A.ProcStep(name="catalog", options=options, clauses=clauses)
+
+    def _catalog_step_boundary(self) -> bool:
+        if self.at_eof() or self.is_kw_any({"data", "proc", "libname", "ods"}):
+            return True
+        return (
+            self.peek().type == TokType.IDENT
+            and re.match(r"^(?:title|footnote)\d*$", self.peek().value, re.I) is not None
+        )
+
+    def _catalog_clause_end(self, terminators: set[str]) -> bool:
+        return (
+            self.peek().type in (TokType.SEMI, TokType.EOF)
+            or self.is_kw_any(terminators)
+            or (
+                self.peek().type == TokType.IDENT
+                and re.match(r"^(?:title|footnote)\d*$", self.peek().value, re.I) is not None
+            )
+        )
+
+    def _consume_catalog_semicolon(self, terminators: set[str], action_name: str):
+        if self.peek().type == TokType.SEMI:
+            self.advance()
+            return
+        if self._catalog_clause_end(terminators):
+            raise self._err(f"expected ';' after PROC CATALOG {action_name}")
+
+    def _parse_catalog_option_value(self) -> str:
+        if self.peek().type == TokType.IDENT:
+            return self._read_dotted_name()
+        if self.peek().type in (TokType.STRING, TokType.NUMBER):
+            return self.advance().value
+        raise self._err(
+            f"expected a catalog option value, found {self.peek().value!r}"
+        )
+
+    def _parse_catalog_inline_options(self, options: dict, allow_bare: bool = False):
+        """Parse slash/parenthesized options following a CATALOG action.
+
+        A bare ``ENTRYTYPE=``/``ET=`` after an entry is accepted as a
+        small convenience, but an arbitrary ``name=value`` is not consumed
+        here: in ``CHANGE a=b c=d`` the latter is the next rename pair, not
+        an option on the first pair.
+        """
+        while True:
+            if self.peek().type == TokType.OP and self.peek().value == "/":
+                self.advance()
+                if self.peek().type in (TokType.SEMI, TokType.EOF) or self.is_kw_any(
+                    {"run", "quit", "data", "proc"}
+                ):
+                    raise self._err("expected an option after '/' in PROC CATALOG")
+                continue
+            if self.peek().type == TokType.LPAREN:
+                self.advance()
+                if self.peek().type == TokType.RPAREN:
+                    raise self._err("empty parenthesized PROC CATALOG option")
+                while self.peek().type != TokType.RPAREN:
+                    if self.peek().type == TokType.EOF:
+                        raise self._err("unterminated parenthesized PROC CATALOG option")
+                    if not (
+                        self.peek().type == TokType.IDENT
+                        and self.peek(1).type == TokType.OP
+                        and self.peek(1).value == "="
+                    ):
+                        raise self._err(
+                            f"expected KEY=VALUE in parenthesized PROC CATALOG option, "
+                            f"found {self.peek().value!r}"
+                        )
+                    key = self.advance().value.lower()
+                    self.advance()  # '='
+                    options[key] = self._parse_catalog_option_value()
+                self.advance()  # ')'
+                continue
+            if (
+                allow_bare
+                and self.peek().type == TokType.IDENT
+                and self.peek().value.lower() in ("entrytype", "et")
+                and self.peek(1).type == TokType.OP
+                and self.peek(1).value == "="
+            ):
+                key = self.advance().value.lower()
+                self.advance()  # '='
+                options[key] = self._parse_catalog_option_value()
+                continue
+            return
 
     def _parse_proc_sql(self, options) -> A.ProcStep:
         start = self.peek().pos

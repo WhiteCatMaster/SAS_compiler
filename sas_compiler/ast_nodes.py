@@ -352,6 +352,28 @@ class ProcStep:
 
 
 @dataclass
+class CatalogAction:
+    """One structured action inside ``PROC CATALOG``.
+
+    The other PROC implementations in this compiler generally keep their
+    clause payloads in the historical ``(name, payload)`` form.  CATALOG
+    actions have a few different payload shapes (entry names, rename pairs,
+    and options), so giving them a small AST node avoids smuggling source
+    text through code generation while preserving that outer clause form.
+
+    ``entries`` contains ``(normalized_name, raw_name)`` pairs for DELETE;
+    ``changes`` contains ``(old_normalized, new_normalized, old_raw,
+    new_raw)`` tuples for CHANGE/RENAME.  ``options`` holds parsed action
+    options such as ``entrytype`` and CONTENTS ``out=``.
+    """
+    kind: str
+    entries: list = field(default_factory=list)
+    changes: list = field(default_factory=list)
+    options: dict = field(default_factory=dict)
+    raw: str = ""
+
+
+@dataclass
 class LibnameStmt:
     libref: str
     conn: str | None  # None means "libname libref clear;"
