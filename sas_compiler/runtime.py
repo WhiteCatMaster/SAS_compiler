@@ -2794,6 +2794,10 @@ def proc_freq_header():
 def proc_freq_table(df: pd.DataFrame, variables, *, include_missing: bool = False,
                     noprint: bool = False, nocum: bool = False,
                     norow: bool = False, nocol: bool = False,
+                    show_frequency: bool = True, show_percent: bool = True,
+                    cumcol: bool = False, expected: bool = False,
+                    cellchi2: bool = False, deviation: bool = False,
+                    residual: bool = False, testp=None,
                     order: str = "internal", nlevels: int | None = None):
     """Print a complete SAS-style one- or two-way FREQ table and return rows.
 
@@ -2810,9 +2814,10 @@ def proc_freq_table(df: pd.DataFrame, variables, *, include_missing: bool = Fals
     row/column totals, and cumulative one-way values.  Three or more table
     variables are rendered as a complete long-form cell listing (with
     cumulative values) rather than being silently discarded. ``NOPRINT``,
-    ``NOCUM``, ``NOROW``, ``NOCOL``, ``MISSING``, ``ORDER=`` and ``NLEVELS=``
-    are accepted by the code generator and handled here.  This is still a
-    focused subset: sparse-table exact tests, expected-count cell markers,
+    ``NOCUM``, ``NOROW``, ``NOCOL``, ``NOPERCENT``, ``NOFREQ``, ``CUMCOL``,
+    ``EXPECTED``, ``CELLCHI2``, ``DEVIATION``, ``RESIDUAL``, ``MISSING``,
+    ``ORDER=`` and ``NLEVELS=`` are accepted by the code generator and
+    handled here.  This is still a focused subset: sparse-table exact tests
     and several SAS formatting/order refinements remain out of scope.
     """
     if isinstance(variables, str):
@@ -2832,45 +2837,113 @@ def proc_freq_table(df: pd.DataFrame, variables, *, include_missing: bool = Fals
             df[var], include_missing=include_missing, order=order, nlevels=nlevels
         )
         n = sum(count for _value, count in levels)
+        proportions = _validate_freq_testp(testp) if testp is not None else None
+        if proportions is not None and len(proportions) != len(levels):
+            raise ValueError(
+                f"PROC FREQ TESTP= has {len(proportions)} proportion(s), but "
+                f"one-way table {var!r} has {len(levels)} level(s)"
+            )
+        expected_values = [
+            n * float(proportions[i]) if proportions is not None
+            else (n / len(levels) if levels else 0.0)
+            for i in range(len(levels))
+        ]
         records = []
         running = 0
-        for value, count in levels:
+        for i, (value, count) in enumerate(levels):
             running += count
+            expected_count = expected_values[i]
+            deviation_value = float(count) - expected_count
+            cell_chi = (
+                deviation_value * deviation_value / expected_count
+                if expected_count > 0 else (0.0 if count == 0 else float("inf"))
+            )
+            residual_value = (
+                deviation_value / math.sqrt(expected_count)
+                if expected_count > 0 else float("nan")
+            )
             percent = 100.0 * count / n if n else 0.0
             cumulative_percent = 100.0 * running / n if n else 0.0
-            record = {
+            records.append({
                 var: _freq_output_value(value),
                 "count": int(count),
                 "frequency": int(count),
                 "percent": percent,
                 "cumulative_frequency": int(running),
                 "cumulative_percent": cumulative_percent,
-            }
-            records.append(record)
+                "expected": float(expected_count),
+                "cell_chi_square": float(cell_chi),
+                "deviation": float(deviation_value),
+                "residual": float(residual_value),
+            })
 
         if not noprint:
             print(f"Frequency table for {var}")
-            headers = ["", "Frequency", "Percent"]
-            if not nocum:
-                headers.extend(["Cumulative Frequency", "Cumulative Percent"])
+            headers = [""]
+            if show_frequency:
+                headers.append("Frequency")
+            if show_percent:
+                headers.append("Percent")
+            if not nocum and show_frequency:
+                headers.append("Cumulative Frequency")
+            if not nocum and show_percent:
+                headers.append("Cumulative Percent")
             rows = []
-            for value, count in levels:
-                row = [_freq_text(value), str(int(count)),
-                       f"{100.0 * count / n if n else 0.0:.2f}"]
-                if not nocum:
-                    running = sum(
-                        int(c) for _v, c in levels[:len(rows) + 1]
-                    )
-                    row.extend([
-                        str(running),
-                        f"{100.0 * running / n if n else 0.0:.2f}",
-                    ])
+            running = 0
+            for i, (value, count) in enumerate(levels):
+                running += count
+                row = [_freq_text(value)]
+                if show_frequency:
+                    row.append(str(int(count)))
+                if show_percent:
+                    row.append(f"{100.0 * count / n if n else 0.0:.2f}")
+                if not nocum and show_frequency:
+                    row.append(str(running))
+                if not nocum and show_percent:
+                    row.append(f"{100.0 * running / n if n else 0.0:.2f}")
                 rows.append(row)
-            total_row = ["Total", str(n), f"{100.0 if n else 0.0:.2f}"]
-            if not nocum:
-                total_row.extend([str(n), f"{100.0 if n else 0.0:.2f}"])
+            total_row = ["Total"]
+            if show_frequency:
+                total_row.append(str(n))
+            if show_percent:
+                total_row.append(f"{100.0 if n else 0.0:.2f}")
+            if not nocum and show_frequency:
+                total_row.append(str(n))
+            if not nocum and show_percent:
+                total_row.append(f"{100.0 if n else 0.0:.2f}")
             rows.append(total_row)
             _freq_print_grid(headers, rows)
+            if expected:
+                print("Expected")
+                _freq_print_grid(
+                    ["", "Expected"],
+                    [[_freq_text(value), f"{expected_values[i]:.2f}"]
+                     for i, (value, _count) in enumerate(levels)] +
+                    [["Total", f"{float(n):.2f}"]],
+                )
+            if cellchi2:
+                print("Cell Chi-Square")
+                _freq_print_grid(
+                    ["", "Cell Chi-Square"],
+                    [[_freq_text(value), f"{records[i]['cell_chi_square']:.4f}"]
+                     for i, (value, _count) in enumerate(levels)] +
+                    [["Total", f"{sum(r['cell_chi_square'] for r in records):.4f}"]],
+                )
+            if deviation:
+                print("Deviation")
+                _freq_print_grid(
+                    ["", "Deviation"],
+                    [[_freq_text(value), f"{records[i]['deviation']:.2f}"]
+                     for i, (value, _count) in enumerate(levels)] +
+                    [["Total", f"{sum(r['deviation'] for r in records):.2f}"]],
+                )
+            if residual:
+                print("Residual")
+                _freq_print_grid(
+                    ["", "Residual"],
+                    [[_freq_text(value), f"{records[i]['residual']:.4f}"]
+                     for i, (value, _count) in enumerate(levels)],
+                )
             print()
         return records
 
@@ -2943,9 +3016,15 @@ def proc_freq_table(df: pd.DataFrame, variables, *, include_missing: bool = Fals
         if not noprint:
             print(f"Table: {'*'.join(variables)}")
             print()
-            headers = [""] + variables + ["Frequency", "Percent"]
-            if not nocum:
-                headers.extend(["Cumulative Frequency", "Cumulative Percent"])
+            headers = [""] + variables
+            if show_frequency:
+                headers.append("Frequency")
+            if show_percent:
+                headers.append("Percent")
+            if not nocum and show_frequency:
+                headers.append("Cumulative Frequency")
+            if not nocum and show_percent:
+                headers.append("Cumulative Percent")
             rows = []
             running = 0
             for record in records:
@@ -2954,21 +3033,25 @@ def proc_freq_table(df: pd.DataFrame, variables, *, include_missing: bool = Fals
                     row.append(_freq_text(record[var]))
                 count = int(record["count"])
                 running += count
-                row.extend([
-                    str(count),
-                    f"{float(record['percent']):.2f}",
-                ])
-                if not nocum:
-                    row.extend([
-                        str(running),
-                        f"{float(record['cumulative_percent']):.2f}",
-                    ])
+                if show_frequency:
+                    row.append(str(count))
+                if show_percent:
+                    row.append(f"{float(record['percent']):.2f}")
+                if not nocum and show_frequency:
+                    row.append(str(running))
+                if not nocum and show_percent:
+                    row.append(f"{float(record['cumulative_percent']):.2f}")
                 rows.append(row)
-            rows.append(
-                ["Total"] + [""] * len(variables) +
-                [str(n), f"{100.0 if n else 0.0:.2f}"] +
-                ([str(n), f"{100.0 if n else 0.0:.2f}"] if not nocum else [])
-            )
+            total_row = ["Total"] + [""] * len(variables)
+            if show_frequency:
+                total_row.append(str(n))
+            if show_percent:
+                total_row.append(f"{100.0 if n else 0.0:.2f}")
+            if not nocum and show_frequency:
+                total_row.append(str(n))
+            if not nocum and show_percent:
+                total_row.append(f"{100.0 if n else 0.0:.2f}")
+            rows.append(total_row)
             _freq_print_grid(headers, rows)
             print()
         return records
@@ -3012,6 +3095,45 @@ def proc_freq_table(df: pd.DataFrame, variables, *, include_missing: bool = Fals
 
     row_totals = [sum(row) for row in counts]
     col_totals = [sum(row[j] for row in counts) for j in range(len(col_levels))]
+    expected_counts = [
+        [
+            (row_totals[ri] * col_totals[ci] / n) if n else 0.0
+            for ci in range(len(col_levels))
+        ]
+        for ri in range(len(row_levels))
+    ]
+    deviations = [
+        [counts[ri][ci] - expected_counts[ri][ci]
+         for ci in range(len(col_levels))]
+        for ri in range(len(row_levels))
+    ]
+    cell_chi = [
+        [
+            (deviations[ri][ci] ** 2 / expected_counts[ri][ci])
+            if expected_counts[ri][ci] > 0
+            else (0.0 if counts[ri][ci] == 0 else float("inf"))
+            for ci in range(len(col_levels))
+        ]
+        for ri in range(len(row_levels))
+    ]
+    residuals = [
+        [
+            deviations[ri][ci] / math.sqrt(expected_counts[ri][ci])
+            if expected_counts[ri][ci] > 0 else float("nan")
+            for ci in range(len(col_levels))
+        ]
+        for ri in range(len(row_levels))
+    ]
+    cumulative_column_percent = [[0.0 for _ in col_levels] for _ in row_levels]
+    for ci in range(len(col_levels)):
+        running = 0.0
+        for ri in range(len(row_levels)):
+            running += (
+                100.0 * counts[ri][ci] / col_totals[ci]
+                if col_totals[ci] else 0.0
+            )
+            cumulative_column_percent[ri][ci] = running
+
     records = []
     for ri, (row_value, _row_count) in enumerate(row_levels):
         for ci, (col_value, _col_count) in enumerate(col_levels):
@@ -3024,8 +3146,13 @@ def proc_freq_table(df: pd.DataFrame, variables, *, include_missing: bool = Fals
                 "percent": 100.0 * count / n if n else 0.0,
                 "row_percent": 100.0 * count / row_totals[ri] if row_totals[ri] else 0.0,
                 "column_percent": 100.0 * count / col_totals[ci] if col_totals[ci] else 0.0,
+                "cumulative_column_percent": cumulative_column_percent[ri][ci],
                 "row_total": int(row_totals[ri]),
                 "column_total": int(col_totals[ci]),
+                "expected": float(expected_counts[ri][ci]),
+                "cell_chi_square": float(cell_chi[ri][ci]),
+                "deviation": float(deviations[ri][ci]),
+                "residual": float(residuals[ri][ci]),
             })
 
     if not noprint:
@@ -3068,37 +3195,70 @@ def proc_freq_table(df: pd.DataFrame, variables, *, include_missing: bool = Fals
             _freq_print_grid(headers, rows)
             print()
 
-        print_matrix("Frequency", counts, integer=True, grand_total=n)
-        overall_percent = [
-            [100.0 * counts[ri][ci] / n if n else 0.0
-             for ci in range(len(col_levels))]
-            for ri in range(len(row_levels))
-        ]
-        percent_totals = [
-            100.0 * total / n if n else 0.0 for total in col_totals
-        ]
-        print_matrix(
-            "Percent", overall_percent,
-            total_values=percent_totals, grand_total=100.0 if n else 0.0,
-        )
-        if not norow:
-            row_percent = [
-                [100.0 * counts[ri][ci] / row_totals[ri] if row_totals[ri] else 0.0
+        if show_frequency:
+            print_matrix("Frequency", counts, integer=True, grand_total=n)
+        if show_percent:
+            overall_percent = [
+                [100.0 * counts[ri][ci] / n if n else 0.0
                  for ci in range(len(col_levels))]
                 for ri in range(len(row_levels))
             ]
+            percent_totals = [
+                100.0 * total / n if n else 0.0 for total in col_totals
+            ]
             print_matrix(
-                "Row Percent", row_percent,
+                "Percent", overall_percent,
                 total_values=percent_totals, grand_total=100.0 if n else 0.0,
             )
-        if not nocol:
-            col_percent = [
-                [100.0 * counts[ri][ci] / col_totals[ci] if col_totals[ci] else 0.0
-                 for ci in range(len(col_levels))]
-                for ri in range(len(row_levels))
+            if not norow:
+                row_percent = [
+                    [100.0 * counts[ri][ci] / row_totals[ri] if row_totals[ri] else 0.0
+                     for ci in range(len(col_levels))]
+                    for ri in range(len(row_levels))
+                ]
+                print_matrix(
+                    "Row Percent", row_percent,
+                    total_values=percent_totals, grand_total=100.0 if n else 0.0,
+                )
+            if not nocol:
+                col_percent = [
+                    [100.0 * counts[ri][ci] / col_totals[ci] if col_totals[ci] else 0.0
+                     for ci in range(len(col_levels))]
+                    for ri in range(len(row_levels))
+                ]
+                print_matrix(
+                    "Column Percent", col_percent,
+                    total_values=[100.0 if col_totals[ci] else 0.0
+                                  for ci in range(len(col_levels))],
+                    grand_total=100.0 if n else 0.0,
+                )
+        if expected:
+            print_matrix(
+                "Expected", expected_counts,
+                total_values=col_totals, grand_total=n,
+            )
+        if cellchi2:
+            chi_totals = [
+                sum(cell_chi[ri][ci] for ri in range(len(row_levels)))
+                for ci in range(len(col_levels))
             ]
             print_matrix(
-                "Column Percent", col_percent,
+                "Cell Chi-Square", cell_chi,
+                total_values=chi_totals, grand_total=sum(chi_totals),
+            )
+        if deviation:
+            print_matrix(
+                "Deviation", deviations,
+                total_values=[0.0 for _ in col_levels], grand_total=0.0,
+            )
+        if residual:
+            print_matrix(
+                "Residual", residuals,
+                total_values=[0.0 for _ in col_levels], grand_total=0.0,
+            )
+        if cumcol and show_percent:
+            print_matrix(
+                "Cumulative Column Percent", cumulative_column_percent,
                 total_values=[100.0 if col_totals[ci] else 0.0
                               for ci in range(len(col_levels))],
                 grand_total=100.0 if n else 0.0,

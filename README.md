@@ -157,8 +157,10 @@ in one PROC step, with SAS-style frequency, cumulative, row-percent,
 column-percent, and total tables; one-, two-, and n-way `TABLES ... / OUT=` and
 `OUTPUT OUT=` datasets retain the same complete long-form statistics, and
 `MISSING`, `NOPRINT`,
-`NOCUM`, `NOROW`, `NOCOL`, `NLEVELS=`, and `ORDER=` table options are
-supported where noted below; `CHISQ` table option on both one-way
+`NOCUM`, `NOROW`, `NOCOL`, `NOPERCENT`, `NOFREQ`, `CUMCOL`,
+`EXPECTED`, `CELLCHI2`, `DEVIATION`, `RESIDUAL`, `NLEVELS=`, and
+`ORDER=` table options are supported where noted below; `CHISQ` table
+option on both one-way
 `TABLES` — a Pearson chi-square goodness-of-fit test against equal
 proportions across levels — and two-way `TABLES` — a Pearson chi-square
 test of independence report. For a one-way table, `TESTP=(p1 p2 ...)`

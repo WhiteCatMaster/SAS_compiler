@@ -2527,6 +2527,13 @@ class CodeGen:
             nocum = bool(re.search(r"(?i)\bnocum\b", option_text))
             norow = bool(re.search(r"(?i)\bnorow\b", option_text))
             nocol = bool(re.search(r"(?i)\bnocol\b", option_text))
+            show_frequency = not bool(re.search(r"(?i)\bnofreq\b", option_text))
+            show_percent = not bool(re.search(r"(?i)\bnopercent\b", option_text))
+            cumcol = bool(re.search(r"(?i)\bcumcol\b", option_text))
+            want_expected = bool(re.search(r"(?i)\bexpected\b", option_text))
+            want_cellchi2 = bool(re.search(r"(?i)\bcellchi2\b", option_text))
+            want_deviation = bool(re.search(r"(?i)\bdeviation\b", option_text))
+            want_residual = bool(re.search(r"(?i)\bresidual\b", option_text))
             nlevels = None
             nlevels_match = re.search(r"(?i)\bnlevels\s*=\s*(\d+)", option_text)
             if nlevels_match:
@@ -2555,6 +2562,13 @@ class CodeGen:
                 "nocum": nocum,
                 "norow": norow,
                 "nocol": nocol,
+                "show_frequency": show_frequency,
+                "show_percent": show_percent,
+                "cumcol": cumcol,
+                "expected": want_expected,
+                "cellchi2": want_cellchi2,
+                "deviation": want_deviation,
+                "residual": want_residual,
                 "nlevels": nlevels,
                 "order": order,
             }
@@ -2627,6 +2641,11 @@ class CodeGen:
                 f"_freq_df, {list(variables)!r}, "
                 f"include_missing={include_missing!r}, noprint={noprint!r}, "
                 f"nocum={nocum!r}, norow={norow!r}, nocol={nocol!r}, "
+                f"show_frequency={options['show_frequency']!r}, "
+                f"show_percent={options['show_percent']!r}, "
+                f"cumcol={options['cumcol']!r}, expected={options['expected']!r}, "
+                f"cellchi2={options['cellchi2']!r}, deviation={options['deviation']!r}, "
+                f"residual={options['residual']!r}, testp={options['testp']!r}, "
                 f"order={order!r}, nlevels={nlevels!r})"
             )
             if has_cell_output:
@@ -2645,6 +2664,15 @@ class CodeGen:
                 raise CodegenError(
                     f"PROC FREQ {option_name} is supported only for one- or two-way "
                     f"TABLES requests; got {'*'.join(variables)!r}"
+                )
+            if len(variables) > 2 and any(
+                options[name] for name in (
+                    "expected", "cellchi2", "deviation", "residual", "cumcol",
+                )
+            ):
+                raise CodegenError(
+                    "PROC FREQ EXPECTED/CELLCHI2/DEVIATION/RESIDUAL/CUMCOL "
+                    "options are supported only for one- or two-way TABLES"
                 )
             # Statistics remain visible with NOPRINT; only the frequency
             # tables themselves are suppressed. TESTP= invokes the
@@ -2681,7 +2709,9 @@ class CodeGen:
                 output_columns.extend([
                     "count", "frequency", "percent",
                     "cumulative_frequency", "cumulative_percent",
-                    "row_percent", "column_percent", "row_total", "column_total",
+                    "cumulative_column_percent", "row_percent", "column_percent",
+                    "row_total", "column_total", "expected", "cell_chi_square",
+                    "deviation", "residual",
                 ])
             output_columns = list(dict.fromkeys(output_columns))
             self.w("_freq_output = pd.DataFrame(_freq_rows)")

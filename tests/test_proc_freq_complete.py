@@ -154,3 +154,55 @@ def test_freq_missing_option_includes_missing_level(capsys):
     assert listing["percent"].sum() == 100.0
     assert listing["group"].isna().any()
     assert "." in output
+
+
+def test_freq_sas_cell_diagnostics_and_cumcol(capsys):
+    source = """
+    data cells;
+      input row $ col $;
+      datalines;
+    A X
+    A X
+    A X
+    A Y
+    B Y
+    B Y
+    ;
+    run;
+    proc freq data=cells;
+      tables row * col / expected cellchi2 deviation residual cumcol;
+      output out=listing;
+    run;
+    """
+    datasets = run_sas(source)
+    listing = datasets["listing"]
+    output = capsys.readouterr().out
+    for title in (
+        "Expected", "Cell Chi-Square", "Deviation", "Residual",
+        "Cumulative Column Percent",
+    ):
+        assert title in output
+    assert float(listing["expected"].iloc[0]) == 2.0
+    assert "cell_chi_square" in listing.columns
+    assert "cumulative_column_percent" in listing.columns
+
+
+def test_freq_frequency_and_percent_display_switches(capsys):
+    source = """
+    data g;
+      input group $;
+      datalines;
+    A
+    A
+    B
+    ;
+    run;
+    proc freq data=g;
+      tables group / nofreq nopercent;
+    run;
+    """
+    run_sas(source)
+    output = capsys.readouterr().out
+    assert "Frequency table for group" in output
+    assert output.count("Frequency") == 1
+    assert "Percent" not in output
