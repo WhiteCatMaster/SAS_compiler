@@ -1961,8 +1961,28 @@ class Parser:
                         options.setdefault("_duplicate_options", []).append(key)
                     else:
                         hpmixed_seen_options.add(key)
-                if name == "var" and key == "data":
-                    # PROC VAR accepts a plain DATA= member only.  Consume a
+                if name in {"means", "summary"} and key == "alpha":
+                    # ALPHA= is a signed numeric constant. Keep the sign with
+                    # the number and leave a missing value for CodeGen to
+                    # diagnose rather than consuming the PROC terminator.
+                    sign = 1.0
+                    if (self.peek().type == TokType.OP
+                            and self.peek().value in ("-", "+")):
+                        if self.advance().value == "-":
+                            sign = -1.0
+                    if self.peek().type == TokType.NUMBER:
+                        options[key] = sign * float(self.advance().value)
+                    elif (self.peek().type == TokType.OP
+                          and self.peek().value == "."):
+                        options[key] = self.advance().value
+                    elif self.peek().type == TokType.IDENT:
+                        options[key] = self._read_dotted_name()
+                    elif self.peek().type not in (TokType.SEMI, TokType.EOF):
+                        options[key] = self.advance().value
+                    else:
+                        options[key] = ""
+                elif name == "var" and key == "data":
+                    # PROC VAR accepts a plain DATA= member only. Consume a
                     # parenthesized dataset-option span so its tokens cannot
                     # masquerade as later PROC options; CodeGen gives the
                     # focused unsupported-option diagnostic.

@@ -135,8 +135,10 @@ ignored, since the runtime has no persistent representation for them), `SORT` (`
 `NODUPKEY`, `NODUP`/`NODUPRECS`, `DUPOUT=`), `MEANS`/`SUMMARY` (`CLASS`, `VAR`,
 `OUTPUT OUT=`, explicit stat keywords — `N MEAN STD MIN MAX SUM
 MEDIAN VAR RANGE NMISS P1...P99 LCLM UCLM` (`LCLM`/`UCLM` are the lower/upper
-bounds of a 95% confidence interval for the mean, fixed at 95% — there is no
-`ALPHA=` option to change the confidence level) — in place of the
+bounds of a two-sided confidence interval for the mean; omitting `ALPHA=`
+keeps the default 95% level, while a finite numeric `ALPHA=` strictly between
+0 and 1 sets its significance level—for example, `ALPHA=0.10` produces a 90%
+confidence interval and changes no other statistic) — in place of the
 N/MEAN/STD/MIN/MAX default — plus `TYPES`/`WAYS` class-combination control), `FREQ` (one-way
 and two-way `TABLES` with SAS-style frequency, cumulative, row-percent,
 column-percent, and total tables; one- and two-way `TABLES ... / OUT=` and

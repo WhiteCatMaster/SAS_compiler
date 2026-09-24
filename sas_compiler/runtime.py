@@ -2512,7 +2512,8 @@ def proc_multtest_report(df: pd.DataFrame, var_names: list, methods: list):
 
 def t_crit(df, alpha=0.05):
     """Two-sided critical t value at significance `alpha` with `df` degrees
-    of freedom -- used by PROC MEANS' LCLM/UCLM (95% CI for the mean)."""
+    of freedom.  PROC MEANS' LCLM/UCLM pass its validated ALPHA= value; the
+    default 0.05 therefore produces a 95% confidence interval for the mean."""
     from scipy import stats as _stats
 
     return _stats.t.ppf(1 - alpha / 2, df) if df > 0 else float("nan")
@@ -10348,7 +10349,9 @@ def proc_surveymeans(df: pd.DataFrame, var_list: list[str], weight: str | None =
         STRATA/CLUSTER design effects).
       - LowerCL/UpperCL: a 95% confidence interval for the mean, Mean +/-
         t_crit(N-1) * StdErr -- the same t-distribution approach PROC
-        MEANS' own LCLM/UCLM use (see `t_crit`), fixed at 95% (no ALPHA=).
+        MEANS' own LCLM/UCLM use (see `t_crit`).  This focused
+        SURVEYMEANS implementation has no ALPHA= option, so its helper call
+        retains the 95% default.
 
     When `weight` is None every row is given weight 1, i.e. this reduces
     to an unweighted (plain arithmetic mean) analysis.
