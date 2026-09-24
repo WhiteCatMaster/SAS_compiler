@@ -4,7 +4,7 @@ import pytest
 
 from sas_compiler.macro import MacroProcessor
 from sas_compiler.parser import parse
-from sas_compiler.codegen import generate
+from sas_compiler.codegen import generate, CodegenError
 from sas_compiler import runtime as _r
 
 
@@ -99,8 +99,6 @@ def test_glm_model_slash_options_do_not_pollute_predictors():
 
 
 def test_glm_requires_model_statement():
-    from sas_compiler.codegen import CodegenError
-
     src = """
     data src;
       x = 1;
@@ -111,6 +109,22 @@ def test_glm_requires_model_statement():
     """
     with pytest.raises(CodegenError):
         run_sas(src)
+
+
+@pytest.mark.parametrize("proc_name", ["reg", "logistic", "glm"])
+def test_regression_procs_reject_unknown_proc_options(proc_name):
+    source = f"proc {proc_name} data=src made_up_option=1; model y = x; run;"
+    expanded = MacroProcessor().expand(source)
+    with pytest.raises(CodegenError, match=proc_name.upper()):
+        generate(parse(expanded))
+
+
+@pytest.mark.parametrize("proc_name", ["reg", "logistic", "glm"])
+def test_regression_procs_reject_unsupported_output_proc_option(proc_name):
+    source = f"proc {proc_name} data=src out=ignored; model y = x; run;"
+    expanded = MacroProcessor().expand(source)
+    with pytest.raises(CodegenError, match="PROC option"):
+        generate(parse(expanded))
 
 
 # ---------------- PROC FASTCLUS ----------------
