@@ -23,6 +23,22 @@ import pandas as pd
 MISSING = float("nan")
 SAS_EPOCH = date(1960, 1, 1)
 
+# PROC MULTTEST keeps the compiler-facing method name first and the exact
+# statsmodels method spelling second.  This insertion order is also the stable
+# report/OUT= column order; PROC MULTTEST does not follow the source spelling
+# order of multiple bare method options.  Keep the historical no-method
+# default separate so adding methods is opt-in.
+MULTTEST_METHOD_SPECS = {
+    "bonferroni": ("bonferroni", "Bonferroni"),
+    "sidak": ("sidak", "Sidak"),
+    "holm": ("holm", "Holm"),
+    # statsmodels calls the standard Hochberg step-up procedure
+    # ``simes-hochberg``; its SAS-facing name remains HOCHBERG.
+    "hochberg": ("simes-hochberg", "Hochberg"),
+    "fdr": ("fdr_bh", "FDR"),
+}
+MULTTEST_DEFAULT_METHODS = ("bonferroni", "holm", "fdr")
+
 # SAS has two related output streams: the LOG (step boundaries, NOTEs,
 # WARNINGs, and PUT output) and the LISTING (procedure tables and reports).
 # Generated programs historically exposed only the latter on stdout.  Keep a
@@ -2443,22 +2459,34 @@ def proc_multtest_report(df: pd.DataFrame, var_names: list, methods: list):
     independent family of tests: its non-missing values, in row order,
     are the family's raw p-values, adjusted and reported on their own --
     real SAS MULTTEST likewise treats each VAR p-value variable
-    separately. Only three of real SAS MULTTEST's adjustment methods are
-    implemented, via statsmodels' `multipletests`: BONFERRONI, HOLM, and
-    FDR (Benjamini-Hochberg); Hochberg, the Sidak variants, and
-    permutation-based adjustment are not.
+    separately. Five of real SAS MULTTEST's adjustment methods are
+    implemented, via statsmodels' `multipletests`: BONFERRONI, SIDAK,
+    HOLM, HOCHBERG, and FDR (Benjamini-Hochberg). Other SAS adjustment,
+    combination, adaptive, and resampling methods are not implemented.
 
     Returns a long-format DataFrame -- one row per (variable, test)
     pair -- with columns `_VAR_` (the VAR column name), `_TEST_`
     (1-based position of that p-value within its own VAR column),
-    `raw_p`, and one column per requested method (`bonferroni`/`holm`/
-    `fdr`). This is this compiler's own OUT= column layout, not an
-    attempt to reproduce real SAS MULTTEST's own OUT= dataset columns.
+    `raw_p`, and one column per requested method. The `methods` argument
+    establishes both the displayed-column order and the OUT= column order;
+    CodeGen supplies the documented canonical order, independent of the
+    order in which method keywords appeared in PROC source. This is this
+    compiler's own OUT= column layout, not an attempt to reproduce real
+    SAS MULTTEST's own OUT= dataset columns.
     """
     from statsmodels.stats.multitest import multipletests
 
-    method_map = {"bonferroni": "bonferroni", "holm": "holm", "fdr": "fdr_bh"}
-    labels = {"bonferroni": "Bonferroni", "holm": "Holm", "fdr": "FDR"}
+    methods = list(methods)
+    unknown = [method for method in methods if method not in MULTTEST_METHOD_SPECS]
+    if unknown:
+        supported = ", ".join(m.upper() for m in MULTTEST_METHOD_SPECS)
+        rendered = ", ".join(str(method).upper() for method in unknown)
+        raise ValueError(
+            f"PROC MULTTEST: unsupported adjustment method(s): {rendered}; "
+            f"supported methods are {supported}"
+        )
+    if len(set(methods)) != len(methods):
+        raise ValueError("PROC MULTTEST: adjustment methods must not be repeated")
 
     print("The MULTTEST Procedure")
     print()
@@ -2472,13 +2500,14 @@ def proc_multtest_report(df: pd.DataFrame, var_names: list, methods: list):
             if n == 0:
                 adjusted[m] = []
             else:
-                _, padj, _, _ = multipletests(raw_p, method=method_map[m])
+                statsmodels_method, _label = MULTTEST_METHOD_SPECS[m]
+                _, padj, _, _ = multipletests(raw_p, method=statsmodels_method)
                 adjusted[m] = list(padj)
 
         print(f"Variable: {v}")
         print()
         header = "Test".rjust(6) + "Raw p-value".rjust(16) + "".join(
-            labels[m].rjust(14) for m in methods
+            MULTTEST_METHOD_SPECS[m][1].rjust(14) for m in methods
         )
         print(header)
         for i in range(n):
@@ -2492,7 +2521,7 @@ def proc_multtest_report(df: pd.DataFrame, var_names: list, methods: list):
             rows.append(row)
         print()
 
-    cols = ["_VAR_", "_TEST_", "raw_p"] + list(methods)
+    cols = ["_VAR_", "_TEST_", "raw_p"] + methods
     return pd.DataFrame(rows, columns=cols)
 
 

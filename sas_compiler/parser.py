@@ -1923,7 +1923,7 @@ class Parser:
         name = self.advance().value.lower()
         options = {}
         score_seen_options: set[str] = set()
-        # PROC FTEST and PROC SCORE have deliberately small option grammars.
+        # Focused statistical PROCs have deliberately small option grammars.
         # Keep unexpected option tokens for those procedures so code generation
         # can reject malformed input instead of silently discarding it.  Other
         # PROCs retain their historical permissive option parsing.
@@ -2112,11 +2112,11 @@ class Parser:
                     options[flag.lower()] = True
             else:
                 extra_tok = self.advance()
-                if name in {"score", "spectra", "catmod"} or (
+                if name in {"score", "spectra", "catmod", "multtest"} or (
                     name == "ftest" and extra_tok.value not in ("(", ")", ",")
                 ):
                     proc_option_extras.append(str(extra_tok.value))
-        if name in {"ftest", "score", "spectra"} and proc_option_extras:
+        if name in {"ftest", "score", "spectra", "multtest"} and proc_option_extras:
             options["_extra"] = proc_option_extras
         self.skip_to_semi()
 

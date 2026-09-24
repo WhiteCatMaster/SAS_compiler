@@ -46,6 +46,9 @@ def test_multtest_default_reports_all_three_methods(capsys):
     assert "Bonferroni" in out
     assert "Holm" in out
     assert "FDR" in out
+    # The two additions are opt-in: preserve the original no-method default.
+    assert "Sidak" not in out
+    assert "Hochberg" not in out
 
     _, bonf, _, _ = multipletests(RAW_P, method="bonferroni")
     _, holm, _, _ = multipletests(RAW_P, method="holm")
@@ -101,6 +104,86 @@ def test_multtest_holm_and_fdr_selection(capsys):
     assert "Holm" in out
     assert "FDR" in out
     assert "Bonferroni" not in out
+
+
+def test_multtest_sidak_hochberg_values_labels_and_canonical_order(capsys):
+    # Deliberately scramble the source order.  PROC MULTTEST's listing and
+    # OUT= columns use one stable canonical order for reproducible schemas.
+    src = _pvals_data_step() + """
+    proc multtest pdata=pvals fdr hochberg bonferroni sidak holm out=adj;
+      var p1;
+    run;
+    """
+    ds = run_sas(src)
+    out = capsys.readouterr().out
+    out_df = ds["adj"]
+
+    method_order = ["bonferroni", "sidak", "holm", "hochberg", "fdr"]
+    assert list(out_df.columns) == ["_VAR_", "_TEST_", "raw_p"] + method_order
+    assert "Bonferroni" in out
+    assert "Sidak" in out
+    assert "Holm" in out
+    assert "Hochberg" in out
+    assert "FDR" in out
+    labels = ("Bonferroni", "Sidak", "Holm", "Hochberg", "FDR")
+    header_positions = [out.index(label) for label in labels]
+    assert header_positions == sorted(header_positions)
+
+    statsmodels_methods = {
+        "bonferroni": "bonferroni",
+        "sidak": "sidak",
+        "holm": "holm",
+        "hochberg": "simes-hochberg",
+        "fdr": "fdr_bh",
+    }
+    for method, statsmodels_method in statsmodels_methods.items():
+        _, expected, _, _ = multipletests(
+            RAW_P, method=statsmodels_method
+        )
+        assert out_df[method].tolist() == pytest.approx(expected)
+
+
+# ---------------- validation ----------------
+@pytest.mark.parametrize(
+    "option",
+    ["hommel", "stepsid", "permutation", "bootstrap", "mystery=1"],
+)
+def test_multtest_rejects_unsupported_adjustment_options(option):
+    src = f"""
+    proc multtest pdata=pvals {option};
+      var p1;
+    run;
+    """
+    with pytest.raises(CodegenError, match="unsupported PROC option"):
+        run_sas(src)
+
+
+def test_multtest_validates_method_flags_and_data_aliases():
+    with pytest.raises(CodegenError, match="do not take values"):
+        generate(parse("proc multtest pdata=pvals sidak=yes; var p1; run;"))
+    with pytest.raises(CodegenError, match="malformed PROC option"):
+        generate(parse("proc multtest pdata=pvals sidak-hochberg; var p1; run;"))
+    with pytest.raises(CodegenError, match="cannot both"):
+        generate(parse("proc multtest data=a pdata=b; var p1; run;"))
+
+
+@pytest.mark.parametrize(
+    ("statement", "keyword"),
+    [
+        ("test mean(p1) / permutation=20;", "TEST"),
+        ("class treatment;", "CLASS"),
+        ("strata batch;", "STRATA"),
+    ],
+)
+def test_multtest_rejects_raw_test_and_resampling_statements(statement, keyword):
+    src = f"""
+    proc multtest pdata=pvals bonferroni;
+      {statement}
+      var p1;
+    run;
+    """
+    with pytest.raises(CodegenError, match=keyword):
+        run_sas(src)
 
 
 # ---------------- OUT= dataset ----------------
