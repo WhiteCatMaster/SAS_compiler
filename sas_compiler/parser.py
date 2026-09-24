@@ -1296,20 +1296,256 @@ class Parser:
             self.skip_to_semi()
         return A.WhereStmt(cond=cond)
 
-    def _parse_put(self):
-        self.advance()
-        args = []
-        while self.peek().type not in (TokType.SEMI, TokType.EOF):
-            if self.peek().type == TokType.STRING:
-                args.append(A.Str(self.advance().value))
-            elif self.peek().type == TokType.IDENT:
-                args.append(A.Var(self.advance().value.lower()))
-            elif self.peek().type == TokType.OP and self.peek().value == "=":
-                self.advance()
+    def _put_control_error(self, token: Token, detail: str | None = None):
+        control = detail or repr(token.value)
+        return self._err(
+            f"PUT control {control} is not supported; the supported PUT control "
+            "is a trailing @ record continuation",
+            token.pos,
+        )
+
+    def _put_named_format_ahead(self) -> bool:
+        """Whether the cursor is on a named format such as COMMA10.2."""
+        if self.peek().type != TokType.IDENT:
+            return False
+        nxt = self.peek(1)
+        return (
+            (nxt.type == TokType.OP and nxt.value == ".")
+            or (nxt.type == TokType.NUMBER and nxt.value.startswith("."))
+        )
+
+    def _put_width_format_ahead(self, previous: Token | None = None) -> bool:
+        """Whether the cursor is on a numeric width format (``w.d``).
+
+        The lexer fuses ``10.2`` into one NUMBER token, while ``10.`` is a
+        NUMBER followed by a dot.  For the fused form, require whitespace
+        before the token so a value such as ``x 1.5`` is still usable as a
+        separate literal in the small PUT grammar.
+        """
+        t = self.peek()
+        if t.type != TokType.NUMBER:
+            return False
+        if self.peek(1).type == TokType.OP and self.peek(1).value == ".":
+            return True
+        if "." not in t.value or t.value.startswith("."):
+            return False
+        if previous is None:
+            return False
+        return t.pos > previous.pos + len(previous.value)
+
+    def _put_control_in_expr(
+        self, start: int, end: int, *, has_prior_item: bool = False
+    ) -> Token | None:
+        """Find a SAS PUT control accidentally consumed as an expression.
+
+        The normal expression grammar quite reasonably treats ``/`` and
+        ``+`` as arithmetic operators.  In a PUT list, however, a spaced
+        ``/`` is the line-advance control and a spaced ``+5`` is the
+        relative-pointer control.  Keep unspaced arithmetic (notably
+        ``x+1``) available while diagnosing the control-shaped spellings.
+        Parenthesized arithmetic remains ordinary expression syntax.
+        """
+        depth = 0
+        prior = self.toks[start - 1] if start > 0 else None
+        after_separator = prior is not None and prior.type == TokType.COMMA
+        for j in range(start, end):
+            tok = self.toks[j]
+            if (
+                j == start
+                and has_prior_item
+                and not after_separator
+                and prior is not None
+                and tok.type == TokType.NUMBER
+                and tok.pos > prior.pos + len(prior.value)
+                and j + 2 < end
+                and self.toks[j + 1].type == TokType.OP
+                and self.toks[j + 1].value == "-"
+                and self.toks[j + 2].type == TokType.NUMBER
+            ):
+                return tok
+            if tok.type == TokType.LPAREN or (
+                tok.type == TokType.OP and tok.value in ("{", "[")
+            ):
+                depth += 1
+                continue
+            if tok.type == TokType.RPAREN or (
+                tok.type == TokType.OP and tok.value in ("}", "]")
+            ):
+                depth = max(0, depth - 1)
+                continue
+            if depth or tok.type != TokType.OP:
+                continue
+            if tok.value in ("@", "#", "~", ":"):
+                return tok
+            if tok.value == "/":
+                prev = self.toks[j - 1] if j > start else None
+                nxt = self.toks[j + 1] if j + 1 < end else self.peek()
+                spaced = prev is not None and tok.pos > prev.pos + len(prev.value)
+                no_operand = nxt.type in (TokType.SEMI, TokType.EOF, TokType.COMMA) or (
+                    nxt.type == TokType.OP and nxt.value in ("@", "#", "/")
+                )
+                if spaced or no_operand:
+                    return tok
+            elif tok.value == "+":
+                if j == start and after_separator:
+                    continue
+                prev = self.toks[j - 1] if j > start else None
+                nxt = self.toks[j + 1] if j + 1 < end else self.peek()
+                if prev is None or tok.pos <= prev.pos + len(prev.value):
+                    continue
+                if nxt.type in (TokType.LPAREN, TokType.IDENT):
+                    return tok
+                if (
+                    nxt.type == TokType.NUMBER
+                    and nxt.pos == tok.pos + len(tok.value)
+                ):
+                    return tok
+        return None
+
+    def _parse_put_format(self, previous: Token | None = None) -> str | None:
+        """Parse an optional PUT format/edit suffix after one expression."""
+        t = self.peek()
+        if t.type == TokType.OP and t.value == ":":
+            # Modified list output uses ``value : format``.  The compiler
+            # keeps the same rendered-value model as ordinary PUT items, but
+            # accepts the edit marker so common SAS list syntax composes with
+            # the format support below.
+            self.advance()
+            fmt = self._parse_put_format(previous)
+            if fmt is None:
+                raise self._err("PUT ':' edit requires a format", self.peek().pos)
+            return fmt
+
+        if t.type == TokType.OP and t.value == "$":
+            self.advance()
+            fmt = "$"
+            nxt = self.peek()
+            if nxt.type == TokType.IDENT and (
+                (self.peek(1).type == TokType.OP and self.peek(1).value == ".")
+                or (self.peek(1).type == TokType.NUMBER and self.peek(1).value.startswith("."))
+            ):
+                fmt += self.advance().value
+                fmt = self._consume_format_suffix(fmt)
+            elif nxt.type == TokType.NUMBER:
+                # The lexer may already have fused ``10.2``; otherwise the
+                # width and optional decimal suffix follow as separate tokens.
+                fmt += self.advance().value
+                if "." not in fmt:
+                    fmt = self._consume_format_suffix(fmt)
             else:
+                fmt = self._consume_format_suffix(fmt)
+            return fmt
+
+        if self._put_named_format_ahead():
+            return self._consume_format_suffix(self.advance().value)
+
+        if self._put_width_format_ahead(previous):
+            raw = self.advance().value
+            if "." in raw:
+                return raw
+            fmt = raw
+            if self.peek().type == TokType.OP and self.peek().value == ".":
                 self.advance()
+                fmt += "."
+                if self.peek().type == TokType.NUMBER:
+                    fmt += self.advance().value
+            return fmt
+
+        return None
+
+    def _parse_put(self):
+        """Parse expressions, formats, separators, and trailing ``@`` PUTs.
+
+        PUT has historically been parsed as a loose list of identifiers and
+        literals.  Parse each value with the normal expression parser, then
+        consume only the format suffix belonging to that value.  This keeps
+        operators in expressions (for example ``x+1``) while retaining a
+        clear boundary for the SAS-specific format and control tokens.
+        """
+        self.advance()  # PUT
+        args = []
+        formats = []
+        separators = []
+        hold = False
+
+        while self.peek().type not in (TokType.SEMI, TokType.EOF):
+            t = self.peek()
+            if t.type == TokType.IDENT and t.value.lower() in (
+                "overprint", "_page_", "_blankpage_"
+            ):
+                raise self._put_control_error(t, f"{t.value} control")
+            if t.type == TokType.OP and t.value in ("@", "#", "/"):
+                if t.value == "@" and args:
+                    self.advance()
+                    if self.peek().type not in (TokType.SEMI, TokType.EOF):
+                        raise self._put_control_error(t, "@/@@/@n pointer controls")
+                    hold = True
+                    break
+                if t.value == "@":
+                    detail = "@/@@/@n pointer controls"
+                elif t.value == "#":
+                    detail = "#n line pointer controls"
+                else:
+                    detail = "'/' line advance"
+                raise self._put_control_error(t, detail)
+            if t.type == TokType.COMMA:
+                raise self._err("PUT separator ',' must follow a PUT value", t.pos)
+            before = self.i
+            expr = self.parse_expr()
+            if self.i == before:
+                raise self._err("PUT expected an expression", t.pos)
+            control = self._put_control_in_expr(
+                before, self.i, has_prior_item=bool(args)
+            )
+            if control is not None:
+                if control.value == "+":
+                    detail = "+n relative pointer"
+                elif control.value == "/":
+                    detail = "'/' line advance"
+                elif control.type == TokType.NUMBER:
+                    detail = "column-range controls"
+                elif control.value == "~":
+                    detail = "'~' DSD edit"
+                elif control.value == ":":
+                    detail = "':' modified-list edit"
+                else:
+                    detail = repr(control.value)
+                raise self._put_control_error(control, detail)
+            args.append(expr)
+
+            previous = self.toks[self.i - 1] if self.i else None
+            fmt = self._parse_put_format(previous)
+            formats.append(fmt)
+            separators.append(False)
+
+            if self.peek().type == TokType.COMMA:
+                self.advance()
+                separators[-1] = True
+                if self.peek().type in (TokType.SEMI, TokType.EOF):
+                    raise self._err("PUT separator ',' must be followed by a value", self.peek().pos)
+                continue
+
+            # A control at this point was not consumed as an expression
+            # operator.  Reject it rather than silently changing the record.
+            nxt = self.peek()
+            if nxt.type == TokType.OP:
+                if nxt.value == "~":
+                    raise self._put_control_error(nxt, "'~' DSD edit")
+                if nxt.value == "@":
+                    if args:
+                        self.advance()
+                        if self.peek().type not in (TokType.SEMI, TokType.EOF):
+                            raise self._put_control_error(nxt, "@/@@/@n pointer controls")
+                        hold = True
+                        break
+                    raise self._put_control_error(nxt, "@/@@/@n pointer controls")
+                if nxt.value == "#":
+                    raise self._put_control_error(nxt, "#n line pointer controls")
+                if nxt.value == "/":
+                    raise self._put_control_error(nxt, "'/' line advance")
+
         self.skip_to_semi()
-        return A.PutStmt(args=args)
+        return A.PutStmt(args=args, formats=formats, separators=separators, hold=hold)
 
     def _parse_call(self):
         call_token = self.peek()

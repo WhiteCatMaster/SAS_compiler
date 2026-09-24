@@ -168,7 +168,18 @@ class LabelStmt(Stmt):
 
 @dataclass
 class PutStmt(Stmt):
+    """A DATA-step ``PUT`` statement.
+
+    ``args`` remains a list of ordinary expressions for compatibility with
+    the original PUT implementation.  ``formats`` and ``separators`` carry
+    the optional per-item PUT edit information: a format string (for example
+    ``comma10.`` or ``$10.``) and whether an explicit comma followed the
+    item.  ``hold`` is the trailing ``@`` record-continuation control.
+    """
     args: list
+    formats: list | None = None
+    separators: list | None = None
+    hold: bool = False
 
 
 @dataclass

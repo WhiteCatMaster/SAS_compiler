@@ -160,7 +160,12 @@ def _rewrite_stmt(s, arrname: str, idxvar: str):
             otherwise=[_rewrite_stmt(st, arrname, idxvar) for st in s.otherwise],
         )
     if isinstance(s, A.PutStmt):
-        return A.PutStmt(args=[_rewrite_expr(a, arrname, idxvar) for a in s.args])
+        return A.PutStmt(
+            args=[_rewrite_expr(a, arrname, idxvar) for a in s.args],
+            formats=list(s.formats) if s.formats is not None else None,
+            separators=list(s.separators) if s.separators is not None else None,
+            hold=s.hold,
+        )
     if isinstance(s, A.CallStmt):
         return A.CallStmt(
             name=s.name,
@@ -863,30 +868,34 @@ class CodeGen:
         self.w(f"_put_sep = {(s.dlm or ' ')!r}")
 
     def _gen_put(self, s: A.PutStmt):
+        formats = s.formats if s.formats is not None else [None] * len(s.args)
+        separators = s.separators if s.separators is not None else [False] * len(s.args)
+        if len(formats) != len(s.args) or len(separators) != len(s.args):
+            raise CodegenError("PUT format/separator metadata does not match its value list")
+
         parts = []
-        for a in s.args:
-            if isinstance(a, A.Str):
-                parts.append(repr(a.value))
+        for expr, fmt in zip(s.args, formats):
+            expr_code = self.gen_expr(expr)
+            if fmt is not None:
+                parts.append(f"_r.apply_format({expr_code}, {fmt!r})")
+            elif isinstance(expr, A.Str):
+                # Preserve the historic behavior of a quoted PUT literal:
+                # emit it verbatim rather than routing it through a format or
+                # treating an empty string as a missing value.
+                parts.append(repr(expr.value))
             else:
-                parts.append(f"_r.sas_str({self.gen_expr(a)})")
-        self.w("if _put_target is not None:")
-        self.indent += 1
-        if parts:
-            self.w(f"_put_target.write(_put_sep.join([{', '.join(parts)}]) + '\\n')")
-        else:
-            self.w("_put_target.write('\\n')")
-        self.indent -= 1
-        self.w("elif _put_mode == 'log':")
-        self.indent += 1
-        if parts:
-            self.w(f"_r.log_put(_put_sep.join([{', '.join(parts)}]))")
-        else:
-            self.w("_r.log_put('')")
-        self.indent -= 1
-        self.w("else:")
-        self.indent += 1
-        self.w(f"print({', '.join(parts)})" if parts else "print()")
-        self.indent -= 1
+                parts.append(f"_r.sas_str({expr_code})")
+
+        no_space_after = tuple(
+            i for i, separated in enumerate(separators) if separated and i < len(s.args) - 1
+        )
+        values = ", ".join(parts)
+        self.w(f"_put_parts = [{values}]")
+        self.w(f"_put_record = _r.put_join(_put_parts, _put_sep, {no_space_after!r})")
+        self.w(
+            f"_r.put_record(_put_record, _put_target, _put_mode, "
+            f"hold={bool(s.hold)!r}, state=_put_state)"
+        )
 
     def _source_error(self, message: str, pos: int | None = None) -> CodegenError:
         """Build a CodegenError with the same location shape as ParseError."""
@@ -1124,6 +1133,7 @@ class CodeGen:
         self.w("_put_target = None")
         self.w("_put_mode = 'log'")
         self.w("_put_sep = ' '")
+        self.w("_put_state = {}")
         self.w("_file_handles = {}")
         self.w("pdv = {}")
         for v in sorted(char_vars):
@@ -1241,6 +1251,10 @@ class CodeGen:
             self.w("_out_rows[_dsname].append(dict(pdv))")
             self.indent -= 1
         self.indent -= 1  # end for _row
+        # A trailing @ is flushed at DATA-step end if no later PUT continues
+        # the record.  Do this before closing file handles so held output is
+        # delivered to the same destination as ordinary PUT records.
+        self.w("_r.flush_put_records(_put_state)")
         self.w("for _fh in _file_handles.values():")
         self.indent += 1
         self.w("_fh.close()")
