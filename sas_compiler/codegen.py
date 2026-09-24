@@ -5094,21 +5094,17 @@ class CodeGen:
 
     def _gen_proc_probit(self, proc: A.ProcStep):
         """Binary probit regression via
-        statsmodels.discrete.discrete_model.Probit -- structurally
-        identical to PROC REG/ROBUSTREG/QUANTREG/COUNTREG (plain-numeric
-        `MODEL y = x1 x2 ...;` predictors only, no CLASS support), but for
-        a binary (0/1) response fit with the normal (probit) link instead
-        of a continuous response fit with OLS. Real SAS PROC PROBIT's
-        LINK= option (LOGISTIC/CLOGLOG/CLOGLOG-alternatives) is a
-        deliberate scope cut -- only the default normal/probit link is
-        supported, so LINK= and other MODEL options are rejected instead of
-        being silently ignored.
+        statsmodels.discrete.discrete_model.Probit.  Plain numeric MODEL
+        predictors retain the original behavior.  A bare ``CLASS var1 ...;``
+        list declares categorical predictors that must also appear as bare
+        additive terms in MODEL; the runtime shares GLM/LOGISTIC's drop-first
+        design builder for both character and numeric class levels.
 
-        OUTPUT OUT= P= reuses the same generic _output_stat_dict/
-        _store_out machinery PROC REG/QUANTREG/COUNTREG use for their
-        OUTPUT OUT= statistics, with P= (matching PROC LOGISTIC's own
-        OUTPUT keyword for a fitted probability) as the recognized
-        statistic for the fitted probability Phi(X @ beta)."""
+        This focused subset deliberately rejects CLASS options, reference
+        levels, interactions/effect notation, MODEL options, and non-default
+        links rather than silently approximating them.  OUTPUT OUT= P=
+        continues to return fitted probabilities Phi(X @ beta).
+        """
         if "link" in proc.options:
             raise CodegenError(
                 "PROC PROBIT: unsupported LINK= option; only the default "
@@ -5117,9 +5113,9 @@ class CodeGen:
         self._validate_proc_options(proc, ("data", "obs", "firstobs"), "PROBIT")
         self._validate_proc_clauses(
             proc,
-            ("model", "output", "where"),
+            ("model", "class", "output", "where"),
             "PROBIT",
-            "MODEL, OUTPUT, and WHERE",
+            "MODEL, CLASS, OUTPUT, and WHERE",
         )
         model_clauses = [payload for kind, payload in proc.clauses if kind == "model"]
         if len(model_clauses) != 1 or not model_clauses[0]:
@@ -5129,6 +5125,48 @@ class CodeGen:
         model_raw = model_clauses[0]
         self._reject_unsupported_model_options("PROBIT", model_raw)
         y, xs = self._parse_model_stmt(model_raw)
+
+        invalid_effects = [
+            term for term in xs
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", term)
+        ]
+        if invalid_effects:
+            detail = ", ".join(repr(term) for term in invalid_effects)
+            raise CodegenError(
+                f"PROC PROBIT: unsupported MODEL effect syntax ({detail}); "
+                "use bare additive predictor names (interactions and "
+                "reference-level effects are not supported)"
+            )
+
+        class_raw = self._clause(proc, "class")
+        class_vars = []
+        if class_raw is not None:
+            class_text = re.sub(r"\s+", " ", str(class_raw).strip()).strip()
+            if not re.fullmatch(
+                r"[A-Za-z_][A-Za-z0-9_]*(?: [A-Za-z_][A-Za-z0-9_]*)*",
+                class_text,
+            ):
+                raise CodegenError(
+                    "PROC PROBIT: CLASS accepts only bare variable names; "
+                    "CLASS options, interactions, and reference-level syntax "
+                    f"are not supported (got {str(class_raw).strip()!r})"
+                )
+            class_vars = [name.lower() for name in class_text.split()]
+            duplicates = sorted({
+                name for name in class_vars if class_vars.count(name) > 1
+            })
+            if duplicates:
+                raise CodegenError(
+                    "PROC PROBIT: duplicate CLASS variable(s): "
+                    + ", ".join(duplicates)
+                )
+            unused = [name for name in class_vars if name not in xs]
+            if unused:
+                raise CodegenError(
+                    "PROC PROBIT: every CLASS variable must be used as a bare "
+                    "predictor in the MODEL statement; unused variable(s): "
+                    + ", ".join(unused)
+                )
 
         dsname = self._resolve_ds(proc)
         output_clause = self._clause(proc, "output")
@@ -5140,7 +5178,8 @@ class CodeGen:
             out = output_clause["out"]
             out_stats_lit = repr(self._output_stat_dict(output_clause))
         self.w(
-            f"_scored = _r.proc_probit_fit(_df, {y!r}, {xs!r}, out_stats={out_stats_lit})"
+            f"_scored = _r.proc_probit_fit(_df, {y!r}, {xs!r}, "
+            f"out_stats={out_stats_lit}, class_vars={class_vars!r})"
         )
         if out:
             self._store_out(output_clause.get("out_raw"), out, "_scored")

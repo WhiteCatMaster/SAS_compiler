@@ -338,22 +338,25 @@ Somers' D, `OUTPUT OUT= P=` for predicted probabilities, and a
 — drop-first indicator columns — before fitting; scope cut:
 the Percent Concordant/Discordant/Tied, Gamma, and Tau-a figures real
 PROC LOGISTIC also prints there are not computed), `PROBIT` (binary
-probit regression via statsmodels
-`discrete.discrete_model.Probit` — structurally identical to
-`REG`/`ROBUSTREG`/`QUANTREG`/`COUNTREG` (plain-numeric `MODEL y = x1
-x2 ...;` predictors only, no `CLASS`), for a binary (0/1) response fit
-with the normal/probit link instead of a continuous response fit with
-OLS. Prints "The PROBIT Procedure", the statsmodels summary
-(coefficient/std err/z/p-value table, like `REG`/`LOGISTIC`/
-`COUNTREG`), and the log-likelihood. `OUTPUT OUT= P=` (matching real
-SAS PROBIT's own OUTPUT keyword, and PROC LOGISTIC's) mirrors
-`REG`/`QUANTREG`/`COUNTREG`'s `OUTPUT OUT=` handling exactly, with P=
-giving the fitted probability Phi(X @ beta). Scope cuts: no `CLASS`
-statement; only the default normal/probit link is supported — real SAS
-PROBIT's `LINK=` option (`LOGISTIC`, `CLOGLOG` and its variants) is not
-implemented; `LINK=` and other unsupported `MODEL` options are rejected
-with a clear compile error rather than silently fitting the default
-normal/probit model), `TOBIT` (normal-latent censored regression via a
+probit regression via statsmodels `discrete.discrete_model.Probit` for a
+binary response with the normal/probit link. Plain numeric
+`MODEL y = x1 x2 ...;` behavior is unchanged. A bare
+`CLASS var1 var2;` statement declares character or numeric categorical
+predictors: every declared variable must also appear as a bare additive
+MODEL predictor, and the shared `GLM`/`LOGISTIC` class-design helper
+creates deterministic drop-first indicators (the lexicographically first
+observed level is omitted) before fitting. Prints "The PROBIT Procedure",
+the statsmodels summary (coefficient/std err/z/p-value table, like
+`REG`/`LOGISTIC`/`COUNTREG`), and the log-likelihood. `OUTPUT OUT= P=`
+(matching real SAS PROBIT's own OUTPUT keyword, and PROC LOGISTIC's)
+retains fitted probabilities Phi(X @ beta). Scope cuts: only bare
+additive CLASS predictors are supported—CLASS options such as `ORDER=`
+or `REF=`, effect/reference-level notation, and interactions are rejected
+with clear compile errors. Only the default normal/probit link is
+supported; real SAS PROBIT's `LINK=` option (`LOGISTIC`, `CLOGLOG` and
+its variants) and other unsupported MODEL options are rejected rather
+than silently fitting the default normal/probit model), `TOBIT`
+(normal-latent censored regression via a
 SciPy maximum-likelihood fit; the supported forms are summarized below).
 `PROC TOBIT DATA=...;` requires a numeric response and at least
 one plain numeric predictor. With no censoring declaration,
