@@ -2382,6 +2382,18 @@ class Parser:
                 # not acquire comment text as if it were a variable/option.
                 raw = re.sub(r"/\*.*?\*/", " ", raw, flags=re.S).strip()
                 clauses.append(("class", raw))
+            elif ckw == "class" and name == "probit":
+                # PROC PROBIT's focused subset accepts only a bare list of
+                # class variables.  Keep the raw payload so codegen can reject
+                # CLASS options, effect parentheses, and interaction/reference
+                # syntax instead of the generic parser silently discarding
+                # everything after the first non-name token.
+                self.advance()
+                start = self.peek().pos
+                self.skip_to_semi()
+                raw = self.source[start:self.peek().pos].strip().rstrip(";").strip()
+                raw = re.sub(r"/\*.*?\*/", " ", raw, flags=re.S).strip()
+                clauses.append(("class", raw))
             elif ckw == "class" and name == "gam":
                 # Keep CLASS options in the AST payload.  The generic
                 # VAR/CLASS parser intentionally accepts only bare names for

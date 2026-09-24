@@ -4286,7 +4286,7 @@ def proc_gam_fit(data=None, y: str | None = None, xs: list | None = None,
 
 
 def _build_class_design_matrix(df: pd.DataFrame, y: str, xs: list, class_vars: list | None):
-    """Shared by PROC GLM and PROC LOGISTIC: build a design matrix where
+    """Shared by PROC GLM, LOGISTIC, and PROBIT: build a design matrix where
     predictors named in `class_vars` are dummy-encoded (drop_first) as
     categorical predictors, and every other predictor (plus `y`) is coerced
     to numeric. Returns `(sub, X)` where `sub` is the cleaned (NaN-dropped)
@@ -4352,28 +4352,30 @@ def proc_logistic_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None
     return result
 
 
-def proc_probit_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None = None):
+def proc_probit_fit(df: pd.DataFrame, y: str, xs: list,
+                    out_stats: dict | None = None,
+                    class_vars: list | None = None):
     """Fit a binary probit regression (statsmodels
     discrete.discrete_model.Probit), print its summary, and optionally
     return the input rows augmented with a fitted-probability column per
-    `out_stats` (e.g. {'p': ['predname']}) -- mirrors proc_reg_fit's
-    OUTPUT OUT= handling exactly, just with P= (matching PROC LOGISTIC's
-    own OUTPUT keyword) as the recognized statistic instead of P=/R=.
+    `out_stats` (e.g. {'p': ['predname']}).  Predictors named in
+    `class_vars` use the shared deterministic drop-first categorical design;
+    all other predictors retain plain numeric behavior.
 
     Only the default normal/probit link is supported: real SAS PROC
     PROBIT's LINK= option (LOGISTIC, CLOGLOG, CLOGLOG-alternatives) is a
-    deliberate scope cut, not parsed anywhere in the compiler. No CLASS
-    statement support either (predictors are always coerced to numeric,
-    the same plain-numeric-predictor scope cut as PROC REG/ROBUSTREG/
-    QUANTREG/COUNTREG)."""
-    import statsmodels.api as sm
+    deliberate scope cut.  CLASS options, reference-level coding, and
+    interaction effects are likewise rejected by code generation rather
+    than being approximated here.
+    """
     from statsmodels.discrete.discrete_model import Probit
 
-    sub = df[[y] + xs].apply(pd.to_numeric, errors="coerce").dropna()
-    if len(sub) <= len(xs):
+    sub, X = _build_class_design_matrix(df, y, xs, class_vars)
+    design_predictors = X.shape[1] - 1
+    if len(sub) <= design_predictors:
         raise RuntimeError(
             f"PROC PROBIT: too few complete observations ({len(sub)}) to "
-            f"fit a model with {len(xs)} predictor(s)"
+            f"fit a model with {design_predictors} design column(s)"
         )
     if sub[y].nunique() != 2:
         raise RuntimeError(
@@ -4381,7 +4383,6 @@ def proc_probit_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None =
             f"observed values); got {sub[y].nunique()} distinct value(s)"
         )
 
-    X = sm.add_constant(sub[xs])
     model = Probit(sub[y], X).fit(disp=0)
 
     print("The PROBIT Procedure")
