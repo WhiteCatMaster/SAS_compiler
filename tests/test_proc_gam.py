@@ -138,6 +138,22 @@ run;
     assert "Degree per Effect: x=1" in report
 
 
+def test_gam_rejects_conflicting_proc_and_model_options():
+    x, y = _nonlinear_data(40)
+    with pytest.raises(CodegenError, match="DF"):
+        run_sas(_base_source(x, y) + """
+proc gam data=src df=5;
+  model y = x / df=6;
+run;
+""")
+    with pytest.raises(CodegenError, match="DEGREE"):
+        run_sas(_base_source(x, y) + """
+proc gam data=src degree=1;
+  model y = x / degree=2;
+run;
+""")
+
+
 # ---------------- additive predictors, output, and order ----------------
 def test_gam_multiple_predictors_are_additive_and_preserve_row_order():
     rng = np.random.default_rng(20260924)

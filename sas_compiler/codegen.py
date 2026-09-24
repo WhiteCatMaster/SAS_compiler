@@ -2717,7 +2717,17 @@ class CodeGen:
             if key == "spline" and value:
                 spline_text = str(value).strip().rstrip(";").strip()
                 merged_options.update(self._parse_gam_option_tokens(spline_text))
-        merged_options.update(model_options)
+        # MODEL options are allowed to refine the global defaults, but a
+        # conflicting explicit value must not silently win by source order.
+        # Reject PROC/separate-SPLINE versus MODEL conflicts so a caller's
+        # intended DF/DEGREE is unambiguous.
+        for key, value in model_options.items():
+            if key in merged_options and merged_options[key] != value:
+                raise CodegenError(
+                    f"PROC GAM: conflicting {key.upper()}= values were supplied "
+                    "at both PROC/MODEL levels"
+                )
+            merged_options[key] = value
         unknown = sorted(set(merged_options) - {"spline", "splines", "df", "degree"})
         if unknown:
             raise CodegenError(
