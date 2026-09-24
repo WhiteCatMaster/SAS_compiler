@@ -1118,7 +1118,11 @@ class MacroProcessor:
             v = self.parse_unary()
             while True:
                 self._ws()
-                if self.pos < self.n and self.text[self.pos] in "*/":
+                if (
+                    self.pos < self.n
+                    and self.text[self.pos] in "*/"
+                    and self.text[self.pos:self.pos + 2] != "**"
+                ):
                     op = self.text[self.pos]
                     self.pos += 1
                     right = self.parse_unary()
@@ -1129,6 +1133,28 @@ class MacroProcessor:
                 else:
                     break
             return v
+
+        def parse_pow(self):
+            """Parse right-associative ``**`` exponentiation.
+
+            The call chain mirrors the DATA-step expression parser: unary
+            signs call ``parse_unary`` recursively, so ``-2 ** 2`` means
+            ``-(2 ** 2)`` while ``2 ** -2`` keeps the negative exponent.
+            Invalid/overflowing powers follow the evaluator's existing
+            best-effort numeric policy rather than aborting macro expansion.
+            """
+            value = self.parse_atom()
+            self._ws()
+            if self.text[self.pos:self.pos + 2] == "**":
+                self.pos += 2
+                exponent = self.parse_unary()
+                base = self._num(value)
+                power = self._num(exponent)
+                try:
+                    value = base ** power
+                except (ArithmeticError, OverflowError, ValueError):
+                    value = 0
+            return value
 
         def _divide(self, a, b):
             # %EVAL/%IF use integer arithmetic (truncating division);
@@ -1149,7 +1175,7 @@ class MacroProcessor:
             if self.pos < self.n and self.text[self.pos] == "+":
                 self.pos += 1
                 return self.parse_unary()
-            return self.parse_atom()
+            return self.parse_pow()
 
         def parse_atom(self):
             self._ws()

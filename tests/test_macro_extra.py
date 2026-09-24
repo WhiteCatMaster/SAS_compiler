@@ -237,3 +237,32 @@ def test_macro_functions_composed_with_sysfunc_in_condition():
     finally:
         sys.stdout = old
     assert "ONE_YEAR" in buf.getvalue()
+
+
+def test_macro_eval_exponentiation_and_precedence():
+    mp = MacroProcessor()
+    assert mp.expand("%eval(2 ** 3)").strip() == "8"
+    assert mp.expand("%eval(2 + 3 ** 2)").strip() == "11"
+    assert mp.expand("%eval(2 ** 3 ** 2)").strip() == "512"
+    assert mp.expand("%eval(-2 ** 2)").strip() == "-4"
+
+
+def test_macro_sysevalf_exponentiation_is_real():
+    out = MacroProcessor().expand("%sysevalf(2 ** 0.5)")
+    assert out.strip().startswith("1.414213562")
+
+
+def test_macro_exponentiation_works_in_if_condition(capsys):
+    src = """
+    %if %eval(2 ** 3) = 8 %then %put POWER_OK;
+    %else %put POWER_BAD;
+    """
+    MacroProcessor().expand(src)
+    output = capsys.readouterr().out
+    assert "POWER_OK" in output
+    assert "POWER_BAD" not in output
+
+
+def test_macro_exponentiation_preserves_integer_division_behavior():
+    assert MacroProcessor().expand("%eval(8 / 3)").strip() == "2"
+    assert MacroProcessor().expand("%sysevalf(8 / 3)").strip().startswith("2.666")
