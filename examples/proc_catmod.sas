@@ -102,5 +102,5 @@ proc catmod data=catmod_input;
 run;
 
 proc print data=catmod_scored;
-  var response prob_L prob_M prob_H;
+  var response prob_h prob_l prob_m;
 run;
