@@ -2903,9 +2903,11 @@ def _freq_level_counts(series: pd.Series, include_missing: bool = False,
     values = series.tolist()
     numeric = _freq_is_numeric(series)
     order_key = (order or "internal").lower()
-    if order_key not in ("internal", "data", "formatted", "format", "analysis"):
+    if order_key not in (
+        "internal", "data", "freq", "formatted", "format", "analysis",
+    ):
         raise ValueError(
-            "PROC FREQ: ORDER must be INTERNAL, DATA, or FORMATTED"
+            "PROC FREQ: ORDER must be INTERNAL, DATA, FREQ, or FORMATTED"
         )
 
     groups: dict = {}
@@ -2919,10 +2921,20 @@ def _freq_level_counts(series: pd.Series, include_missing: bool = False,
             first.append(key)
         groups[key]["count"] += 1
 
-    ordered_keys = (
-        first if order_key == "data"
-        else sorted(groups, key=lambda key: _freq_sort_key(groups[key]["value"], numeric))
-    )
+    if order_key == "data":
+        ordered_keys = first
+    elif order_key == "freq":
+        ordered_keys = sorted(
+            groups,
+            key=lambda key: (
+                -groups[key]["count"],
+                _freq_sort_key(groups[key]["value"], numeric),
+            ),
+        )
+    else:
+        ordered_keys = sorted(
+            groups, key=lambda key: _freq_sort_key(groups[key]["value"], numeric)
+        )
     levels = [(groups[key]["value"], groups[key]["count"]) for key in ordered_keys]
 
     if nlevels is not None and nlevels > 0 and len(levels) > nlevels:

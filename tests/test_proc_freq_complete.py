@@ -206,3 +206,29 @@ def test_freq_frequency_and_percent_display_switches(capsys):
     assert "Frequency table for group" in output
     assert output.count("Frequency") == 1
     assert "Percent" not in output
+
+
+def test_freq_order_freq_sorts_by_descending_frequency(capsys):
+    source = """
+    data g;
+      input group $;
+      datalines;
+    A
+    A
+    B
+    C
+    C
+    C
+    ;
+    run;
+    proc freq data=g;
+      tables group / order=freq;
+    run;
+    """
+    run_sas(source)
+    output = capsys.readouterr().out
+    level_rows = [
+        line for line in output.splitlines()
+        if line.strip() and line.split()[0] in {"A", "B", "C"}
+    ]
+    assert [line.split()[0] for line in level_rows] == ["C", "A", "B"]
