@@ -1281,7 +1281,31 @@ intercept variance component) via `model.summary()` like
 `INTERCEPT` is rejected with a compile error rather than being
 mishandled), no `REPEATED` statement/covariance structures, no `CLASS`,
 and no `OUTPUT OUT=`/`LSMEANS` — `MIXED` is print-only, like
-`TTEST`/`ANOVA`/`CLUSTER`/`GENMOD`), `VARCOMP` (variance components
+`TTEST`/`ANOVA`/`CLUSTER`/`GENMOD`), `HPMIXED` (a focused
+single-random-intercept linear mixed model built on the same statsmodels
+`MixedLM` core as `MIXED`. `DATA=` is required; `CLASS subject;` declares
+exactly one subject identity; `MODEL y = x1 x2 ...;` accepts only plain
+numeric main effects (an empty right-hand side fits an intercept-only
+model); and exactly one `RANDOM INTERCEPT / SUBJECT=subject;` statement is
+required. The subject named by `RANDOM` must match the sole `CLASS`
+variable. `METHOD=REML` (the default) and `METHOD=ML` are the only
+supported estimation methods. `WHERE`, `OBS=`, and `FIRSTOBS=` are
+supported both as PROC options and through `DATA=...(...)`. The report
+explicitly shows convergence, fixed-effect estimates, subject and residual
+variance components, observation/subject counts, and a fitted-value
+listing. Missing response/predictor/subject rows are deleted jointly and
+reported as excluded; nonnumeric or non-finite model values,
+rank-deficient fixed-effects designs, fewer than two subjects, and
+insufficient complete data raise clear runtime errors. `OUTPUT OUT=`
+supports `PREDICTED=`/`P=`, `RESIDUAL=`/`R=`, and `BLUP=` (including
+multiple requested column names); fitted values include the estimated
+random-intercept BLUP, residuals are `y - fitted`, and BLUP is the
+subject-specific random deviation. `OUTPUT OUT=ds;` with no statistic
+copies complete-case rows. Multiple random statements, random slopes,
+interactions, CLASS effects, `DDFM`, `LSMEANS`, covariance/standard-error
+output options, and other PROC/MODEL/OUTPUT options are rejected with
+compile errors rather than ignored. See `examples/proc_hpmixed.sas`),
+`VARCOMP` (variance components
 estimation, scoped to the simplest, most common case: a one-way
 random-effects model with a single `CLASS groupvar;` grouping variable
 and `MODEL y = groupvar;` naming that same variable on the right-hand
@@ -1572,7 +1596,7 @@ like `SGPLOT`, not a data table) — `ANOM` is chart-/print-only, like
 `TTEST`/`ANOVA`/`CLUSTER`).
 `MODEL y = x1 x2
 ...;` is the shared syntax for `REG`, `LOGISTIC`, `GLM`, `ANOVA`,
-`GENMOD`, `GEE`, `ROBUSTREG`, `QUANTREG`, `COUNTREG`, `TOBIT`, `LIFEREG`, `CATMOD`, `MIXED`, `PLS`,
+`GENMOD`, `GEE`, `ROBUSTREG`, `QUANTREG`, `COUNTREG`, `TOBIT`, `LIFEREG`, `CATMOD`, `MIXED`, `HPMIXED`, `PLS`,
 `GLMSELECT`, `GAM`, `RSREG`, `HPSPLIT`, `HPNEURAL`, and `LOESS` (scoped to a
 single predictor for `LOESS` only; `NLIN`
 uses its own `MODEL y = <expr>;` shape, described above, not this shared
@@ -1820,7 +1844,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`TOBIT`/`LIFEREG`/`CATMOD`/`GEE`/`SURVEYLOGISTIC`/`GLM`/`GAM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/`FTEST`/
   `ANOVA`/`NPAR1WAY`/`NPVAR`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`SURVEYREG`/`ARIMA`/`LIFETEST`/`PHREG`/
-  `DISCRIM`/`STEPDISC`/`MIXED`/`TIMESERIES`/`SPECTRA`/`EXPAND`/`ESM`/`PLS`/`NLIN`/`CANCORR`/
+  `DISCRIM`/`STEPDISC`/`MIXED`/`HPMIXED`/`TIMESERIES`/`SPECTRA`/`EXPAND`/`ESM`/`PLS`/`NLIN`/`CANCORR`/
   `QUANTREG`/`HPSPLIT`/`HPFOREST`/`MDS`/`COUNTREG`/`VARCLUS`/`KDE`/
   `SURVEYMEANS`/`CORRESP`/`MULTTEST`/`POWER`/`GLMSELECT`/`SHEWHART`/
   `RSREG`/`MODECLUS`/`RELIABILITY`/`MIANALYZE`/`FMM`/`CAPABILITY`/`LOESS`/

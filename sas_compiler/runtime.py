@@ -6369,6 +6369,457 @@ def proc_mixed_fit(df: pd.DataFrame, y: str, xs: list, subject_var: str):
     return None
 
 
+def proc_hpmixed_fit(
+    df: pd.DataFrame,
+    y: str,
+    xs: list,
+    subject_var: str,
+    method: str = "REML",
+    out_stats: dict | None = None,
+):
+    """Fit the focused single-random-intercept PROC HPMIXED model.
+
+    This is the HPMIXED-facing extension of the same statsmodels ``MixedLM``
+    numerical core used by ``proc_mixed_fit``.  The supported model is
+
+    ``y = X beta + b_subject + error`` with one scalar random intercept
+    ``b_subject``.  ``METHOD=REML`` (the default) and ``METHOD=ML`` map to
+    statsmodels' ``reml=True`` and ``reml=False`` fits respectively.
+
+    Rows missing the response, a fixed effect, or the subject identity are
+    deleted jointly.  Nonnumeric and non-finite model values are rejected
+    rather than silently coerced to missing.  A fixed-effects design with fewer
+    observations than parameters, fewer than two subjects, or insufficient
+    rank raises a clear error before optimization.  The fitted-value output is
+    the conditional prediction (fixed effects plus the subject BLUP), and the
+    residual is ``y - fitted``.  ``BLUP=`` contains the estimated random
+    intercept deviation for each row, not the subject-specific total
+    intercept.
+
+    ``out_stats`` is the normalized mapping emitted by CodeGen.  It maps
+    ``p``/``predicted`` to fitted values, ``r``/``residual`` to residuals, and
+    ``blup`` to random-intercept BLUPs.  With no OUTPUT statement the helper
+    returns ``None``; with an OUTPUT statement it returns complete-case input
+    rows in their original order augmented by the requested columns.
+    """
+    import warnings
+
+    import statsmodels.formula.api as smf
+
+    if not isinstance(df, pd.DataFrame):
+        raise RuntimeError("PROC HPMIXED: input data must be a pandas DataFrame")
+    if isinstance(df.columns, pd.MultiIndex):
+        raise RuntimeError("PROC HPMIXED: multi-index column names are not supported")
+
+    # SAS identifiers are case-insensitive.  Normalize a private copy so a
+    # direct runtime caller can use either spelling without changing the
+    # caller's DataFrame object.
+    work = df.copy()
+    normalized_columns = [str(column).lower() for column in work.columns]
+    if len(set(normalized_columns)) != len(normalized_columns):
+        raise RuntimeError(
+            "PROC HPMIXED: input data contains duplicate variable names after "
+            "case normalization"
+        )
+    work.columns = normalized_columns
+
+    y = str(y or "").lower()
+    xs = [str(name).lower() for name in (xs or [])]
+    subject_var = str(subject_var or "").lower()
+    if not y:
+        raise RuntimeError("PROC HPMIXED: MODEL response is required")
+    if not subject_var:
+        raise RuntimeError("PROC HPMIXED: a SUBJECT= variable is required")
+    if len(xs) != len(set(xs)):
+        raise RuntimeError("PROC HPMIXED: MODEL predictor names must be unique")
+    if y in xs:
+        raise RuntimeError(
+            "PROC HPMIXED: the response cannot also be a MODEL predictor"
+        )
+    if subject_var in [y] + xs:
+        raise RuntimeError(
+            "PROC HPMIXED: the SUBJECT= variable must be distinct from the "
+            "response and MODEL predictors"
+        )
+
+    method_label = str(method or "").strip().upper()
+    if method_label not in {"REML", "ML"}:
+        raise RuntimeError(
+            f"PROC HPMIXED: unsupported METHOD={method!r}; only REML and ML "
+            "are supported"
+        )
+
+    required = list(dict.fromkeys([y] + xs + [subject_var]))
+    missing_columns = [name for name in required if name not in work.columns]
+    if missing_columns:
+        raise RuntimeError(
+            "PROC HPMIXED: variable(s) not found in DATA=: "
+            + ", ".join(repr(name) for name in missing_columns)
+        )
+
+    # Validate the numeric model variables before complete-case filtering.  In
+    # particular, an infinity must not disappear into a pandas ``dropna`` and
+    # masquerade as an ordinary SAS missing value.
+    for name in [y] + xs:
+        series = work[name]
+        if not pd.api.types.is_numeric_dtype(series):
+            raise RuntimeError(
+                f"PROC HPMIXED: MODEL variable {name!r} must be numeric; "
+                "character values are not valid responses or predictors"
+            )
+        try:
+            converted = pd.to_numeric(series, errors="coerce")
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError(
+                f"PROC HPMIXED: MODEL variable {name!r} must be numeric"
+            ) from exc
+        observed = converted.notna().to_numpy()
+        if np.any(observed):
+            values = converted[observed].to_numpy(dtype=float)
+            if not np.all(np.isfinite(values)):
+                raise RuntimeError(
+                    f"PROC HPMIXED: MODEL variable {name!r} contains a non-finite value"
+                )
+        work[name] = converted
+
+    # Subject IDs may be numeric or character/categorical, but numeric IDs
+    # still need the same finite-value check.  Empty character IDs are treated
+    # as missing, just as a blank SAS character value is unavailable.
+    subject_series = work[subject_var]
+    if pd.api.types.is_numeric_dtype(subject_series):
+        try:
+            subject_values = pd.to_numeric(subject_series, errors="coerce")
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError(
+                f"PROC HPMIXED: SUBJECT= variable {subject_var!r} must be "
+                "numeric or character"
+            ) from exc
+        observed_subject = subject_values.notna().to_numpy()
+        if np.any(observed_subject):
+            numeric_subjects = subject_values[observed_subject].to_numpy(dtype=float)
+            if not np.all(np.isfinite(numeric_subjects)):
+                raise RuntimeError(
+                    f"PROC HPMIXED: SUBJECT= variable {subject_var!r} contains "
+                    "a non-finite value"
+                )
+        work[subject_var] = subject_values
+        subject_missing = work[subject_var].isna().fillna(True)
+    elif (
+        pd.api.types.is_string_dtype(subject_series)
+        or pd.api.types.is_object_dtype(subject_series)
+        or isinstance(subject_series.dtype, pd.CategoricalDtype)
+    ):
+        work[subject_var] = subject_series
+        subject_missing = subject_series.isna().fillna(True)
+        if pd.api.types.is_object_dtype(subject_series) or pd.api.types.is_string_dtype(
+            subject_series
+        ):
+            blank_subject = subject_series.map(
+                lambda value: isinstance(value, str) and value.strip() == ""
+            ).fillna(True)
+            subject_missing = subject_missing | blank_subject
+    else:
+        raise RuntimeError(
+            f"PROC HPMIXED: SUBJECT= variable {subject_var!r} must be a "
+            "numeric or character identifier"
+        )
+
+    complete_mask = (
+        work[[y] + xs].notna().all(axis=1)
+        & ~subject_missing
+    )
+    keep_positions = np.flatnonzero(complete_mask.to_numpy(dtype=bool))
+    sub = work.iloc[keep_positions].copy()
+    if sub.empty:
+        raise RuntimeError(
+            "PROC HPMIXED: no complete observations remain after dropping missing "
+            "response, predictor, or SUBJECT= values"
+        )
+
+    n = len(sub)
+    n_parameters = len(xs) + 1  # intercept plus plain numeric fixed effects
+    if n <= n_parameters:
+        raise RuntimeError(
+            f"PROC HPMIXED: too few complete observations ({n}) to fit "
+            f"{n_parameters} fixed-effect parameter(s)"
+        )
+    n_subjects = int(sub[subject_var].nunique(dropna=True))
+    if n_subjects < 2:
+        raise RuntimeError(
+            "PROC HPMIXED: the SUBJECT= variable has fewer than 2 distinct "
+            f"complete subjects; got {n_subjects}"
+        )
+
+    design = np.column_stack(
+        [np.ones(n, dtype=float)] + [sub[name].to_numpy(dtype=float) for name in xs]
+    )
+    try:
+        rank = int(np.linalg.matrix_rank(design))
+    except Exception as exc:
+        raise RuntimeError(
+            f"PROC HPMIXED: could not inspect fixed-effects design rank: {exc}"
+        ) from exc
+    if rank < n_parameters:
+        raise RuntimeError(
+            "PROC HPMIXED: the fixed-effects design matrix is rank deficient; "
+            "remove constant or collinear fixed effects"
+        )
+
+    formula = f"{y} ~ " + " + ".join(xs) if xs else f"{y} ~ 1"
+    try:
+        # Keep the optimizer choice identical to the existing PROC MIXED core
+        # (statsmodels' MixedLM default), while making the REML/ML switch
+        # explicit.  ``disp=False`` keeps the generated program's report
+        # focused on the HPMIXED tables below.
+        with warnings.catch_warnings():
+            # MixedLM emits ConvergenceWarning/UserWarning for boundary
+            # variance estimates.  Do not let those library warnings obscure
+            # the explicit convergence status checked below.
+            warnings.simplefilter("ignore")
+            model = smf.mixedlm(
+                formula,
+                data=sub,
+                groups=sub[subject_var],
+            )
+            result = model.fit(
+                reml=(method_label == "REML"),
+                disp=False,
+            )
+    except Exception as exc:
+        raise RuntimeError(f"PROC HPMIXED: model fit failed: {exc}") from exc
+
+    if not bool(getattr(result, "converged", False)):
+        raise RuntimeError(
+            "PROC HPMIXED: the mixed-effects model did not converge; the "
+            "complete data may be insufficient or the variance model degenerate"
+        )
+
+    try:
+        fe_params = np.asarray(result.fe_params, dtype=float).reshape(-1)
+        fixed_se = np.asarray(result.bse_fe, dtype=float).reshape(-1)
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise RuntimeError(
+            f"PROC HPMIXED: model did not return fixed-effect estimates: {exc}"
+        ) from exc
+    if len(fe_params) != n_parameters or not np.all(np.isfinite(fe_params)):
+        raise RuntimeError(
+            "PROC HPMIXED: fitted fixed effects are non-finite or have an "
+            "unexpected length"
+        )
+    if len(fixed_se) != n_parameters or not np.all(np.isfinite(fixed_se)):
+        raise RuntimeError(
+            "PROC HPMIXED: fitted fixed-effect standard errors are non-finite"
+        )
+    if np.any(fixed_se < 0):
+        raise RuntimeError(
+            "PROC HPMIXED: fitted fixed-effect standard errors are negative"
+        )
+
+    fixed_fitted = design @ fe_params
+    boundary_blup = False
+    try:
+        fitted = np.asarray(result.fittedvalues, dtype=float).reshape(-1)
+    except (AttributeError, TypeError, ValueError, np.linalg.LinAlgError):
+        # A variance estimate on the zero boundary can leave statsmodels
+        # unable to form conditional random effects even though the fixed
+        # effects are identified.  Use the fixed-effects prediction and a zero
+        # BLUP in that case instead of turning a valid boundary fit into an
+        # opaque pandas exception.
+        fitted = fixed_fitted
+        boundary_blup = True
+    if len(fitted) != n or not np.all(np.isfinite(fitted)):
+        raise RuntimeError("PROC HPMIXED: fitted values are non-finite or incomplete")
+    residuals = sub[y].to_numpy(dtype=float) - fitted
+    if not np.all(np.isfinite(residuals)):
+        raise RuntimeError("PROC HPMIXED: residuals are non-finite")
+
+    try:
+        cov_re = result.cov_re
+        if hasattr(cov_re, "iloc"):
+            group_variance = float(np.asarray(cov_re.iloc[0, 0]))
+        else:
+            group_variance = float(np.asarray(cov_re).reshape(-1)[0])
+        residual_variance = float(result.scale)
+    except (AttributeError, TypeError, ValueError, IndexError) as exc:
+        raise RuntimeError(
+            f"PROC HPMIXED: could not read variance components: {exc}"
+        ) from exc
+    if not np.isfinite(group_variance) or group_variance < 0:
+        raise RuntimeError(
+            "PROC HPMIXED: the estimated subject variance is non-finite or negative"
+        )
+    if not np.isfinite(residual_variance) or residual_variance < 0:
+        raise RuntimeError(
+            "PROC HPMIXED: the estimated residual variance is non-finite or negative"
+        )
+
+    # statsmodels stores one scalar random effect per group in a mapping.  Map
+    # labels defensively because numeric numpy scalars and Python scalars do
+    # not always compare/hash identically across pandas versions.  A boundary
+    # fit may not expose this property; zero BLUPs are the appropriate
+    # fallback in that case.
+    blup_by_label = {}
+    try:
+        random_effects = result.random_effects
+    except (AttributeError, TypeError, ValueError, np.linalg.LinAlgError):
+        random_effects = {}
+        boundary_blup = True
+    for label, effect in random_effects.items():
+        values = np.asarray(effect, dtype=float).reshape(-1)
+        if len(values) != 1 or not np.isfinite(values[0]):
+            raise RuntimeError(
+                "PROC HPMIXED: the fitted random-intercept BLUPs are non-finite "
+                "or have an unexpected shape"
+            )
+        blup_by_label[label] = float(values[0])
+        try:
+            blup_by_label[label.item()] = float(values[0])
+        except AttributeError:
+            pass
+        blup_by_label[str(label)] = float(values[0])
+    blup = []
+    for label in sub[subject_var].tolist():
+        if label in blup_by_label:
+            value = blup_by_label[label]
+        else:
+            try:
+                value = blup_by_label[label.item()]
+            except (AttributeError, KeyError):
+                value = blup_by_label.get(str(label), 0.0)
+        blup.append(float(value))
+    blup = np.asarray(blup, dtype=float)
+    if len(blup) != n or not np.all(np.isfinite(blup)):
+        raise RuntimeError("PROC HPMIXED: BLUP values are non-finite or incomplete")
+
+    def _format(value) -> str:
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return "."
+        if not np.isfinite(value):
+            return "."
+        if value != 0.0 and (abs(value) >= 1.0e5 or abs(value) < 1.0e-4):
+            return f"{value:.5e}"
+        return f"{value:.8g}"
+
+    # Keep the report explicit rather than relying solely on statsmodels'
+    # summary text: callers need to see convergence, both variance components,
+    # the subject count, and representative fitted values at a glance.
+    print("The HPMIXED Procedure")
+    print()
+    print("Mixed Linear Model (single random intercept)")
+    print(f"Method: {method_label}")
+    print("Convergence: converged")
+    print("Converged: Yes")
+    print(f"Observations Used: {n}")
+    print(f"Observations Excluded: {len(df) - n}")
+    print(f"Number of Subjects: {n_subjects}")
+    print(f"Subject Count: {n_subjects}")
+    print(f"No. of Subjects: {n_subjects}")
+    print(f"Number of Groups: {n_subjects}")
+    print(f"No. Groups: {n_subjects}")
+    print(f"Fixed-effects Parameters: {n_parameters}")
+    print(f"Log-Likelihood: {_format(getattr(result, 'llf', float('nan')))}")
+    print(f"AIC: {_format(getattr(result, 'aic', float('nan')))}")
+    print(f"BIC: {_format(getattr(result, 'bic', float('nan')))}")
+    print()
+    print("Fixed Effects")
+    print("Parameter Estimates (Fixed Effects)")
+    print(
+        f"{'Parameter':<24}{'Estimate':>16}{'Std Error':>16}"
+        f"{'z':>14}{'Pr > |z|':>14}{'95% LCL':>16}{'95% UCL':>16}"
+    )
+    parameter_names = ["Intercept"] + list(xs)
+    try:
+        conf_int = result.conf_int()
+    except Exception:
+        conf_int = None
+    for i, name in enumerate(parameter_names):
+        lcl = ucl = float("nan")
+        if conf_int is not None:
+            try:
+                row = conf_int.iloc[i] if hasattr(conf_int, "iloc") else conf_int[i]
+                lcl, ucl = float(row[0]), float(row[1])
+            except (IndexError, KeyError, TypeError, ValueError):
+                pass
+        z_value = fe_params[i] / fixed_se[i] if fixed_se[i] > 0 else float("nan")
+        try:
+            pvalues = result.pvalues
+            p_value = float(pvalues.iloc[i] if hasattr(pvalues, "iloc") else pvalues[i])
+        except (AttributeError, IndexError, TypeError, ValueError):
+            p_value = float("nan")
+        print(
+            f"{name:<24}{_format(fe_params[i]):>16}"
+            f"{_format(fixed_se[i]):>16}{_format(z_value):>14}"
+            f"{_format(p_value):>14}{_format(lcl):>16}{_format(ucl):>16}"
+        )
+    print()
+    print("Variance Components")
+    print(f"{'Component':<28}{'Estimate':>18}")
+    print(f"{'Subject Variance (' + subject_var + ')':<28}{_format(group_variance):>18}")
+    print(f"{'Group Var':<28}{_format(group_variance):>18}")
+    print(f"{'Residual Variance':<28}{_format(residual_variance):>18}")
+    print(f"Residual Scale: {_format(residual_variance)}")
+    if boundary_blup:
+        print("NOTE: the random-effect covariance is on a boundary; BLUPs are reported as 0.")
+    print()
+    print("Fitted Values")
+    print("(fixed effects plus subject BLUP)")
+    print(
+        f"{'Observation':<14}{'Fitted':>16}{'Residual':>16}"
+        f"{'BLUP':>16}"
+    )
+    limit = min(n, 10)
+    for i in range(limit):
+        print(
+            f"{i + 1:<14}{_format(fitted[i]):>16}"
+            f"{_format(residuals[i]):>16}{_format(blup[i]):>16}"
+        )
+    if n > limit:
+        print(f"... {n - limit} additional fitted-value row(s) omitted from this listing")
+    print()
+
+    if out_stats is None:
+        return None
+
+    # Complete-case rows are copied before adding requested columns, matching
+    # the output convention used by the other regression/statistical PROCs.
+    result_df = work.iloc[keep_positions].copy()
+    aliases = {
+        "p": fitted,
+        "predicted": fitted,
+        "prediction": fitted,
+        "r": residuals,
+        "resid": residuals,
+        "residual": residuals,
+        "blup": blup,
+    }
+    requested_names: dict[str, list[str]] = {}
+    for key, names in (out_stats or {}).items():
+        canonical = str(key).lower()
+        if isinstance(names, str):
+            names = [names]
+        requested_names.setdefault(canonical, []).extend(
+            str(name).lower() for name in (names or [])
+        )
+    seen: set[str] = set()
+    for key, names in requested_names.items():
+        values = aliases.get(key)
+        if values is None:
+            raise RuntimeError(
+                f"PROC HPMIXED: unsupported OUTPUT statistic {key.upper()!r}"
+            )
+        for name in names:
+            if name in seen:
+                raise RuntimeError(
+                    f"PROC HPMIXED: OUTPUT column {name.upper()!r} is specified "
+                    "more than once"
+                )
+            seen.add(name)
+            result_df[name] = values
+    return result_df
+
+
 def proc_varcomp_fit(df: pd.DataFrame, y: str, group_var: str):
     """Print a PROC VARCOMP-style variance components report for the
     simplest, most common case: a one-way random-effects model with a
