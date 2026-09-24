@@ -501,7 +501,27 @@ alone), two-sample independent groups (`CLASS groupvar; VAR var1
 var2 ...;`, reporting both pooled-variance and Satterthwaite/Welch
 t-test results), or paired (`PAIRED var1*var2 ...;`, one paired
 t-test per pair); prints N/Mean/StdDev/StdErr and the t/df/Pr>|t|
-results, no `OUT=` dataset), and `ANOVA` (one-way with exactly one
+results, no `OUT=` dataset), `FTEST` (variance tests — with no `CLASS`
+statement, each `VAR` is a one-sample test of `H0: variance = h0` using
+the unbiased sample variance and a default `H0=1`; with one `CLASS`
+statement, each `VAR` is an independent two-sample test of the variance
+ratio between the first- and second-observed non-missing CLASS levels,
+and the CLASS variable must have exactly two levels. `ALPHA=` defaults
+to 0.05 and controls the reported confidence limits and reject decision;
+`H0=` must be positive and `ALPHA=` must lie strictly between 0 and 1.
+Missing response/CLASS values are omitted without reordering input rows;
+insufficient or constant samples are rejected rather than producing a
+misleading ratio. The report includes N/variance/F, numerator and
+denominator degrees of freedom, upper-tail `Pr > F`, the two-sided
+p-value for the equality-of-variances null, and exact chi-square/F
+confidence limits. `OUTPUT OUT=` (or the `OUT=` alias) writes one
+result row per VAR with the documented `Variable`, `Test`, `H0`, `Alpha`,
+`N`, `NMissing`, `N1`, `N2`, `Level1`, `Level2`, `Variance1`,
+`Variance2`, `VarianceRatio`, `FValue`, `DF1`, `DF2`, `PValue`,
+`PValueUpper`, `LowerCL`, `UpperCL`, and `RejectH0` columns. Scope cuts:
+no paired/BY/FREQ/WEIGHT/MODEL or other real statistical-PROC designs;
+unsupported statements/options raise clear compile errors), and `ANOVA`
+(one-way with exactly one
 `CLASS` variable and `MODEL y = classvar;` — via scipy's `f_oneway`;
 prints Class Level Information plus the classic Source/DF/Sum of
 Squares/Mean Square/F Value/Pr > F table, R-Square, Coeff Var, and
@@ -1597,7 +1617,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   time).
 - PROC steps beyond `PRINT`/`CONTENTS`/`CATALOG`/`SORT`/`MEANS`/`SUMMARY`/`FREQ`/`APPEND`/
   `FORMAT`/`TRANSPOSE`/`IMPORT`/`EXPORT`/`DATASETS`/`UNIVARIATE`/`RANK`/
-  `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`SURVEYLOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/
+  `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`SURVEYLOGISTIC`/`GLM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/`FTEST`/
   `ANOVA`/`NPAR1WAY`/`NPVAR`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`SURVEYREG`/`ARIMA`/`LIFETEST`/`PHREG`/
   `DISCRIM`/`STEPDISC`/`MIXED`/`TIMESERIES`/`EXPAND`/`ESM`/`PLS`/`NLIN`/`CANCORR`/
@@ -1607,6 +1627,14 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `VARCOMP`/`HPNEURAL`/`CUSUM`/`HPBIN`/`FACTEX`/`ANOM`/`MI`/`PLAN` raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently
   doing nothing.
+- **PROC FTEST** is intentionally limited to one-sample variance tests and
+  independent two-sample tests with exactly one CLASS variable and two
+  observed levels. It uses the unbiased (`ddof=1`) sample variance,
+  reports both the upper-tail and two-sided F p-values, and supports only
+  `VAR`, one optional `CLASS`, `WHERE`/`OBS=`/`FIRSTOBS=`, `H0=`, `ALPHA=`,
+  and result `OUTPUT OUT=`/`OUT=`. Paired/BY/FREQ/WEIGHT/MODEL designs,
+  one-sided alternatives, robust variance estimators, and other real SAS
+  F-test options are rejected explicitly rather than approximated.
 - **PROC CATALOG** is intentionally scoped to the compiler's live WORK
   dataset registry: `CATALOG=WORK`/`WORK.FORMATS` (and the `CAT=`/`C=`
   aliases) lists entries with `CONTENTS`; the PROC-level (and

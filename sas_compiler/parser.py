@@ -1770,11 +1770,59 @@ class Parser:
         self.advance()  # 'proc'
         name = self.advance().value.lower()
         options = {}
+        # PROC FTEST has a deliberately small, numeric option grammar.  Keep
+        # unexpected option tokens for that procedure so code generation can
+        # reject malformed input instead of silently discarding it.  Other
+        # PROCs retain their historical permissive option parsing.
+        proc_option_extras = []
         while self.peek().type not in (TokType.SEMI, TokType.EOF):
             if self.peek().type == TokType.IDENT and self.peek(1).type == TokType.OP and self.peek(1).value == "=":
                 key = self.advance().value.lower()
                 self.advance()
-                if name == "npvar" and key == "h0":
+                if name == "ftest" and key in ("h0", "alpha"):
+                    if key in options:
+                        raise self._err(
+                            f"PROC FTEST {key.upper()}= may be specified only once"
+                        )
+                    # Keep a signed numeric value together.  The generic PROC
+                    # option parser would otherwise consume '-' as the value
+                    # and leave the NUMBER token to be mistaken for another
+                    # option, silently losing a valid negative constant.
+                    sign = 1.0
+                    if self.peek().type == TokType.OP and self.peek().value in ("-", "+"):
+                        if self.advance().value == "-":
+                            sign = -1.0
+                    if self.peek().type == TokType.NUMBER:
+                        options[key] = sign * float(self.advance().value)
+                    elif self.peek().type == TokType.IDENT:
+                        options[key] = self._read_dotted_name()
+                    elif self.peek().type not in (TokType.SEMI, TokType.EOF):
+                        options[key] = self.advance().value
+                    else:
+                        options[key] = ""
+                elif name == "ftest" and key == "data":
+                    # Parse the simple DATA= observation options explicitly so
+                    # their contents cannot masquerade as PROC options.  The
+                    # code generator applies WHERE/OBS/FIRSTOBS and rejects
+                    # any other data option outside this documented subset.
+                    raw = self._read_dotted_name()
+                    options[key] = raw
+                    if self.peek().type == TokType.LPAREN:
+                        data_opts = self._parse_dataset_options()
+                        for opt_key in ("obs", "firstobs"):
+                            if opt_key in data_opts:
+                                options[opt_key] = data_opts[opt_key]
+                        if data_opts.get("where") is not None:
+                            options["_data_where"] = data_opts["where"]
+                        unsupported_data = {
+                            k: v
+                            for k, v in data_opts.items()
+                            if k not in {"obs", "firstobs", "where"}
+                            and (v is not None and v != [] and v != {} and v != "")
+                        }
+                        if unsupported_data:
+                            options["_data_options"] = unsupported_data
+                elif name == "npvar" and key == "h0":
                     if key in options:
                         raise self._err("PROC NPVAR H0= may be specified only once")
                     # H0= is a numeric constant for PROC NPVAR.  Keep the
@@ -1836,7 +1884,11 @@ class Parser:
                 else:
                     options[flag.lower()] = True
             else:
-                self.advance()
+                extra_tok = self.advance()
+                if name == "ftest" and extra_tok.value not in ("(", ")", ","):
+                    proc_option_extras.append(str(extra_tok.value))
+        if name == "ftest" and proc_option_extras:
+            options["_extra"] = proc_option_extras
         self.skip_to_semi()
 
         if name == "sql":
@@ -2031,6 +2083,30 @@ class Parser:
                         )
                     names.append((self.advance().value.lower(), False))
                 clauses.append(("var", names))
+                self.skip_to_semi()
+            elif name == "ftest" and ckw in ("var", "class"):
+                # FTEST's VAR/CLASS statements are intentionally strict: a
+                # stray ``$``/operator must not disappear through the generic
+                # clause parser and turn malformed source into a different
+                # analysis.  Keep valid names in the normal payload and carry
+                # any rejected tokens as an explicit unsupported clause.
+                self.advance()
+                names = []
+                invalid = []
+                while self.peek().type not in (TokType.SEMI, TokType.EOF) and not self.is_kw_any(
+                    {"run", "quit", "data", "proc"}
+                ):
+                    if self.peek().type == TokType.IDENT and not self.is_kw("descending"):
+                        names.append((self.advance().value.lower(), False))
+                    else:
+                        if self.is_kw("descending"):
+                            invalid.append("descending")
+                            self.advance()
+                        else:
+                            invalid.append(str(self.advance().value))
+                clauses.append((ckw, names))
+                if invalid:
+                    clauses.append(("unsupported", invalid))
                 self.skip_to_semi()
             elif ckw in ("var", "by", "class", "id", "freq", "with", "strata", "weight",
                          "modeleffects", "stderr"):

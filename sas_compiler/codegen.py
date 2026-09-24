@@ -1340,6 +1340,8 @@ class CodeGen:
             self._gen_proc_compare(proc)
         elif name == "ttest":
             self._gen_proc_ttest(proc)
+        elif name == "ftest":
+            self._gen_proc_ftest(proc)
         elif name == "anova":
             self._gen_proc_anova(proc)
         elif name == "standard":
@@ -2424,6 +2426,168 @@ class CodeGen:
             f"_r.proc_ttest_report(_df, {var_names!r}, {class_var!r}, "
             f"{paired_pairs!r}, h0={h0!r})"
         )
+
+    def _gen_proc_ftest(self, proc: A.ProcStep):
+        """Generate the focused variance-test subset of PROC FTEST.
+
+        Supported forms are a one-sample variance test for each VAR, or an
+        independent two-sample test with one CLASS variable and exactly two
+        observed levels.  H0= is a positive null variance/ratio and ALPHA=
+        controls confidence limits and the reject decision.  Other forms are
+        rejected explicitly instead of being silently ignored.
+        """
+        var_clauses = [p for k, p in proc.clauses if k == "var"]
+        class_clauses = [p for k, p in proc.clauses if k == "class"]
+        where_clauses = [p for k, p in proc.clauses if k == "where"]
+        output_clauses = [p for k, p in proc.clauses if k == "output"]
+        allowed_clauses = {"var", "class", "where", "output"}
+        for kind, _payload in proc.clauses:
+            if kind not in allowed_clauses:
+                raise CodegenError(
+                    f"PROC FTEST does not support the {kind.upper()} statement; "
+                    "supported statements are VAR, CLASS, WHERE, and OUTPUT OUT="
+                )
+        if len(var_clauses) != 1 or not var_clauses[0]:
+            raise CodegenError("PROC FTEST requires exactly one nonempty VAR statement")
+        var_names = [name for name, _ in var_clauses[0]]
+        if len(set(var_names)) != len(var_names):
+            raise CodegenError("PROC FTEST VAR statement contains a duplicate variable")
+        if len(where_clauses) > 1:
+            raise CodegenError("PROC FTEST supports only one WHERE statement")
+        if len(class_clauses) > 1:
+            raise CodegenError("PROC FTEST supports only one CLASS statement")
+        if class_clauses:
+            class_names = [name for name, _ in class_clauses[0]]
+            if len(class_names) != 1:
+                raise CodegenError(
+                    "PROC FTEST supports exactly one CLASS variable for the "
+                    "two-independent-sample test"
+                )
+            class_var = class_names[0]
+            if class_var in var_names:
+                raise CodegenError(
+                    "PROC FTEST CLASS variable must differ from the VAR response variable"
+                )
+        else:
+            class_var = None
+
+        allowed_options = {
+            "data", "h0", "alpha", "out", "obs", "firstobs", "_data_where",
+            "_data_options", "_extra",
+        }
+        for key in proc.options:
+            if key not in allowed_options:
+                if key == "_data_options":
+                    detail = " (unsupported DATA= option)"
+                elif key == "_extra":
+                    detail = " (unexpected PROC option token)"
+                else:
+                    detail = ""
+                raise CodegenError(
+                    f"PROC FTEST does not support option {key.upper()}{detail}; "
+                    "supported options are DATA=, H0=, ALPHA=, OUT=, OBS=, "
+                    "and FIRSTOBS="
+                )
+        if proc.options.get("_data_options"):
+            raise CodegenError(
+                "PROC FTEST supports only OBS=, FIRSTOBS=, and WHERE= options "
+                "inside DATA=; other DATA= options are not supported"
+            )
+        if proc.options.get("_extra"):
+            raise CodegenError(
+                "PROC FTEST received unsupported or malformed PROC option "
+                f"token(s): {proc.options['_extra']!r}"
+            )
+        if proc.options.get("data") is not None:
+            data_value = proc.options["data"]
+            if not isinstance(data_value, str) or not data_value.strip() or data_value.strip() == ";":
+                raise CodegenError("PROC FTEST DATA= must name a dataset")
+
+        def _finite_option(key: str, default: float) -> float:
+            raw = proc.options.get(key, default)
+            if isinstance(raw, bool):
+                raise CodegenError(f"PROC FTEST {key.upper()}= must be finite and numeric")
+            try:
+                value = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                raise CodegenError(
+                    f"PROC FTEST {key.upper()}= must be finite and numeric, got {raw!r}"
+                ) from None
+            if not math.isfinite(value):
+                raise CodegenError(f"PROC FTEST {key.upper()}= must be finite")
+            return value
+
+        h0 = _finite_option("h0", 1.0)
+        if h0 <= 0:
+            raise CodegenError("PROC FTEST H0= must be strictly positive")
+        alpha = _finite_option("alpha", 0.05)
+        if not 0.0 < alpha < 1.0:
+            raise CodegenError("PROC FTEST ALPHA= must be strictly between 0 and 1")
+
+        for key in ("obs", "firstobs"):
+            raw = proc.options.get(key)
+            if raw is None:
+                continue
+            if isinstance(raw, bool):
+                raise CodegenError(f"PROC FTEST {key.upper()}= must be a positive integer")
+            try:
+                numeric = float(raw)
+                if not numeric.is_integer() or numeric < 1:
+                    raise ValueError
+                proc.options[key] = str(int(numeric))
+            except (TypeError, ValueError, OverflowError):
+                raise CodegenError(
+                    f"PROC FTEST {key.upper()}= must be a positive integer"
+                ) from None
+
+        proc_out = proc.options.get("out")
+        if proc_out is not None and (
+            not isinstance(proc_out, str)
+            or not proc_out.strip()
+            or proc_out.strip() == ";"
+        ):
+            raise CodegenError("PROC FTEST OUT= must name a dataset")
+        if len(output_clauses) > 1:
+            raise CodegenError("PROC FTEST supports only one OUTPUT statement")
+        output_clause = output_clauses[0] if output_clauses else None
+        output_name = output_clause.get("out") if output_clause is not None else None
+        if output_clause is not None and (
+            output_clause.get("unsupported_tokens")
+            or output_clause.get("stats")
+            or not isinstance(output_name, str)
+            or not output_name.strip()
+            or output_name.strip() == ";"
+        ):
+            raise CodegenError(
+                "PROC FTEST OUTPUT supports only OUT=<dataset>; statistic "
+                "selection is not supported"
+            )
+        if output_clause is not None and proc_out is not None:
+            raise CodegenError(
+                "PROC FTEST accepts OUTPUT OUT= or the PROC-level OUT= alias, not both"
+            )
+
+        # Validate syntax before resolving DATA so a malformed step gets the
+        # useful FTEST diagnostic rather than a secondary dataset error.
+        dsname = self._resolve_ds(proc)
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        data_where = proc.options.get("_data_where")
+        if data_where is not None:
+            self.w(
+                "_df = _r.apply_ds_opts(_df, where=(lambda row: "
+                f"_r.truthy({self.gen_expr(data_where, varmap='row')})))"
+            )
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_ftest_result = _r.proc_ftest_report(_df, {var_names!r}, "
+            f"{class_var!r}, h0={h0!r}, alpha={alpha!r})"
+        )
+        if output_clause is not None:
+            self._store_out(
+                output_clause.get("out_raw"), output_clause["out"], "_ftest_result"
+            )
+        elif proc_out is not None:
+            self._store_out(proc_out, normalize_dsname(proc_out), "_ftest_result")
 
     def _gen_proc_multtest(self, proc: A.ProcStep):
         """Multiple-testing p-value adjustment (Bonferroni/Holm/FDR-BH via
