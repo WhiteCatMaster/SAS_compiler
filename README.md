@@ -40,7 +40,7 @@ sasc program.sas --run                 # compile and execute immediately
 sasc program.sas --run --log run.log   # also save a SAS-style LOG file
 sasc program.sas -o program.py         # write the generated Python
 sasc program.sas --emit-macro          # show macro-expanded SAS (debugging)
-sasc program.sas --check               # parse only; report errors, generate/run nothing
+sasc program.sas --check               # parse + validate code generation; report errors, run nothing
 sasc --version                         # print the installed version and exit
 ```
 
@@ -117,6 +117,16 @@ library (string,
 numeric, date, `LAG`, `DIF`, `IFN`/`IFC`, `COALESCE`,
 `TRANSLATE`, `VERIFY`, `PRXMATCH`, `COMPBL`, `REVERSE`, `QUOTE`,
 `DEQUOTE`, `FINDC`, `FINDW`, etc).
+
+**Fail-closed non-PROC validation:** unknown top-level statements such as
+`ATTACH` are compile-time errors, as are unknown options on DATA outputs and
+DATA-step `SET`/`MERGE`/`UPDATE`/`INFILE` statements.  Unknown `CALL`
+routines are rejected during code generation (rather than becoming a silent
+`pass`); `--check` runs that validation too and reports the source line and
+statement context.  The standalone `RUN`/`QUIT` terminators and the
+documented no-op `OPTIONS CMPLIB=` global remain accepted, and the
+unsupported ODS destinations/options listed below remain safely ignored as
+documented.
 
 **PROC steps:** `PRINT` (with an `Obs` column (or `ID` values) and
 `FORMAT`-aware display,

@@ -161,7 +161,11 @@ def _rewrite_stmt(s, arrname: str, idxvar: str):
     if isinstance(s, A.PutStmt):
         return A.PutStmt(args=[_rewrite_expr(a, arrname, idxvar) for a in s.args])
     if isinstance(s, A.CallStmt):
-        return A.CallStmt(name=s.name, args=[_rewrite_expr(a, arrname, idxvar) for a in s.args])
+        return A.CallStmt(
+            name=s.name,
+            args=[_rewrite_expr(a, arrname, idxvar) for a in s.args],
+            pos=getattr(s, "pos", None),
+        )
     if isinstance(s, A.Output):
         return s
     return s
@@ -192,6 +196,7 @@ class CodeGen:
         self.fcmp_array_param_positions: dict = {}  # fname -> set of 0-based ARRAY-param arg positions
         self.fcmp_array_params: set = set()  # names of array params of the FCMP function body currently being generated
         self.fcmp_outargs: dict = {}  # fname -> list of OUTARGS parameter names (in order), for routines that have any
+        self.source: str | None = None  # macro-expanded source for diagnostics
 
     def w(self, line: str):
         self.lines.append(("    " * self.indent) + line)
@@ -241,7 +246,27 @@ class CodeGen:
             raise CodegenError(f"PROC FCMP array parameter {name!r} only supports 1-D indexing (arr[*])")
         return self.gen_expr(idxs[0], varmap)
 
+    def _register_fcmp_names(self, prog: A.Program) -> None:
+        """Register FCMP names before generating any step.
+
+        A DATA step (or an earlier FCMP function) may call a routine defined
+        later in the source.  The old lazy registration happened while
+        emitting each FCMP function, which made a CALL statement appear to
+        be an unknown no-op.  Pre-registering names keeps forward calls
+        working while allowing all other CALL routines to fail closed.
+        """
+        for step in prog.steps:
+            if not isinstance(step, A.ProcStep) or step.name.lower() != "fcmp":
+                continue
+            for clause in step.clauses:
+                if clause and clause[0] == "function":
+                    fname = clause[1]
+                    if fname:
+                        self.fcmp_functions.add(fname)
+
     def generate(self, prog: A.Program, nested: bool = False) -> str:
+        self.source = getattr(prog, "source", None)
+        self._register_fcmp_names(prog)
         self.w("import sas_compiler.runtime as _r")
         self.w("import pandas as pd")
         self.w("import duckdb")
@@ -821,6 +846,22 @@ class CodeGen:
         self.w(f"print({', '.join(parts)})" if parts else "print()")
         self.indent -= 1
 
+    def _source_error(self, message: str, pos: int | None = None) -> CodegenError:
+        """Build a CodegenError with the same location shape as ParseError."""
+        if pos is None or not isinstance(self.source, str):
+            return CodegenError(message)
+        pos = max(0, min(int(pos), len(self.source)))
+        line = self.source.count("\n", 0, pos) + 1
+        line_start = self.source.rfind("\n", 0, pos) + 1
+        line_end = self.source.find("\n", pos)
+        if line_end < 0:
+            line_end = len(self.source)
+        snippet = self.source[line_start:line_end].strip()
+        col = pos - line_start + 1
+        return CodegenError(
+            f"line {line}, col {col}: {message}\n    {snippet}"
+        )
+
     def _gen_call_stmt(self, s: A.CallStmt):
         name = s.name.lower()
         if name == "__sum__":
@@ -894,7 +935,11 @@ class CodeGen:
             for i, call_site_name in enumerate(call_site_names, start=1):
                 self.w(f"pdv[{call_site_name!r}] = _ret_tuple[{i}]")
             return
-        self.w(f"pass  # unsupported: call {name}(...)")
+        raise self._source_error(
+            f"unsupported CALL routine {name.upper()}; "
+            f"CALL {name.upper()}(...) is not supported",
+            getattr(s, "pos", None),
+        )
 
     # ---------------- DATA step ----------------
     def gen_title_step(self, stmt: A.TitleStmt) -> str:
