@@ -24,7 +24,7 @@ def test_cli_run_writes_sas_style_log_file(tmp_path, capsys):
 
     assert "1: DATA WORK.PEOPLE;" in listing
     assert "NOTE: 2 observations saved in WORK.PEOPLE." in listing
-    assert "2: PROC PRINT DATA=people;" in listing
+    assert "2: PROC PRINT DATA=WORK.PEOPLE;" in listing
     assert "1: DATA WORK.PEOPLE;" in log_text
     assert "NOTE: 2 observations saved in WORK.PEOPLE." in log_text
     # The log contains diagnostics, not the procedure's table body.
