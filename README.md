@@ -414,7 +414,27 @@ original columns. Without `OUTPUT`, LIFEREG is print-only. This is deliberately
 not the full SAS survival grammar: categorical effects, weights/strata/BY,
 alternative distributions, model controls such as `NOINT`/`NOSCALE`, and the
 other PROC/MODEL statements and options are rejected with explicit compile
-errors), `GEE`
+errors), `CATMOD` (a focused multinomial-logit model for a numeric or character
+response. `MODEL response = x1 x2 ...;` uses plain numeric main-effect
+predictors and is fit with `statsmodels.discrete.discrete_model.MNLogit`.
+A bare `CLASS predictor;` treatment-codes that predictor using the first sorted
+observed level as reference; the documented
+`CLASS predictor / REF=level;` form (or a positional `REF=(level1 level2)`
+list for multiple CLASS variables) selects and validates explicit references.
+Missing response, predictor, and CLASS values are dropped jointly *before*
+categorical string conversion, so missing values never become a literal `nan`
+level; non-finite numeric values, fewer than two response levels, insufficient
+observations, rank-deficient designs, invalid references, and failed fits are
+reported as errors. The report includes the response profile/reference,
+complete-case counts, coding details, convergence, likelihood/AIC/BIC, and
+parameter estimates. `OUTPUT OUT=ds P=base`, `PREDICTED=base`, or
+`PROB=base` writes only complete-case rows in original order, followed by
+`<base>_<response-level>` probability columns in response-level order (all
+original columns are retained); with no `OUTPUT` statement CATMOD is print-only.
+`WEIGHT`, `DIRECT`, `RESPONSE`, `POPULATION`, repeated-measures/contrast/
+estimate statements, unsupported MODEL syntax/options/statements, unsupported
+CLASS coding, and unsupported PROC/OUTPUT options are rejected explicitly.
+See `examples/proc_catmod.sas`), `GEE`
 (repeated-measures generalized estimating equations via statsmodels `GEE` —
 the focused core requires both a plain numeric `MODEL response = x1 x2 ...;`
 and an explicit cluster identity in standard SAS form:
@@ -1526,7 +1546,7 @@ like `SGPLOT`, not a data table) — `ANOM` is chart-/print-only, like
 `TTEST`/`ANOVA`/`CLUSTER`).
 `MODEL y = x1 x2
 ...;` is the shared syntax for `REG`, `LOGISTIC`, `GLM`, `ANOVA`,
-`GENMOD`, `GEE`, `ROBUSTREG`, `QUANTREG`, `COUNTREG`, `TOBIT`, `LIFEREG`, `MIXED`, `PLS`,
+`GENMOD`, `GEE`, `ROBUSTREG`, `QUANTREG`, `COUNTREG`, `TOBIT`, `LIFEREG`, `CATMOD`, `MIXED`, `PLS`,
 `GLMSELECT`, `GAM`, `RSREG`, `HPSPLIT`, `HPNEURAL`, and `LOESS` (scoped to a
 single predictor for `LOESS` only; `NLIN`
 uses its own `MODEL y = <expr>;` shape, described above, not this shared
@@ -1771,7 +1791,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   time).
 - PROC steps beyond `PRINT`/`CONTENTS`/`CATALOG`/`SORT`/`MEANS`/`SUMMARY`/`FREQ`/`APPEND`/
   `FORMAT`/`TRANSPOSE`/`IMPORT`/`EXPORT`/`DATASETS`/`UNIVARIATE`/`RANK`/`SCORE`/
-  `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`TOBIT`/`LIFEREG`/`GEE`/`SURVEYLOGISTIC`/`GLM`/`GAM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/`FTEST`/
+  `CORR`/`REG`/`LOGISTIC`/`PROBIT`/`TOBIT`/`LIFEREG`/`CATMOD`/`GEE`/`SURVEYLOGISTIC`/`GLM`/`GAM`/`GENMOD`/`ROBUSTREG`/`FASTCLUS`/`PRINCOMP`/`FACTOR`/`CLUSTER`/`DISTANCE`/`TTEST`/`FTEST`/
   `ANOVA`/`NPAR1WAY`/`NPVAR`/`STANDARD`/`REPORT`/`TABULATE`/`COMPARE`/`FCMP`/
   `SQL`/`SURVEYSELECT`/`SURVEYFREQ`/`SURVEYREG`/`ARIMA`/`LIFETEST`/`PHREG`/
   `DISCRIM`/`STEPDISC`/`MIXED`/`TIMESERIES`/`SPECTRA`/`EXPAND`/`ESM`/`PLS`/`NLIN`/`CANCORR`/
