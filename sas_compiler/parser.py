@@ -1952,11 +1952,11 @@ class Parser:
                         options[key] = self.advance().value
                     else:
                         options[key] = ""
-                elif name == "ftest" and key == "data":
-                    # Parse the simple DATA= observation options explicitly so
-                    # their contents cannot masquerade as PROC options.  The
-                    # code generator applies WHERE/OBS/FIRSTOBS and rejects
-                    # any other data option outside this documented subset.
+                elif name in {"ftest", "gam", "tobit"} and key == "data":
+                    # Parse DATA= observation options explicitly for the
+                    # focused statistical PROCs so their contents cannot
+                    # masquerade as PROC options.  Code generation applies
+                    # WHERE/OBS/FIRSTOBS and rejects other dataset options.
                     raw = self._read_dotted_name()
                     options[key] = raw
                     if self.peek().type == TokType.LPAREN:
@@ -2333,15 +2333,15 @@ class Parser:
                     if self.peek().type == TokType.COMMA:
                         self.advance()
                         continue
+                    if self.is_kw("descending"):
+                        raise self._err(
+                            "PROC TOBIT VAR does not support the DESCENDING option"
+                        )
                     if self.peek().type != TokType.IDENT:
                         raise self._err(
                             "PROC TOBIT VAR accepts numeric variable names only"
                         )
-                    desc = False
-                    if self.is_kw("descending"):
-                        self.advance()
-                        desc = True
-                    names.append((self.advance().value.lower(), desc))
+                    names.append((self.advance().value.lower(), False))
                 clauses.append(("var", names))
                 if self.peek().type == TokType.SEMI:
                     self.advance()

@@ -197,6 +197,39 @@ run;
     assert default["P_y"].notna().all()
 
 
+def test_gam_accepts_prediction_and_residual_aliases_together():
+    x, y = _nonlinear_data(40)
+    scored = run_sas(_base_source(x, y) + """
+proc gam data=src;
+  model y = x;
+  output out=scored p=fit predicted=prediction r=resid residual=error;
+run;
+""")["scored"]
+    assert list(scored.columns) == [
+        "x", "y", "fit", "prediction", "resid", "error"
+    ]
+    assert scored["fit"].equals(scored["prediction"])
+    assert scored["resid"].equals(scored["error"])
+
+
+def test_gam_data_options_filter_before_observation_window():
+    rows = "\n".join(f"{i} {i + 1}" for i in range(1, 11))
+    source = f"""
+data src;
+  input x y;
+  datalines;
+{rows}
+;
+run;
+proc gam data=src(where=(x >= 2) firstobs=2 obs=5);
+  model y = x;
+  output out=scored;
+run;
+"""
+    scored = run_sas(source)["scored"]
+    assert scored["x"].tolist() == [3.0, 4.0, 5.0, 6.0, 7.0]
+
+
 # ---------------- missing and invalid data ----------------
 def test_gam_drops_missing_rows_and_preserves_remaining_order():
     x = np.arange(1.0, 13.0)

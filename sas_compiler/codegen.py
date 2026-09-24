@@ -2619,11 +2619,10 @@ class CodeGen:
         result: dict[str, list[str]] = {}
         for statkw in bare_stats:
             canonical = aliases[statkw]
-            if canonical in result:
-                raise CodegenError(
-                    f"PROC GAM: OUTPUT specifies {statkw.upper()}= more than once"
-                )
-            result[canonical] = ["P_y" if canonical == "p" else "R_y"]
+            name = "P_y" if canonical == "p" else "R_y"
+            result.setdefault(canonical, [])
+            if name not in result[canonical]:
+                result[canonical].append(name)
         for statkw, var, names in output_clause.get("stats", []):
             key = str(statkw).lower()
             if key not in aliases:
@@ -2649,11 +2648,12 @@ class CodeGen:
                     f"PROC GAM: OUTPUT {statkw.upper()}= accepts one column name; "
                     "this response-only model emits one statistic"
                 )
-            if canonical in result:
+            result.setdefault(canonical, [])
+            if name in result[canonical]:
                 raise CodegenError(
-                    f"PROC GAM: OUTPUT specifies {statkw.upper()}= more than once"
+                    f"PROC GAM: OUTPUT column {name.upper()}= is specified more than once"
                 )
-            result[canonical] = [name]
+            result[canonical].append(name)
         if not result:
             # SAS creates fitted values when OUTPUT OUT= has no statistic
             # keyword.  Keep that useful behavior explicit and deterministic.
@@ -2756,13 +2756,19 @@ class CodeGen:
             spline_degrees.append(degree)
 
         allowed_proc_options = {
-            "data", "df", "degree", "spline", "obs", "firstobs"
+            "data", "df", "degree", "spline", "obs", "firstobs",
+            "_data_where", "_data_options",
         }
         unknown_proc = sorted(set(proc.options) - allowed_proc_options)
         if unknown_proc:
             raise CodegenError(
                 "PROC GAM: unsupported PROC option(s): "
                 + ", ".join(name.upper() for name in unknown_proc)
+            )
+        if proc.options.get("_data_options"):
+            raise CodegenError(
+                "PROC GAM: DATA= options support only WHERE=, OBS=, and "
+                "FIRSTOBS=; other dataset options are not supported"
             )
 
         output_clause = self._clause(proc, "output")
@@ -2778,6 +2784,12 @@ class CodeGen:
 
         dsname = self._resolve_ds(proc)
         self.w(f"_df = {self._proc_src(proc, dsname)}")
+        data_where = proc.options.get("_data_where")
+        if data_where is not None:
+            self.w(
+                "_df = _r.apply_ds_opts(_df, where=(lambda row: "
+                f"_r.truthy({self.gen_expr(data_where, varmap='row')})))"
+            )
         self._gen_proc_filters(proc)
         self.w(
             f"_scored = _r.proc_gam_fit(_df, {y!r}, {xs!r}, "
@@ -3884,7 +3896,6 @@ class CodeGen:
         likelihood fit; this method only validates the SAS-facing surface
         and emits the call.
         """
-        dsname = self._resolve_ds(proc)
         allowed_clauses = {
             "model", "output", "censor", "censored", "endogenous",
             "outcome", "var", "where",
@@ -3903,12 +3914,17 @@ class CodeGen:
         for key, value in proc.options.items():
             if key in {
                 "data", "out", "obs", "firstobs", "lower", "upper",
-                "converge", "maxiter",
+                "converge", "maxiter", "_data_where", "_data_options",
             }:
                 continue
             raise CodegenError(
                 f"PROC TOBIT: unsupported PROC option {key.upper()}"
                 + (f"={value!r}" if value is not True else "")
+            )
+        if proc.options.get("_data_options"):
+            raise CodegenError(
+                "PROC TOBIT: DATA= options support only WHERE=, OBS=, and "
+                "FIRSTOBS=; other dataset options are not supported"
             )
 
         model_raw = self._clause(proc, "model")
@@ -4071,6 +4087,8 @@ class CodeGen:
                 out = output_clause["out"]
                 out_raw = output_clause.get("out_raw")
                 out_stats_lit = repr(out_stats)
+            elif not isinstance(proc.options.get("out"), str):
+                raise CodegenError("PROC TOBIT: OUTPUT requires OUT=<dataset>")
         if out is None and isinstance(proc.options.get("out"), str):
             out_raw = proc.options["out"]
             out = normalize_dsname(out_raw)
@@ -4081,7 +4099,17 @@ class CodeGen:
             # from no OUTPUT statement by passing an empty dictionary.
             out_stats_lit = "{}"
 
+        # Resolve DATA= only after syntax validation, so malformed TOBIT
+        # statements get their specific diagnostic rather than a secondary
+        # "no prior dataset" error.
+        dsname = self._resolve_ds(proc)
         self.w(f"_df = {self._proc_src(proc, dsname)}")
+        data_where = proc.options.get("_data_where")
+        if data_where is not None:
+            self.w(
+                "_df = _r.apply_ds_opts(_df, where=(lambda row: "
+                f"_r.truthy({self.gen_expr(data_where, varmap='row')})))"
+            )
         self._gen_proc_filters(proc)
         self.w(
             f"_scored = _r.proc_tobit_fit(_df, {y!r}, {xs!r}, "

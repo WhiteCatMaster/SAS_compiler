@@ -181,6 +181,25 @@ run;
     assert np.allclose(result["resid"], result["y"] - result["fit"])
 
 
+def test_data_options_filter_before_observation_window():
+    rows = "\n".join(f"{i} {i + 1}" for i in range(10))
+    source = f"""
+data src;
+  input x y;
+  datalines;
+{rows}
+;
+run;
+proc tobit data=src(where=(x >= 2) firstobs=2 obs=5);
+  model y = x;
+  output out=scored predicted=fit;
+run;
+"""
+    result = run_sas(source)["scored"]
+    assert result["x"].tolist() == [3.0, 4.0, 5.0, 6.0, 7.0]
+    assert result["fit"].notna().all()
+
+
 def test_insufficient_and_degenerate_data_fail_clearly():
     too_small = source_with_rows([1, 2, 3], [2, 3, 4]) + """
 proc tobit data=src;
@@ -219,6 +238,14 @@ def test_unsupported_class_link_distribution_and_model_constructs_are_rejected()
         source = base + f"proc tobit data=src;\n  {statement}\nrun;\n"
         with pytest.raises(CodegenError, match=pattern):
             compile_only(source)
+
+    # Syntax diagnostics take precedence over the secondary "no DATA="
+    # failure, just as they do for the other focused statistical PROCs.
+    with pytest.raises(CodegenError, match="CLASS"):
+        compile_only("proc tobit; class region; run;")
+
+    with pytest.raises(CodegenError, match="OUT="):
+        compile_only(base + "proc tobit data=src; model y = x; output p=fit; run;")
 
     # A character DATA-step variable is rejected at runtime rather than being
     # coerced to missing and silently dropped.
