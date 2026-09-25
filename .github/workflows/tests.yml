@@ -28,6 +28,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - name: Install
         run: pip install -e ".[dev]"
       - name: Run tests
@@ -43,7 +45,20 @@ jobs:
           exit $code
       - name: Compile and run all examples
         run: |
+          set -e
+          failed=0
           for f in examples/*.sas; do
             echo "=== $f ==="
-            python -m sas_compiler.cli "$f" --run
+            if ! python -m sas_compiler.cli "$f" --run; then
+              echo "::error::example failed: $f"
+              failed=1
+            fi
           done
+          # libname_db.sas intentionally writes to examples/data/class.db;
+          # restore the fixture so the workspace stays clean after the run.
+          git checkout -- examples/data/class.db 2>/dev/null || true
+          # Also restore any generated listing/png/json/csv artifacts that
+          # examples intentionally write, so subsequent runs stay idempotent.
+          git checkout -- examples/data/printto_listing.lst examples/data/people.json examples/data/http_copy.csv 2>/dev/null || true
+          git clean -f examples/data/*.png 2>/dev/null || true
+          exit $failed

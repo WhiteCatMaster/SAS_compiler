@@ -2,7 +2,23 @@
 name = "sas-compiler"
 version = "0.1.0"
 description = "A SAS-to-Python compiler (macro processor, DATA step / PROC parser, pandas/duckdb codegen)"
+readme = "README.md"
 requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "sas-compiler contributors" }]
+keywords = ["sas", "compiler", "pandas", "duckdb", "macro"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Compilers",
+    "Topic :: Scientific/Engineering",
+]
 dependencies = [
     "pandas>=2.0",
     "duckdb>=0.9",
@@ -17,6 +33,11 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=7.0"]
 
+[project.urls]
+Homepage = "https://github.com/sas-compiler/sas-compiler"
+Repository = "https://github.com/sas-compiler/sas-compiler"
+Issues = "https://github.com/sas-compiler/sas-compiler/issues"
+
 [project.scripts]
 sasc = "sas_compiler.cli:main"
 
@@ -26,3 +47,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["sas_compiler"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

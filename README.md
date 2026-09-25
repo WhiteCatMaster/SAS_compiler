@@ -57,6 +57,46 @@ See `examples/*.sas` for programs covering macros, arrays, DO loops,
 BY-group processing, MERGE, dataset options, PROC SQL, and the focused
 metadata report in `examples/proc_var.sas`.
 
+## Recent fixes
+
+A few small but load-bearing fixes are worth calling out for contributors:
+
+* **PROC PRINT case-insensitivity** (`sas_compiler/codegen.py`):
+  SAS variable names are case-insensitive; `proc print var=MyVar` must match
+  a dataset column `MYVAR` or `myvar`. The codegen now builds a
+  `lower() -> actual-name` map for `VAR` and `BY` filtering instead of
+  exact-match `c in _df.columns`, so `VAR`, `BY`, and `ID` columns are
+  resolved case-insensitively and the generated `*_miss` warnings use the
+  same normalized lookup.
+
+* **CLI error handling** (`sas_compiler/cli.py`): `sasc missing.sas --run`
+  and unreadable inputs now fail gracefully. File reads use
+  `open(..., encoding="utf-8", errors="strict")` wrapped in `OSError`
+  handling that prints `"<input>: error: cannot read file: ..."` to stderr
+  and returns exit 1, instead of raising an unhandled traceback. Macro,
+  parse, and codegen errors continue to be reported as
+  `"<input>: error: ..."` via the shared `MacroError`/`ParseError`/
+  `CodegenError` path.
+
+* **Backward `FIND`/`FINDW` returned a positive position**
+  (`sas_compiler/runtime.py`): in SAS a negative `start` argument means
+  "search right-to-left", which the function signals by returning a
+  *negative* position. `FINDC` implemented that correctly, but `FIND` and
+  both `FINDW` search paths returned the positive 1-based position, so
+  `find("abc abc", "abc", "", -4)` reported `1` where SAS reports `-1` —
+  which defeats the standard `abs(find(...))`-free sign test callers use to
+  tell the two directions apart. All three paths now return a negative
+  position for a backward search (and still `0` for no match), matching
+  `FINDC` and SAS.
+
+Verify all three locally:
+
+```
+.venv/bin/python -m sas_compiler.cli examples/basics.sas --run
+.venv/bin/python -m sas_compiler.cli no_such_file.sas --run; echo $?
+.venv/bin/python -m pytest tests/test_string_count_find.py -q
+```
+
 ## What's supported
 
 **Macro language:** `%LET`, `%MACRO`/`%MEND` (positional and keyword
@@ -67,16 +107,53 @@ inside `%IF`/`%THEN`/`%ELSE` branches), `&var`/`&&var` resolution
 `%EVAL`/`%SYSEVALF` (`%EVAL`/`%IF` use SAS's integer, truncating-division
 arithmetic; `%SYSEVALF` uses real division), `%STR`/`%NRSTR`, and the
 text functions `%UPCASE`/`%QUPCASE`/`%LOWCASE`/`%SUBSTR`/`%QSUBSTR`/
-`%SCAN`/`%QSCAN`/`%INDEX`/`%LENGTH`/`%TRIM`/`%CMPRES` (the `Q`-prefixed
+`%SCAN`/`%QSCAN`/`%INDEX`/`%LENGTH`/`%TRIM`/`%LEFT`/`%QLEFT`/`%RIGHT`/
+`%QRIGHT`/`%CMPRES`/`%QCMPRES`/`%COMPBL` (the `Q`-prefixed
 forms behave the same as their plain counterparts here, since this
 implementation never re-scans a function's result for further macro
 triggers — there's nothing extra for the "quoted" variant to suppress),
+plus the string-building and symbol functions `%VERIFY(string, set)`
+(0 when every character of `string` is in `set`, otherwise the 1-based
+position of the first character that is not; case-sensitive, and the
+argument is a literal value rather than a symbol reference, matching SAS),
+`%TRANWRD(source, from, to)` (literal, case-sensitive replacement of every
+occurrence of `from` with `to`; an empty `from` returns `source` unchanged),
+`%REPEAT(string, n)` (a non-numeric `n` evaluates to 0 repeats, and `n` is
+clamped to 0..10000 so a runaway value cannot exhaust memory),
+`%SYMEXIST`/`%SYMGLOBL`/`%SYMLOCAL` (1/0 for defined-in-any-scope /
+defined-globally / defined-in-a-non-global-scope), `%SYMGET(name)`
+(the symbol's value, or an empty string when undefined), and `%SYMDEL`
+(deletes the symbol in the global scope and in the current local scope),
 and `%INCLUDE "file.sas"` to splice in another source file. `%SYSFUNC`
-supports `TODAY`, `TRIM`, `UPCASE`, `LOWCASE`, `COMPRESS`, `MDY`,
-`YEAR`/`MONTH`/`DAY`, `INTCK`/`INTNX` (day/week/month/year units), and a
-legacy macro-only numeric helper for `PUTN`/`INPUTN` (the macro path's
-`COMMAw.d`/`DOLLARw.d`/`PERCENTw.d`/`Zw.d` subset); those names are not
-DATA-step expression functions and do not provide a format/informat registry.
+supports `TODAY`/`DATE`/`TIME`/`DATETIME` (each accepting a trailing outer
+format argument, e.g. `%SYSFUNC(TODAY(), DATE9.)`), `TRIM`/`BTRIM`/`STRIP`/
+`LEFT`/`RIGHT`/`UPCASE`/`LOWCASE`/`DEQUOTE`/`QUOTE`, `LENGTH`/`LEN`,
+`SUBSTR`/`SUBSTRN`, `SCAN`/`QSCAN`, `INDEX`/`FIND`, `TRANWRD`, the
+concatenation family `CAT`/`CATS`/`CATT`/`CATX` (`CATX` skips empty
+arguments), `COMPRESS` (with an optional character list to remove),
+`MATCH`-free text helpers `VERIFY`, `COUNT`/`COUNTC`, and `REPEAT`;
+the numeric helpers `ABS`, `CEIL`, `FLOOR`, `INT`, `SQRT`, `ROUND`
+(including SAS's round-to-a-unit form `ROUND(value, unit)`), `MOD` (SAS
+remainder semantics, so `MOD(-10,3)` is `-1`), `SIGN`, `LOG`/`LOG10`/`EXP`,
+`MIN`/`MAX`/`SUM`/`MEAN`; the date helpers `MDY`, `YEAR`/`MONTH`/`DAY`,
+`INTCK`/`INTNX` (day/week/month/year units); the symbol helpers `SYMGET`/
+`SYMEXIST`/`SYMGLBL`/`SYMLOCAL`; and a legacy macro-only numeric helper
+for `PUTN`/`PUTC`/`INPUTN`/`INPUTC`/`INPUT` (the macro path's
+`COMMAw.d`/`DOLLARw.d`/`PERCENTw.d`/`Zw.d` subset). The macro-path
+`PUTN`/`INPUTN` names are not DATA-step expression functions and do not
+provide a format/informat registry. An unrecognized `%SYSFUNC(...)` name
+is passed through as literal text rather than raising — this long-standing
+best-effort behavior differs from the fail-closed policy used for
+unsupported top-level statements, and is preserved for compatibility.
+
+`%INCLUDE` resolves a macro variable in the filename
+(`%include "&prefix;_setup.sas";`), ignores trailing options up to the
+terminating `;` (e.g. `%include "file.sas" / source2;` — the `source2`
+option is accepted and ignored), and fails closed with a source
+line/column for a missing terminating `;`, a missing filename, an
+unreadable file, a circular include (the error names the full
+`a.sas -> b.sas -> a.sas` chain), or an include nested deeper than 20
+levels.
 
 **DATA step:** `SET`/`MERGE` (with `BY`, including multi-level
 `first.`/`last.` group processing), dataset options (`DROP=`, `KEEP=`,
@@ -162,6 +239,58 @@ code:
   character case remain significant. The unsupported SAS colon range/prefix
   forms (for example `1:5`) and nested `IN` predicates are rejected during
   parsing rather than silently truncated.
+- `expr BETWEEN low AND high` (and the `NOT BETWEEN` / `NOT expr BETWEEN`
+  spellings) is an inclusive range test that reuses the same `ge`/`le`
+  comparison helpers as the `>=`/`<=` operators, so SAS's missing-value
+  ordering applies and a missing `expr`/bound is never treated as in range.
+  The `AND` keyword is required; omitting it is a parse error rather than a
+  silently truncated expression. Because it is a first-class expression node
+  (not a macro-level rewrite), it composes with the rest of the expression
+  grammar and is preserved by `DO OVER` array-subscript rewriting.
+  See `examples/between_colon.sas`.
+- The colon/truncated-comparison operators `=:`, `^=:`/`~=:`, `<:`, `>:`,
+  `<=:`, and `>=:` — plus their keyword spellings `EQ:`, `NE:`, `LT:`, `GT:`,
+  `LE:`, `GE:` — compare only up to the length of the shorter operand, which
+  is what makes a prefix test like `name =: "Al"` true for `"Alice"`. For
+  numeric operands the modifier has no effect and falls back to an ordinary
+  comparison. The modifier applies to comparison operators only: `CONTAINS`
+  and the `?`/`LIKE` operators reject a trailing `:` with an explicit parse
+  error instead of approximating a truncated substring test, since none of
+  the real SAS `CONTAINS:`/`LIKE:` rewrites are implemented here.
+
+### FIND / COUNT function family
+
+The search functions support the common SAS optional `modifiers` and
+`start` arguments:
+
+- `FIND(string, substring [, modifiers [, start]])` and
+  `FINDC(string, chars [, modifiers [, start]])` return the 1-based
+  position of the match, or `0` when absent. `FINDC` matches any single
+  character of `chars`; `FIND` matches the whole `substring`. Both accept
+  the 3-argument numeric shorthand `FIND(string, substring, start)`, where
+  a numeric third argument is read as a start position rather than as
+  modifiers. A negative `start` searches right-to-left and returns a
+  negative position, and `start = 0` means "search the whole string".
+- `FINDW(string, word [, chars [, modifiers [, start]]])` returns the
+  1-based position of a delimiter-bounded word, or `0`. Every character in
+  `chars` is a separator; when `chars` is omitted the SAS default delimiter
+  set is used.
+- `COUNT(string, substring [, modifiers])` counts non-overlapping
+  occurrences of `substring`, `COUNTC(string, chars [, modifiers])` counts
+  characters that appear in `chars`, and `COUNTW(string [, chars [,
+  modifiers]])` counts words. As in SAS, the `COUNTW` second argument is
+  read as `chars` and not as `modifiers`, so callers wanting `COUNTW`
+  modifiers must pass `chars` explicitly (use `""` for the default set).
+- The supported modifiers are `I` (case-insensitive) and `T` (trim blanks
+  from both arguments), and `COUNTC` additionally accepts `V` to count the
+  complement — the characters *not* in `chars` — combinable as `VI`.
+  `COUNTW` additionally accepts `T`. Numeric-missing string/char
+  arguments are treated as blank (yielding `0`); a missing `modifiers` or
+  `start` propagates as numeric missing, matching the `LPAD`/`STRTOK`
+  convention elsewhere in this runtime.
+- Calls with the wrong number of arguments (for example `COUNT(s)`, or a
+  5-argument `FINDW`) are rejected during code generation rather than
+  silently dropping the extra values.
 
 `INPUTN()` and `PUTN()` are intentionally **not** supported as DATA-step
 expression functions in this focused change. They require a persistent
@@ -240,9 +369,21 @@ file, `CT=` the content type, `TIMEOUT=` seconds; `file:` URLs read
 locally and failures raise naming the status/reason), `DATASETS` (`DELETE`, `CHANGE` —
 including `libref.table` file/table renames and drops),
 `UNIVARIATE` (moments, mode, quantiles, extreme observations, a Tests for
-Normality section with Shapiro-Wilk and Kolmogorov-Smirnov statistics/
-p-values — Cramer-von Mises and Anderson-Darling are not implemented,
-plus an optional `OUTPUT OUT=` moments dataset), `EXPAND` (numeric time-series
+Normality section with Shapiro-Wilk, Kolmogorov-Smirnov, Cramer-von Mises
+(`W-Sq`/`Pr > W-Sq` via `scipy.stats.cramervonmises`) and Anderson-Darling
+(`A-Sq`/`Pr > A-Sq`, preferring statsmodels' `normal_ad` for the p-value and
+falling back to `scipy.stats.anderson`'s critical-value table) statistics/
+p-values; a variable with `N < 2` or zero variance reports
+`not computed` for those statistics rather than dividing by zero — plus an
+optional `OUTPUT OUT=` moments dataset and an optional `HISTOGRAM var
+[/ NORMAL];` statement that renders a matplotlib density histogram to a
+PNG (`univariate_N.png` by default, one file per statement, matching the
+`SGPLOT` convention), where `NORMAL` overlays a Normal density curve fitted
+from the same sample mean/`ddof=1` standard deviation. `NORMAL` is the only
+supported distribution overlay — real SAS UNIVARIATE's other HISTOGRAM
+distributions (WEIBULL, LOGNORMAL, ...) raise a clear compile error rather
+than being approximated — and a `HISTOGRAM` with no variable is rejected),
+`EXPAND` (numeric time-series
 interpolation/expansion — explicit `DATA=`/`OUT=`, required numeric `ID`,
 optional `BY` groups, `VAR`/`CONVERT` series, `METHOD=LINEAR|JOIN|SPLINE|STEP|NONE`,
 numeric `DELTA=`, and bounded `EXTRAPOLATE`/`LIMIT=`), `VARMAX`

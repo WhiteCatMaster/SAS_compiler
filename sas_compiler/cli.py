@@ -1,5 +1,14 @@
+"""Command-line entry point for the SAS compiler (`sasc`).
+
+Wraps :func:`sas_compiler.compile_source` with argument parsing, LOG handling,
+and user-friendly error reporting. See README.md "Usage" for CLI examples.
+"""
+
+from __future__ import annotations
+
 import argparse
 import sys
+from collections.abc import Sequence
 
 from . import __version__, compile_source
 from .macro import MacroProcessor, MacroError
@@ -8,7 +17,16 @@ from .codegen import generate, CodegenError
 from . import runtime as _runtime
 
 
-def main(argv=None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the ``sasc`` CLI.
+
+    Args:
+        argv: Argument vector to parse (defaults to ``sys.argv`` when ``None``).
+
+    Returns:
+        Process exit code (``0`` on success, ``1`` on compile/runtime error,
+        ``2`` on argument parsing error via :meth:`argparse.ArgumentParser.error`).
+    """
     ap = argparse.ArgumentParser(prog="sasc", description="Compile SAS source to Python (pandas/duckdb)")
     ap.add_argument("input", nargs="?", help="SAS source file")
     ap.add_argument("-o", "--output", help="write generated Python to this file")
@@ -37,8 +55,12 @@ def main(argv=None) -> int:
     if args.input is None:
         ap.error("the following arguments are required: input")
 
-    with open(args.input) as f:
-        source = f.read()
+    try:
+        with open(args.input, encoding="utf-8", errors="strict") as f:
+            source = f.read()
+    except OSError as e:
+        print(f"{args.input}: error: cannot read file: {e}", file=sys.stderr)
+        return 1
 
     log_started = False
     try:
