@@ -1815,12 +1815,22 @@ class Parser:
         j = self.source.find(";", kw_pos)
         body_start = j + 1
         m = re.search(r"\n[ \t]*;", self.source[body_start:])
-        end = body_start + m.start() if m else len(self.source)
-        raw = self.source[body_start:end]
-        lines = [ln for ln in raw.split("\n") if ln.strip() != ""]
+        if m is None:
+            # SAS requires the DATALINES block to be terminated by a line
+            # containing only ';'.  Without one there is no way to tell data
+            # from the steps that follow, and guessing used to swallow the
+            # rest of the program as data records -- silently dropping every
+            # later step.  Fail with the source position instead.
+            raise self._err(
+                "unterminated DATALINES block: expected a line containing only ';' "
+                "after the data records",
+                kw_pos,
+            )
+        end = body_start + m.start()
+        terminator_end = body_start + m.end()
+        lines = [ln for ln in self.source[body_start:end].split("\n") if ln.strip() != ""]
         # resync token cursor past the consumed raw region and the terminator ';'
-        target_pos = (body_start + m.end()) if m else len(self.source)
-        while self.peek().pos < target_pos and self.peek().type != TokType.EOF:
+        while self.peek().pos < terminator_end and self.peek().type != TokType.EOF:
             self.advance()
         return A.DatalinesStmt(lines=lines)
 

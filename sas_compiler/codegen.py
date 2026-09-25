@@ -664,6 +664,34 @@ class CodeGen:
             return f"_r.{name}({args_code})"
         return f"_r.unsupported({name!r}, {args_code})"
 
+    def _input_var_names(self, set_stmt, merge_stmt, update_stmt, input_stmt) -> set:
+        """Names supplied by an incoming SET/MERGE/UPDATE/INPUT row.
+
+        These arrive via ``pdv.update(_row)`` on every iteration, so the
+        per-row program-variable re-init must leave them alone.
+        """
+        names: set = set()
+        for stmt in (set_stmt, merge_stmt, update_stmt):
+            if stmt is None:
+                continue
+            for _name, _opts, db in getattr(stmt, "datasets", []) or []:
+                info = db if isinstance(db, dict) else {}
+                cols = info.get("columns")
+                if cols:
+                    names.update(cols)
+        if input_stmt is not None:
+            items = getattr(input_stmt, "items", None)
+            if items:
+                for item in items:
+                    if isinstance(item, (list, tuple)) and item:
+                        names.add(item[0])
+                    elif isinstance(item, str):
+                        names.add(item)
+            elif getattr(input_stmt, "vars", None):
+                for n, _is_char in input_stmt.vars:
+                    names.add(n)
+        return names
+
     def _is_static_char_expr(self, e: A.Expr) -> bool:
         if isinstance(e, A.Str):
             return True
@@ -1196,6 +1224,8 @@ class CodeGen:
         for v in sorted(char_vars):
             self.w(f"pdv[{v!r}] = ''")
         for name, arrstmt in arrays.items():
+            if arrstmt.is_temporary:
+                continue
             for elt, val in zip(arrstmt.elements, arrstmt.init_values):
                 lit = repr(val) if isinstance(val, str) else repr(float(val))
                 self.w(f"pdv[{elt!r}] = {lit}")
@@ -1271,12 +1301,81 @@ class CodeGen:
         else:
             self.w("_iter = _r.iter_once()")
 
+        # SAS re-initialises a DATA-step-created variable to missing at the
+        # top of every iteration, so `if last.g then flag = 1;` leaves `flag`
+        # missing on rows where the condition is false instead of carrying the
+        # previous row's value forward.  RETAIN variables and non-_TEMPORARY_
+        # arrays are deliberately excluded: those are exactly the mechanisms
+        # for carrying a value across rows.
+        retained_names = {n for n, _v in retains}
+        carried_array_elts = {
+            elt for arrstmt in arrays.values() if not arrstmt.is_temporary
+            for elt in arrstmt.elements
+        }
+        # A _TEMPORARY_ array is re-initialised at the top of every iteration
+        # (to its init list when one is given, otherwise to missing), so its
+        # elements are neither carried forward nor part of the plain
+        # program-variable reset below -- they get their own per-row clear.
+        temp_array_reinit: dict = {}
+        temp_char_elts: set = set()
+        for arrstmt in arrays.values():
+            if not arrstmt.is_temporary:
+                continue
+            if arrstmt.is_char:
+                temp_char_elts.update(arrstmt.elements)
+            for elt, val in zip(arrstmt.elements, arrstmt.init_values):
+                # Store the *value*, not a repr() of it: the dict is emitted
+                # with !r, so a pre-quoted literal would be double-quoted and
+                # every numeric init would arrive as a string.
+                temp_array_reinit[elt] = val if isinstance(val, str) else float(val)
+        # Every plain variable the step assigns to is program-created and must
+        # be re-initialised each row, whether the assigned value is character
+        # or numeric.  _TEMPORARY_ array elements are excluded because SAS
+        # clears them at the top of each iteration, which is already handled
+        # by their own per-row clear.
+        assigned_vars: set = set()
+        for s in walk_stmts(ds.statements):
+            if isinstance(s, A.Assign) and isinstance(s.target, A.Var):
+                assigned_vars.add(s.target.name)
+        reset_names = (
+            char_vars | declared_numeric | assigned_vars
+        ) - retained_names - carried_array_elts
+        # _TEMPORARY_ elements get their own per-row initialisation above, so
+        # they must not also be swept up by the plain program-variable reset.
+        reset_names -= set(temp_array_reinit) | {
+            elt for arrstmt in arrays.values() if arrstmt.is_temporary
+            for elt in arrstmt.elements
+        }
+        reset_names -= self._input_var_names(set_stmt, merge_stmt, update_stmt, input_stmt)
+
+        self.w(f"_CHAR_RESET = {sorted(char_vars - retained_names - carried_array_elts)!r}")
+        temp_elts = [elt for arrstmt in arrays.values() if arrstmt.is_temporary for elt in arrstmt.elements]
+        self.w(f"_TEMP_REINIT = {temp_array_reinit!r}")
+        self.w(f"_TEMP_ELTS = {temp_elts!r}")
+        self.w(f"_TEMP_CHAR = {sorted(temp_char_elts)!r}")
         self.w("_rownum = 0")
         self.w("for _row, _flags in _iter:")
         self.indent += 1
         self.w("_rownum += 1")
         self.w("pdv['_n_'] = float(_rownum)")
         self.w("pdv.update(_row)")
+        if temp_elts:
+            # _TEMPORARY_ elements start each row at their init value, or
+            # missing when the declaration carried no explicit list.
+            self.w("for _te in _TEMP_ELTS:")
+            self.indent += 1
+            self.w("pdv[_te] = _TEMP_REINIT.get(_te, '' if _te in _TEMP_CHAR else _r.MISSING)")
+            self.indent -= 1
+        if reset_names:
+            # A variable supplied by the incoming row keeps that row's value;
+            # anything else is program-created and starts the row missing.
+            reset_list = ", ".join(repr(n) for n in sorted(reset_names))
+            self.w(f"for _rv in ({reset_list},):")
+            self.indent += 1
+            self.w("if _rv not in _row:")
+            self.indent += 1
+            self.w("pdv[_rv] = '' if _rv in _CHAR_RESET else _r.MISSING")
+            self.indent -= 2
         self.w("for _byv, (_isf, _isl) in _flags.items():")
         self.indent += 1
         self.w("pdv['first_' + _byv] = _isf")

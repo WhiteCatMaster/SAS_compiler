@@ -104,6 +104,33 @@ A few small but load-bearing fixes are worth calling out for contributors:
   See "Comparison semantics" below and
   `tests/test_comparison_semantics.py`.
 
+* **DATA-step variables were carried forward between rows**
+  (`sas_compiler/codegen.py`): the PDV dictionary persisted across loop
+  iterations, so a value assigned on one row leaked into every row after it.
+  SAS re-initializes a program-created variable to missing at the top of each
+  iteration, which made `if last.g then flag = 1;` set `flag` on *every*
+  subsequent row instead of only the last of its group. Generated code now
+  resets program-created variables per row, excluding the two mechanisms that
+  exist to carry a value across rows (`RETAIN` and non-`_TEMPORARY_` arrays).
+  A related bug had `_TEMPORARY_` array initializers double-quoted into
+  strings, so `array c{3} _temporary_ (100, 200, 300)` yielded the text
+  `'100.0'` instead of `100`; those arrays are now re-initialized per row as
+  SAS does.
+* **BY-group `first.`/`last.` flags were wrong**
+  (`sas_compiler/runtime.py`): `last.<var>` was computed from the next *key*
+  rather than the next *row*, so a non-final row of a multi-row group could
+  report `last.` true. With `MERGE`, which is a Cartesian product within a BY
+  group, *every* row of a multi-row group was flagged both first and last.
+  Flags are now derived per emitted observation. A related crash — a final
+  row passing a `None` neighbour to the key comparator — is fixed too, and the
+  three iterators (`concat`, `merge`, `update`) share one implementation.
+* **An unterminated `DATALINES` block silently dropped later steps**
+  (`sas_compiler/parser.py`): the block terminator is a line holding only `;`.
+  When no such line existed, the parser consumed the rest of the file as data
+  records, so every following step vanished with no diagnostic. It now raises
+  a `ParseError` naming the line and column, consistent with the fail-closed
+  policy used elsewhere.
+
 * **`INTNX`/`INTCK` used the wrong interval boundaries**
   (`sas_compiler/runtime.py`, `sas_compiler/macro.py`): `INTNX` discarded the
   day-of-month and returned the first day of the target period, so
@@ -117,12 +144,15 @@ A few small but load-bearing fixes are worth calling out for contributors:
   the previously duplicated macro `%SYSFUNC` copy was corrected to match.
   See "Date interval functions" below and `tests/test_date_intervals.py`.
 
+See "Row initialization and BY groups" below and
+`tests/test_row_initialization.py`.
+
 Verify locally:
 
 ```
 .venv/bin/python -m sas_compiler.cli examples/basics.sas --run
 .venv/bin/python -m sas_compiler.cli no_such_file.sas --run; echo $?
-.venv/bin/python -m pytest tests/test_string_count_find.py tests/test_comparison_semantics.py tests/test_date_intervals.py -q
+.venv/bin/python -m pytest tests/test_string_count_find.py tests/test_comparison_semantics.py tests/test_date_intervals.py tests/test_row_initialization.py -q
 ```
 
 ## What's supported
@@ -301,6 +331,36 @@ and `IN` all share one comparison core, so they share one set of SAS rules:
   `IN` renders the number as SAS text (`1.0` becomes `'1'`, so `1.0 IN ('1')`
   is true), while the ordinary comparison operators use Python's `str`
   (`1.0` becomes `'1.0'`). Prefer comparing like types.
+
+### Row initialization and BY groups
+
+Two DATA-step rules that are easy to get wrong, because getting them wrong
+still produces plausible-looking output:
+
+- **A program-created variable starts every row missing.** Assigning inside a
+  conditional does not carry the value forward:
+
+  ```sas
+  set a; by g;
+  if last.g then flag = 1;   /* flag is missing on the other rows */
+  ```
+
+  `RETAIN` and a plain (non-`_TEMPORARY_`) `ARRAY` are the mechanisms for
+  deliberately carrying a value across rows, and both still do. A
+  `_TEMPORARY_` array is the opposite case: SAS re-initializes it at the top
+  of every iteration, to its init list when one is given and to missing
+  otherwise, so `array c{3} _temporary_ (100, 200, 300);` yields the numbers
+  `100`/`200`/`300` on *every* row rather than persisting writes.
+  Variables supplied by an incoming `SET`/`MERGE`/`UPDATE`/`INPUT` row are
+  never reset, since they are assigned each row anyway.
+- **`first.<var>`/`last.<var>` describe observations, not keys.** `first.` is
+  true on the first row where that variable (or any variable to its left in
+  the `BY` list) differs from the previous row; `last.` is true on the last
+  such row. For a multi-level `BY a b`, the last row of every `a` is also the
+  last of its `a b` subgroup. Because `MERGE` is a Cartesian product within a
+  BY group, a group with more than one row emits more than one observation, and
+  only the first is `first.` while only the last is `last.` — a single-row
+  group is both. See `tests/test_row_initialization.py`.
 
 ### Date interval functions
 

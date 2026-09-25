@@ -2180,8 +2180,12 @@ def _by_key(row, by_vars):
 
 
 def _key_changed_prefix(k1, k2, i):
-    """True if any of the first i+1 elements differ between two keys."""
-    if k1 is None:
+    """True if any of the first i+1 elements differ between two keys.
+
+    A ``None`` neighbour means the first or last row overall, so there is
+    nothing on that side to compare against and the prefix counts as changed.
+    """
+    if k1 is None or k2 is None:
         return True
     for j in range(i + 1):
         a, b = k1[j], k2[j]
@@ -2190,6 +2194,27 @@ def _key_changed_prefix(k1, k2, i):
         if a != b:
             return True
     return False
+
+
+def _by_first_last_flags(prev_key, key, next_key, by_vars):
+    """Build the {by_var: (first, last)} map for one row of a BY group.
+
+    ``first.<var>`` is true when the value of ``<var>`` (or any variable to its
+    left) differs from the previous row's, and ``last.<var>`` when it
+    differs from the next row's.  Each is therefore computed from the
+    *prefix* of the key up to and including that variable, which is what makes
+    a multi-level BY group collapse correctly: with ``BY a b``, the last
+    observation of every ``a`` is also the last of its ``a b`` subgroup.
+    """
+    flags = {}
+    for j, v in enumerate(by_vars):
+        flags[v] = (
+            _key_changed_prefix(prev_key, key, j),
+            # _key_changed_prefix returns True for a None neighbour (the first
+            # or last row overall), so the final row correctly reports last.
+            _key_changed_prefix(key, next_key, j),
+        )
+    return flags
 
 
 def iter_concat_by(dfs, by_vars):
@@ -2202,13 +2227,7 @@ def iter_concat_by(dfs, by_vars):
         key = _by_key(row, by_vars)
         prev_key = _by_key(rows[i - 1], by_vars) if i > 0 else None
         next_key = _by_key(rows[i + 1], by_vars) if i < n - 1 else None
-        flags = {}
-        for j, v in enumerate(by_vars):
-            flags[v] = (
-                _key_changed_prefix(prev_key, key, j),
-                _key_changed_prefix(key, next_key, j) if next_key is not None else True,
-            )
-        yield row, flags
+        yield row, _by_first_last_flags(prev_key, key, next_key, by_vars)
 
 
 def iter_merge_by(named_dfs, by_vars):
@@ -2233,6 +2252,8 @@ def iter_merge_by(named_dfs, by_vars):
     for i, key in enumerate(sorted_keys):
         max_len = max((len(g.get(key, [])) for _, g, _ in grouped), default=1)
         max_len = max(max_len, 1)
+        prev_key = sorted_keys[i - 1] if i > 0 else None
+        next_key = sorted_keys[i + 1] if i < n - 1 else None
         for r in range(max_len):
             merged = {}
             for v in by_vars:
@@ -2245,14 +2266,19 @@ def iter_merge_by(named_dfs, by_vars):
                     merged.update(rows_for_key[idx])
                 if in_flag:
                     merged[in_flag] = present
-            flags = {}
-            for j, v in enumerate(by_vars):
-                prev_key = sorted_keys[i - 1] if i > 0 else None
-                next_key = sorted_keys[i + 1] if i < n - 1 else None
-                flags[v] = (
-                    _key_changed_prefix(prev_key, key, j),
-                    _key_changed_prefix(key, next_key, j) if next_key is not None else True,
-                )
+            # MERGE is a Cartesian product within a BY group, so a group with
+            # more than one row emits more than one observation. first./last.
+            # describe the *observations*, so they must be evaluated across
+            # the emitted rows -- comparing whole keys would mark every row of
+            # a multi-row group as both first and last.
+            flags = _by_first_last_flags(prev_key, key, next_key, by_vars)
+            if max_len > 1:
+                if r == 0:
+                    flags = {v: (True, False) for v in by_vars}
+                elif r == max_len - 1:
+                    flags = {v: (False, True) for v in by_vars}
+                else:
+                    flags = {v: (False, False) for v in by_vars}
             yield merged, flags
 
 
@@ -2297,15 +2323,9 @@ def iter_update_by(named_dfs, by_vars):
                                 merged[col] = val
             if in_flag:
                 merged[in_flag] = present
-        flags = {}
-        for j, v in enumerate(by_vars):
-            prev_key = sorted_keys[i - 1] if i > 0 else None
-            next_key = sorted_keys[i + 1] if i < n - 1 else None
-            flags[v] = (
-                _key_changed_prefix(prev_key, key, j),
-                _key_changed_prefix(key, next_key, j) if next_key is not None else True,
-            )
-        yield merged, flags
+        prev_key = sorted_keys[i - 1] if i > 0 else None
+        next_key = sorted_keys[i + 1] if i < n - 1 else None
+        yield merged, _by_first_last_flags(prev_key, key, next_key, by_vars)
 
 
 def iter_once():
