@@ -89,12 +89,27 @@ A few small but load-bearing fixes are worth calling out for contributors:
   position for a backward search (and still `0` for no match), matching
   `FINDC` and SAS.
 
-Verify all three locally:
+* **Character comparison ignored SAS blank-padding** (`sas_compiler/runtime.py`):
+  the shared `_cmp` helper used raw Python string comparison, so trailing
+  blanks changed the result: `'A' = 'A '` was false and `'A' < 'A '` was
+  true, the reverse of SAS, which compares operands as if blank-padded to a
+  common width. A character column read at a fixed width therefore failed to
+  match the same literal written without its trailing blanks. `IN` had
+  always applied the correct rule through a separate helper (with a comment
+  noting that `eq` deliberately did not); `_cmp` now implements the padding
+  itself, so `=`, `<`, `>`, `BETWEEN`, `IN`, and the colon comparisons all
+  agree, and `IN`'s separate path is reduced to the one case where it still
+  differs — coercing a numeric against a character list. Leading and embedded
+  blanks stay significant, so `'A' = ' A'` and `'A B' = 'AB'` remain false.
+  See "Comparison semantics" below and
+  `tests/test_comparison_semantics.py`.
+
+Verify all four locally:
 
 ```
 .venv/bin/python -m sas_compiler.cli examples/basics.sas --run
 .venv/bin/python -m sas_compiler.cli no_such_file.sas --run; echo $?
-.venv/bin/python -m pytest tests/test_string_count_find.py -q
+.venv/bin/python -m pytest tests/test_string_count_find.py tests/test_comparison_semantics.py -q
 ```
 
 ## What's supported
@@ -248,6 +263,30 @@ code:
   (not a macro-level rewrite), it composes with the rest of the expression
   grammar and is preserved by `DO OVER` array-subscript rewriting.
   See `examples/between_colon.sas`.
+
+### Comparison semantics
+
+`=`, `^=`, `~=`, `<`, `>`, `<=`, `>=`, their colon-modified forms, `BETWEEN`,
+and `IN` all share one comparison core, so they share one set of SAS rules:
+
+- **Character values are blank-padded.** SAS compares two character operands
+  as if the shorter one were padded with blanks out to the length of the
+  longer, so `'A' = 'A '` is true, `'A' < 'A '` is false, and `'A' < 'AB'` is
+  true. This matters in practice because a character column read at a fixed
+  width keeps its trailing blanks, and a literal written without them still
+  has to match. Only *trailing* blanks are insignificant: a leading or
+  embedded blank is a real character, so `'A' = ' A'` is false and
+  `'A B' = 'AB'` is false. Character comparison is case-sensitive, and a
+  blank sorts before every letter.
+- **Numeric missing sorts lowest.** A missing value compares less than every
+  number (`missing < 0` is true) and greater than nothing, so `missing >= 0`
+  is false. Two missings are equal to each other, and every comparison
+  against a missing is false except `missing = missing`.
+- Comparing a numeric value against a character one is a type error in real
+  SAS. This runtime coerces instead, and the coercion differs by operator:
+  `IN` renders the number as SAS text (`1.0` becomes `'1'`, so `1.0 IN ('1')`
+  is true), while the ordinary comparison operators use Python's `str`
+  (`1.0` becomes `'1.0'`). Prefer comparing like types.
 - The colon/truncated-comparison operators `=:`, `^=:`/`~=:`, `<:`, `>:`,
   `<=:`, and `>=:` — plus their keyword spellings `EQ:`, `NE:`, `LT:`, `GT:`,
   `LE:`, `GE:` — compare only up to the length of the shorter operand, which

@@ -550,6 +550,14 @@ def _cmp(a, b):
     if isinstance(a, str) or isinstance(b, str):
         sa = "" if is_missing(a) else str(a)
         sb = "" if is_missing(b) else str(b)
+        # SAS compares character values as if both were blank-padded to the
+        # longer operand's length, so "A" = "A " is true and "A" < "A " is
+        # false. Plain Python string comparison would order the shorter value
+        # first instead.
+        if len(sa) != len(sb):
+            width = max(len(sa), len(sb))
+            sa = sa.ljust(width)
+            sb = sb.ljust(width)
         return -1 if sa < sb else (1 if sa > sb else 0)
     ra, rb = _num_rank(a), _num_rank(b)
     return -1 if ra < rb else (1 if ra > rb else 0)
@@ -644,10 +652,13 @@ def _in_character_text(v) -> str:
 def _in_equal(a, b) -> bool:
     """SAS-like equality for one IN-list item.
 
-    Character comparisons are case-sensitive and ignore trailing blanks.  The
-    ordinary ``eq`` helper intentionally retains the compiler's historical
-    exact-string behavior for general comparisons; IN gets the documented SAS
-    character-padding rule without changing unrelated operators.
+    Character comparisons are case-sensitive and ignore trailing blanks --
+    the same rule ``_cmp`` now applies, but applied via ``rstrip`` because
+    for *equality* alone the two are equivalent (padding only ever appends
+    blanks).  This path is kept separate from ``eq`` for one real reason:
+    a numeric value in a character IN list is coerced with ``sas_text``,
+    which renders ``1.0`` as ``'1'``, while ``_cmp`` uses ``str`` and would
+    produce ``'1.0'``.
     """
     if isinstance(a, str) or isinstance(b, str):
         return _in_character_text(a).rstrip(" ") == _in_character_text(b).rstrip(" ")
