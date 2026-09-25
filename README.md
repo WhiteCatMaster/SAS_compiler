@@ -268,6 +268,27 @@ deviation), `MEAN`/`MEDIAN` centering, `RANGE` to 0..1, `MAXABS`, or
 `REPLACE` fills missing values with the location and `MISSING=value`
 with a constant; a zero scale yields missing rather than dividing by
 zero; `OUT=` defaults to overwriting `DATA=` in place),
+`OPTEX` (a seeded Fedorov-exchange exact D-optimal subset for a numeric
+main-effect `MODEL`; `GENERATE N=... OUT=...` is required, interaction and
+response syntax is rejected, and the report prints D-efficiency relative to
+the random starting subset), `TIMEID` (a sorted numeric/Python date or
+datetime `ID` column with an optional `INTERVAL=DAY|WEEK|MONTH|QTR|YEAR`;
+omitted intervals are inferred and the report prints calendar alignment and
+gap counts), `TRANTAB` (the focused
+`TRANSLATE [name] (from) TO (to)`/256-position table subset), and
+`GINSIDE` (point-in-polygon classification using `matplotlib.path`, with
+`MAP=`/`POLYGON=` polygon data, `ID`, `X`, `Y`, `OUT=`, and inclusion
+counts). `PROC TRANTAB` definitions live in the runtime
+`TRANSLATION_TABLES` registry for the remainder of the generated program;
+a later DATA step consumes one with the documented two-argument extension
+`TRANSLATE(source, table_name)` (or a later `PROC SORT SORTSEQ=table_name`),
+while the established three-argument DATA step
+`TRANSLATE(source, to, from)` behavior is unchanged. The registry is
+cleared when a new generated program begins, so definitions do not leak
+between independent programs. These four procedures reject grammar outside
+their small documented subsets rather than approximating interactions,
+unsupported time units, unknown translation statements, or unsupported
+geometry options.
 `HPBIN` (`VAR var1 var2 ...;` required; discretizes each VAR column into
 `NUMBIN=` bins, default `NUMBIN=10` (real SAS HPBIN's own default);
 `METHOD=BUCKET` — the default, matching real SAS HPBIN's own default —
@@ -2026,9 +2047,9 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   `NotImplementedError` naming the missing PROC, rather than silently doing
   nothing: `CALIS`, `SGMAP`, `TEMPLATE`,
   `DOCUMENT`, `METADATA`, `DS2`, `LUA`, `GROOVY`, `MCMC`, `BCHOICE`,
-  `ICPHREG`, `ADAPTIVEREG`, `TRANSREG`, `PRINQUAL`, `OPTEX`, `SIMLIN`,
-  `SIMSYSTEM`, `SSM`, `X12`, `X13`, `GINSIDE`, `GEOCODE`, `MAPIMPORT`,
-  `TRANTAB`, `TREE`, `TIMEID`, `GANNO`, and the `G*` legacy graphics family
+  `ICPHREG`, `ADAPTIVEREG`, `TRANSREG`, `PRINQUAL`, `SIMLIN`,
+  `SIMSYSTEM`, `SSM`, `X12`, `X13`, `GEOCODE`, `MAPIMPORT`, `TREE`,
+  `GANNO`, and the `G*` legacy graphics family
   members beyond `GPLOT`/`GCHART`/`PLOT` (`GCONTOUR`, `GMAP`, `G3D`, ...),
   plus windowing/interactive (`DISPLAY`, `PMENU`, `FSVIEW`, ...) and
   server-backed (`METADATA`, `INFOMAPS`, ...) procedures. The procedures

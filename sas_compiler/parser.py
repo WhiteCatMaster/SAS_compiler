@@ -2894,11 +2894,11 @@ class Parser:
                     options[flag.lower()] = True
             else:
                 extra_tok = self.advance()
-                if name in {"score", "spectra", "catmod", "var", "hpmixed", "glimmix", "panel", "tscsreg", "candisc", "multtest"} or (
+                if name in {"score", "spectra", "catmod", "var", "hpmixed", "glimmix", "panel", "tscsreg", "optex", "timeid", "trantab", "ginside", "candisc", "multtest"} or (
                     name == "ftest" and extra_tok.value not in ("(", ")", ",")
                 ):
                     proc_option_extras.append(str(extra_tok.value))
-        if name in {"ftest", "score", "spectra", "var", "hpmixed", "candisc", "multtest"} and proc_option_extras:
+        if name in {"ftest", "score", "spectra", "var", "hpmixed", "candisc", "multtest", "optex", "timeid", "trantab", "ginside"} and proc_option_extras:
             options["_extra"] = proc_option_extras
         self.skip_to_semi()
 
@@ -2922,12 +2922,15 @@ class Parser:
         clauses = []
         while not self.at_eof() and not self.is_kw("run") and not self.is_kw("quit") and not self.is_kw("data") and not self.is_kw("proc"):
             if self.peek().type != TokType.IDENT:
-                if name == "candisc":
+                if name == "candisc" or name in {"optex", "timeid", "trantab", "ginside"}:
                     start = self.peek().pos
                     self.skip_to_semi()
                     raw = self.source[start:self.peek().pos].strip()
                     if raw:
-                        clauses.append(("unsupported", raw))
+                        if name == "candisc":
+                            clauses.append(("unsupported", raw))
+                        else:
+                            clauses.append(("unsupported", raw.rstrip(";").strip()))
                 else:
                     self.skip_to_semi()
                 continue
@@ -3338,6 +3341,30 @@ class Parser:
                 self.skip_to_semi()
                 end = self.peek().pos
                 raw = self.source[start:end].strip().rstrip(";").strip()
+                raw = re.sub(r"/\*.*?\*/", " ", raw, flags=re.S).strip()
+                clauses.append(("id", raw))
+            elif name in ("timeid", "ginside") and ckw == "id":
+                # TIMEID's ID statement has a PROC-specific option attached to
+                # the variable (``ID datevar INTERVAL=DAY``).  GINSIDE uses
+                # the same raw path so malformed/effect-like ID tails cannot
+                # disappear through the historical generic bare-name parser.
+                # Preserve the complete payload so CodeGen can validate the
+                # focused grammar and distinguish an omitted TIMEID interval
+                # from an explicitly invalid one.
+                self.advance()
+                start = self.peek().pos
+                while (
+                    not self.at_eof()
+                    and self.peek().type != TokType.SEMI
+                    and not self.is_kw_any({"run", "quit", "data", "proc"})
+                ):
+                    self.advance()
+                raw = self.source[start:self.peek().pos].strip()
+                if self.peek().type == TokType.SEMI:
+                    self.advance()
+                elif not self.is_kw_any({"run", "quit", "data", "proc"}):
+                    self.skip_to_semi()
+                # Block comments are not part of the focused grammar.
                 raw = re.sub(r"/\*.*?\*/", " ", raw, flags=re.S).strip()
                 clauses.append(("id", raw))
             elif ckw in ("var", "by", "class", "id", "freq", "with", "strata", "weight",

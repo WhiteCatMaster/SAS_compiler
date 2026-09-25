@@ -137,8 +137,19 @@ def set_log_enabled(enabled: bool):
 
 
 def begin_program():
-    """Reset per-program step numbering while retaining CLI log settings."""
+    """Reset per-program step numbering while retaining CLI log settings.
+
+    PROC TRANTAB definitions are program-scoped, just like the compiler's
+    generated WORK library and macro session.  Clearing the compatibility
+    registry here prevents a table named in one independently executed
+    generated program from silently affecting the next program in the same
+    Python process; nested CALL EXECUTE snippets do not call this function
+    and therefore continue to share the active program's definitions.
+    """
     _LOG_STATE["step"] = 0
+    registry = globals().get("TRANSLATION_TABLES")
+    if registry is not None:
+        registry.clear()
 
 
 def _step_label(step_type: str, label: str) -> str:
@@ -437,6 +448,18 @@ def drain_execute_queue(
 # PROC FORMAT value lists, keyed by format name (character formats keyed
 # with their leading '$', matching how FORMAT statements reference them).
 USER_FORMATS: dict = {}
+
+# PROC TRANTAB definitions.  This is deliberately a small runtime registry,
+# rather than a dataset in ``_DS``: a translation table is metadata that must
+# be available to later DATA/PROC steps in the same generated program.  The
+# generated program calls :func:`begin_program` before its first step, which
+# clears this compatibility view; nested CALL EXECUTE code shares it.
+# Each value records the source/target strings and a position-oriented table
+# with the SAS-style 256-entry capacity.  The strings themselves remain
+# available so the behavior is identical to DATA-step TRANSLATE for short
+# mappings (extra TO characters are ignored and missing TO characters delete
+# the corresponding source character).
+TRANSLATION_TABLES: dict = {}
 
 
 def _lookup_user_format(fmt_name: str, value):
@@ -742,15 +765,163 @@ def tranwrd(s, target, repl):
     return sas_text(s).replace(sas_text(target), sas_text(repl))
 
 
-def translate(s, to, frm):
-    """TRANSLATE(s, to, from): replace each char of `from` with the
-    corresponding char of `to` (extra `to` chars ignored, missing ones
-    delete the character)."""
+def _translation_registry(registry=None) -> dict:
+    """Return the selected PROC TRANTAB registry.
+
+    ``None`` means the process-visible compatibility registry used by
+    generated programs.  Accepting an explicit mapping keeps the helper easy
+    to embed and lets a caller isolate definitions without changing the DATA
+    step's historical three-argument TRANSLATE behavior.
+    """
+    if registry is None:
+        return TRANSLATION_TABLES
+    if not isinstance(registry, dict):
+        raise TypeError("translation table registry must be a dictionary")
+    return registry
+
+
+def proc_trantab(table_name: str, from_text: str, to_text: str,
+                 registry: dict | None = None) -> str:
+    """Define one named TRANSLATE table for later steps.
+
+    This is the focused 256-position function-table subset used by PROC
+    TRANTAB.  ``from_text`` and ``to_text`` are positional strings: source
+    character *i* maps to target character *i*, a missing target deletes the
+    source character, and target characters beyond the source are ignored,
+    exactly matching DATA-step ``TRANSLATE(source, to, from)``.  The stored
+    ``table`` field always has 256 entries (the SAS translation-table
+    capacity); positions not named by ``from_text`` are identity mappings.
+    """
+    name = str(table_name).strip().lower()
+    if not re.fullmatch(r"[a-z_]\w*", name, flags=re.I):
+        raise ValueError("PROC TRANTAB table names must be one-level SAS names")
+    source = sas_text(from_text)
+    target = sas_text(to_text)
+    if not source:
+        raise ValueError("PROC TRANTAB FROM mapping must contain at least one character")
+    if len(source) > 256 or len(target) > 256:
+        raise ValueError("PROC TRANTAB translation mappings cannot exceed 256 characters")
+
+    # Keep the direct character map compatible with the existing TRANSLATE
+    # function.  If FROM repeats a character, the last positional definition
+    # wins there as well.
+    mapping: dict[str, str] = {}
+    for i, char in enumerate(source):
+        mapping[char] = target[i] if i < len(target) else ""
+
+    # A full 256-entry positional view is useful to callers that want to
+    # inspect the registry, while ``mapping`` remains the authoritative
+    # Unicode-safe lookup used by TRANSLATE.
+    entries = [chr(i) for i in range(256)]
+    for i, char in enumerate(source):
+        entries[i] = target[i] if i < len(target) else ""
+    selected = _translation_registry(registry)
+    selected[name] = {
+        "from": source,
+        "to": target,
+        "mapping": mapping,
+        "table": tuple(entries),
+    }
+    print(
+        f"NOTE: PROC TRANTAB defined translation table {name.upper()} "
+        f"with {len(source)} mapping position(s)."
+    )
+    return name
+
+
+def translate_table(s, table_name, registry: dict | None = None) -> str:
+    """Apply a named PROC TRANTAB table to ``s``.
+
+    This is a named-table convenience for embedders.  DATA-step code can use
+    the same registry with the two-argument extension ``TRANSLATE(s,
+    table_name)``; the historical three-argument form remains unchanged.
+    """
+    name = str(sas_text(table_name)).strip().lower()
+    selected = _translation_registry(registry)
+    entry = selected.get(name)
+    if entry is None:
+        raise ValueError(
+            f"PROC TRANTAB translation table {name.upper()} has not been defined"
+        )
+    return translate(s, entry["to"], entry["from"], registry=selected)
+
+
+def translate(s, to=None, frm=None, *, table=None, registry: dict | None = None):
+    """DATA-step ``TRANSLATE`` with an optional named-table extension.
+
+    The established form is ``TRANSLATE(s, to, from)``: replace each
+    character of ``from`` with the corresponding character of ``to`` (extra
+    ``to`` characters are ignored and missing ones delete the character).
+    ``TRANSLATE(s, table_name)`` is a small documented extension used by
+    this project to consume a table defined by PROC TRANTAB.
+    """
+    selected = _translation_registry(registry)
+    if table is not None:
+        name = str(sas_text(table)).strip().lower()
+        entry = selected.get(name)
+        if entry is None:
+            raise ValueError(
+                f"PROC TRANTAB translation table {name.upper()} has not been defined"
+            )
+        to, frm = entry["to"], entry["from"]
+    elif frm is None and to is not None:
+        # The two-argument form is unambiguously a table lookup; the normal
+        # SAS function requires three arguments, so this cannot shadow it.
+        name = sas_text(to).strip().lower()
+        if name in selected:
+            entry = selected[name]
+            to, frm = entry["to"], entry["from"]
+        else:
+            raise TypeError(
+                "TRANSLATE() requires TO and FROM strings, or a defined "
+                "PROC TRANTAB table name"
+            )
+    if frm is None:
+        raise TypeError("TRANSLATE() requires TO and FROM strings")
     s, to, frm = sas_text(s), sas_text(to), sas_text(frm)
-    table = {}
+    table_map = {}
     for i, c in enumerate(frm):
-        table[c] = to[i] if i < len(to) else ""
-    return "".join(table.get(c, c) for c in s)
+        table_map[c] = to[i] if i < len(to) else ""
+    return "".join(table_map.get(c, c) for c in s)
+
+
+# Descriptive alias for embedders that prefer an explicit function-table name.
+tran_table = translate_table
+
+
+def apply_translation_table(df: pd.DataFrame, columns, table_name,
+                            registry: dict | None = None,
+                            ascending=None) -> pd.DataFrame:
+    """Sort a frame by named translation-table keys without changing output.
+
+    This small bridge is used by PROC SORT's ``SORTSEQ=`` extension.  Numeric
+    columns retain their native ordering; character/object columns are mapped
+    through the named table only in temporary sort keys.
+    """
+    name = str(sas_text(table_name)).strip().lower()
+    selected = _translation_registry(registry)
+    if name not in selected:
+        raise ValueError(
+            f"PROC TRANTAB translation table {name.upper()} has not been defined"
+        )
+    work = df.copy()
+    key_columns = []
+    for column in columns:
+        if column not in work.columns:
+            raise ValueError(f"PROC SORT BY variable {str(column).upper()!r} was not found")
+        if pd.api.types.is_numeric_dtype(work[column]):
+            key_columns.append(column)
+            continue
+        temp = f"__trantab_{column}"
+        work[temp] = work[column].map(lambda value: translate(value, name, registry=selected))
+        key_columns.append(temp)
+    if key_columns:
+        work = work.sort_values(
+            by=key_columns,
+            ascending=True if ascending is None else ascending,
+            kind="mergesort",
+        )
+    return work.drop(columns=[c for c in work.columns if str(c).startswith("__trantab_")])
 
 
 def verify(s, chars):
@@ -16426,3 +16597,552 @@ def proc_syslin_2sls(df: pd.DataFrame, equations: list, endogenous: list,
     ).items():
         out[new_name] = series.reindex(out.index)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Focused procedures added for the experimental-design/time/table/geometry
+# batch: OPTEX, TIMEID, TRANTAB, and GINSIDE.
+# ---------------------------------------------------------------------------
+
+def _optex_logdet(matrix: np.ndarray) -> float:
+    """Return log|X'X|, or ``-inf`` for a rank-deficient design."""
+    try:
+        sign, logabs = np.linalg.slogdet(matrix.T @ matrix)
+    except np.linalg.LinAlgError:
+        return float("-inf")
+    if sign == 0 or not np.isfinite(logabs):
+        return float("-inf")
+    return float(logabs)
+
+
+def proc_optex(df: pd.DataFrame, model_vars: list, n: int,
+               seed: int = 1) -> pd.DataFrame:
+    """Construct an exact D-optimal subset with Fedorov exchange.
+
+    The candidate set is treated as numeric observations for the main-effect
+    model ``[1, x1, ..., xk]``.  A seeded random full-rank starting subset is
+    improved by the standard one-for-one exchange until no swap improves
+    ``log|X'X|``.  The returned frame contains the selected source rows in
+    their original order and only the MODEL variables.  The report includes a
+    D-efficiency ratio relative to that random start (the p-th root of the
+    determinant ratio, the usual scale-free D-efficiency convention).
+    """
+    print("The OPTEX Procedure")
+    names = [str(v).strip().lower() for v in (model_vars or [])]
+    if not names:
+        raise ValueError("PROC OPTEX requires a MODEL statement with at least one factor")
+    if len(set(names)) != len(names):
+        raise ValueError("PROC OPTEX MODEL variables must be unique")
+    column_lookup = {str(column).strip().lower(): column for column in df.columns}
+    missing_names = [name for name in names if name not in column_lookup]
+    if missing_names:
+        raise ValueError(
+            "PROC OPTEX MODEL variable(s) not found: " + ", ".join(missing_names)
+        )
+    try:
+        n_value = float(n)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("PROC OPTEX GENERATE N= requires a positive integer")
+    if not math.isfinite(n_value) or not n_value.is_integer():
+        raise ValueError("PROC OPTEX GENERATE N= requires a positive integer")
+    n = int(n_value)
+    if n < 1:
+        raise ValueError("PROC OPTEX GENERATE N= requires a positive integer")
+    if n > len(df):
+        raise ValueError(
+            f"PROC OPTEX GENERATE N={n} exceeds the {len(df)} candidate observation(s)"
+        )
+    try:
+        seed_value = float(seed)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("PROC OPTEX SEED= requires an integer")
+    if not math.isfinite(seed_value) or not seed_value.is_integer():
+        raise ValueError("PROC OPTEX SEED= requires an integer")
+    seed = int(seed_value)
+    if seed < 0:
+        raise ValueError("PROC OPTEX SEED= must be non-negative")
+
+    values = df[[column_lookup[name] for name in names]].apply(pd.to_numeric, errors="coerce")
+    values.columns = names
+    if values.isna().any().any():
+        bad = values.columns[values.isna().any()].tolist()
+        raise ValueError(
+            "PROC OPTEX MODEL variables must be complete numeric values: "
+            + ", ".join(bad)
+        )
+    numeric_values = values.to_numpy(dtype=float)
+    if not np.isfinite(numeric_values).all():
+        bad = [
+            name for name, column in zip(names, numeric_values.T)
+            if not np.isfinite(column).all()
+        ]
+        raise ValueError(
+            "PROC OPTEX MODEL variables must contain finite numeric values: "
+            + ", ".join(bad)
+        )
+    x = np.column_stack(
+        [np.ones(len(values), dtype=float), values.to_numpy(dtype=float)]
+    )
+    p = x.shape[1]
+    if n < p:
+        raise ValueError(
+            f"PROC OPTEX GENERATE N={n} is smaller than the {p}-parameter "
+            "intercept-plus-MODEL design"
+        )
+
+    rng = np.random.default_rng(seed)
+    start = None
+    start_logdet = float("-inf")
+    # A random start is normally full rank.  Retry so a singular draw does
+    # not prevent the exchange algorithm from finding a valid design.
+    for _ in range(100):
+        candidate = np.sort(rng.choice(len(x), size=n, replace=False))
+        candidate_logdet = _optex_logdet(x[candidate])
+        if np.isfinite(candidate_logdet):
+            start = candidate
+            start_logdet = candidate_logdet
+            break
+    if start is None:
+        raise ValueError(
+            "PROC OPTEX could not construct a full-rank starting subset; "
+            "check for collinear or constant candidate factors"
+        )
+
+    selected = list(map(int, start))
+    current_logdet = start_logdet
+    # Fedorov exchange.  The finite candidate set makes the exhaustive
+    # one-for-one neighborhood deterministic once the random start is fixed.
+    while True:
+        best_gain = 1e-10
+        best_swap = None
+        selected_set = set(selected)
+        for position, old_index in enumerate(selected):
+            for new_index in range(len(x)):
+                if new_index in selected_set:
+                    continue
+                trial = selected.copy()
+                trial[position] = new_index
+                trial_logdet = _optex_logdet(x[trial])
+                gain = trial_logdet - current_logdet
+                if gain > best_gain:
+                    best_gain = gain
+                    best_swap = (position, new_index)
+        if best_swap is None:
+            break
+        position, new_index = best_swap
+        selected[position] = new_index
+        current_logdet += best_gain
+        if len(selected) > len(x):  # defensive; should be unreachable
+            break
+
+    selected = sorted(selected)
+    result = pd.DataFrame(
+        values.iloc[selected].to_numpy(dtype=float), columns=names
+    )
+    if not np.isfinite(current_logdet):
+        raise ValueError("PROC OPTEX exchange produced a rank-deficient design")
+    try:
+        efficiency = math.exp((current_logdet - start_logdet) / p)
+    except OverflowError:
+        efficiency = float("inf")
+    print(f"  Candidate observations: {len(df)}")
+    print(f"  Selected observations: {n}")
+    print(
+        "  D-efficiency: "
+        f"{efficiency:.6g} (relative to random start)"
+    )
+    print(f"  Random-start D-efficiency: 1")
+    return result
+
+
+_TIMEID_INTERVALS = ("DAY", "WEEK", "MONTH", "QTR", "YEAR")
+
+
+def _timeid_timestamps(series: pd.Series, variable_name: str = "") -> pd.Series:
+    """Coerce SAS date/datetime numbers, Python dates, or text to timestamps."""
+    values = pd.Series(series, copy=False)
+    nonmissing = values[~pd.isna(values)]
+    if len(nonmissing) == 0:
+        return pd.Series([], dtype="datetime64[ns]")
+    first_value = nonmissing.iloc[0]
+    datetime_values = (
+        pd.api.types.is_datetime64_any_dtype(values)
+        or isinstance(first_value, (pd.Timestamp, date))
+    )
+    if datetime_values:
+        converted = pd.to_datetime(values, errors="coerce")
+    else:
+        numeric = pd.to_numeric(nonmissing, errors="coerce")
+        if numeric.notna().all():
+            # SAS DATE values are days since 1960-01-01; DATETIME values are
+            # seconds.  The magnitude split is unambiguous for ordinary SAS
+            # dates (currently ~30k days) and datetimes (currently ~2e9 sec).
+            largest = float(np.nanmax(np.abs(numeric.to_numpy(dtype=float))))
+            name_hint = str(variable_name).strip().lower()
+            datetime_hint = (
+                "datetime" in name_hint
+                or name_hint.endswith("dt")
+                or name_hint.endswith("_time")
+            )
+            unit = "s" if datetime_hint or largest >= 100000.0 else "D"
+            converted = pd.to_datetime(numeric, unit=unit, origin="1960-01-01")
+        else:
+            converted = pd.to_datetime(values, errors="coerce")
+    # A nonmissing value that failed conversion is an error; missing values
+    # remain missing and are excluded from the report.
+    bad_mask = (~pd.isna(values)) & converted.isna()
+    if bool(bad_mask.any()):
+        raise ValueError(
+            "PROC TIMEID ID variable contains values that are not valid dates/datetimes"
+        )
+    return converted
+
+
+def _timeid_period_index(timestamps: pd.Series, interval: str) -> np.ndarray:
+    """Return zero-based calendar-period indexes for an aligned time ID."""
+    norm = pd.DatetimeIndex(timestamps).normalize()
+    # Pandas may preserve microsecond resolution for a Python datetime index.
+    # Convert explicitly to calendar days before subtracting the epoch; doing
+    # scalar Timestamp subtraction on mixed resolutions can overflow in newer
+    # pandas releases.
+    day_values = (
+        norm.to_numpy(dtype="datetime64[D]")
+        - np.datetime64("1960-01-01", "D")
+    ).astype(np.int64)
+    if interval == "DAY":
+        return day_values
+    if interval == "WEEK":
+        # 1960-01-04 was a Monday, making the index calendar-aligned rather
+        # than tied to the SAS epoch's Thursday.
+        monday_epoch_days = (np.datetime64("1960-01-04", "D") - np.datetime64("1960-01-01", "D")).astype(np.int64)
+        return (day_values - int(monday_epoch_days)) // 7
+    years = norm.year.to_numpy(dtype=np.int64)
+    months = norm.month.to_numpy(dtype=np.int64) - 1
+    if interval == "MONTH":
+        return years * 12 + months
+    if interval == "QTR":
+        return years * 4 + months // 3
+    if interval == "YEAR":
+        return years
+    raise ValueError(
+        f"PROC TIMEID INTERVAL={interval} is not supported "
+        f"(supported: {', '.join(_TIMEID_INTERVALS)})"
+    )
+
+
+def proc_timeid(df: pd.DataFrame, id_var: str,
+                interval: str | None = None) -> dict:
+    """Report the aligned interval and gaps in a sorted TIMEID variable."""
+    print("The TIMEID Procedure")
+    name = str(id_var).strip().lower()
+    actual_name = next(
+        (column for column in df.columns if str(column).strip().lower() == name),
+        None,
+    )
+    if not name or actual_name is None:
+        raise ValueError(f"PROC TIMEID ID variable {str(id_var).upper()!r} was not found")
+    if interval is not None:
+        interval = str(interval).strip().upper()
+        if interval not in _TIMEID_INTERVALS:
+            raise ValueError(
+                f"PROC TIMEID INTERVAL={interval} is not supported "
+                f"(supported: {', '.join(_TIMEID_INTERVALS)})"
+            )
+
+    timestamps = _timeid_timestamps(df[actual_name], name).dropna().reset_index(drop=True)
+    if len(timestamps) == 0:
+        raise ValueError("PROC TIMEID ID variable has no nonmissing date/datetime values")
+    if not bool(pd.DatetimeIndex(timestamps).is_monotonic_increasing):
+        raise ValueError("PROC TIMEID requires the ID variable to be sorted in ascending order")
+
+    inferred_interval = interval is None
+    if interval is None:
+        # Pick the calendar unit whose median adjacent index gap is closest
+        # to one.  Ties prefer the finest unit, so daily data is not called
+        # WEEK merely because it also has a regular seven-day span.
+        best = None
+        for candidate in _TIMEID_INTERVALS:
+            indexes = _timeid_period_index(timestamps, candidate)
+            gaps = np.diff(indexes)
+            # Include zero gaps in the median: a mostly-daily series with a
+            # missing observation should still be identified as DAY rather
+            # than being mistaken for a weekly series merely because its
+            # duplicate-free gaps have a median of one.
+            median_gap = float(np.median(gaps)) if len(gaps) else float("inf")
+            score = abs(median_gap - 1.0)
+            key = (score, _TIMEID_INTERVALS.index(candidate))
+            if best is None or key < best[0]:
+                best = (key, candidate, indexes, gaps)
+        assert best is not None
+        _, interval, indexes, gaps = best
+    else:
+        indexes = _timeid_period_index(timestamps, interval)
+        gaps = np.diff(indexes)
+
+    # Duplicate adjacent indexes are retained as zero gaps; larger positive
+    # gaps are the missing periods a TIMEID report is meant to expose.
+    gap_counts: dict[int, int] = {}
+    for gap in gaps.tolist():
+        value = int(gap)
+        if value > 1:
+            gap_counts[value] = gap_counts.get(value, 0) + 1
+    missing = sum((value - 1) * count for value, count in gap_counts.items())
+    labels = {
+        "DAY": "calendar-day boundaries",
+        "WEEK": "Monday-based calendar-week boundaries",
+        "MONTH": "calendar-month boundaries",
+        "QTR": "calendar-quarter boundaries",
+        "YEAR": "calendar-year boundaries",
+    }
+    if inferred_interval:
+        print(f"  Detected interval: {interval}")
+    print(f"  INTERVAL: {interval}")
+    print(f"  Alignment: {labels[interval]}")
+    print(
+        f"  Period indexes: first={int(indexes[0])}, last={int(indexes[-1])}"
+    )
+    if len(gaps) == 0:
+        print("  Gaps report: no adjacent observations")
+    else:
+        detail = ", ".join(
+            f"{count} gap(s) of {size} period(s)"
+            for size, count in sorted(gap_counts.items())
+        ) or "none"
+        print(
+            f"  Gaps report: {len(gaps)} adjacent interval(s); "
+            f"missing periods={missing}; {detail}"
+        )
+    return {
+        "interval": interval,
+        "alignment": labels[interval],
+        "first_index": int(indexes[0]),
+        "last_index": int(indexes[-1]),
+        "gaps": [int(value) for value in gaps.tolist()],
+        "gap_counts": gap_counts,
+        "missing_periods": int(missing),
+    }
+
+
+def _ginside_column(frame: pd.DataFrame, name: str, label: str) -> str:
+    wanted = str(name).strip().lower()
+    for column in frame.columns:
+        if str(column).strip().lower() == wanted:
+            return column
+    raise ValueError(f"PROC GINSIDE {label} variable {str(name).upper()!r} was not found")
+
+
+def _ginside_key(value):
+    if value is None or value is pd.NA or (isinstance(value, float) and math.isnan(value)):
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, (np.integer, int)):
+        return str(int(value))
+    if isinstance(value, (np.floating, float)) and float(value).is_integer():
+        return str(int(value))
+    return str(value).strip().lower()
+
+
+def _ginside_label(values) -> str:
+    if not isinstance(values, tuple):
+        values = (values,)
+    return "/".join(str(value) for value in values)
+
+
+def _ginside_frames(polygons, datasets: dict | None, point_ids) -> list[tuple[str, pd.DataFrame]]:
+    """Find explicit or convention-based polygon frames for GINSIDE."""
+    if isinstance(polygons, pd.DataFrame):
+        return [("map", polygons.copy())]
+    if isinstance(polygons, dict):
+        return [(str(name), frame.copy()) for name, frame in polygons.items()
+                if isinstance(frame, pd.DataFrame)]
+    if isinstance(polygons, (list, tuple)):
+        return [(f"map{i + 1}", frame.copy()) for i, frame in enumerate(polygons)
+                if isinstance(frame, pd.DataFrame)]
+    if polygons is not None:
+        raise ValueError("PROC GINSIDE MAP= must name a dataset")
+
+    datasets = {
+        str(name).lower(): frame
+        for name, frame in (datasets or {}).items()
+    }
+    # The common spelling in this focused subset is a dataset literally named
+    # POLYGON(S); also accept MAP/POLY for convenient small examples.
+    for name in ("polygons", "polygon", "poly_id", "map", "poly"):
+        if name in datasets and isinstance(datasets[name], pd.DataFrame):
+            return [(name, datasets[name].copy())]
+    frames: list[tuple[str, pd.DataFrame]] = []
+    # If no single map dataset is named, support the useful per-ID convention
+    # ``poly_<id>``/``polygon_<id>`` requested by small teaching examples.
+    for point_id in sorted({_ginside_key(value) for value in point_ids} - {None}):
+        # Accept both the explicit separator spelling and the compact
+        # ``poly1``/``polygon1`` convention used by small examples.
+        candidates = [
+            "poly_" + str(point_id),
+            "polygon_" + str(point_id),
+            "poly" + str(point_id),
+            "polygon" + str(point_id),
+            str(point_id),
+        ]
+        for name in candidates:
+            if name in datasets and isinstance(datasets[name], pd.DataFrame):
+                frames.append((name, datasets[name].copy()))
+                break
+    return frames
+
+
+def proc_ginside(points: pd.DataFrame, polygons=None,
+                 id_var: str = "poly_id", x_var: str = "x", y_var: str = "y",
+                 *, datasets: dict | None = None, map_df=None,
+                 include_border: bool = False, inside_only: bool = False) -> pd.DataFrame:
+    """Classify point observations against one or more polygon datasets.
+
+    ``polygons`` is normally the MAP= data set.  When it is omitted, the
+    helper looks for ``POLYGON(S)``/``MAP``/``POLY`` in the live WORK registry
+    and then for ``POLY_<id>``/``POLYGON_<id>`` per point ID.  Polygon rows
+    are grouped by ID (and SEGMENT when present), preserving row order as the
+    vertex order.  The output retains all point columns, adds an ``inside``
+    0/1 column, and adds the ID column when it was not already present.
+    """
+    from matplotlib.path import Path
+
+    if polygons is None and map_df is not None:
+        polygons = map_df
+    print("The GINSIDE Procedure")
+    # In SAS GINSIDE, ID names the polygon/map variable; it need not be
+    # present in the point data set.  Keep the requested name for output and
+    # for map lookup, but only use point IDs for per-ID map inference when the
+    # column actually exists.
+    id_name = next(
+        (column for column in points.columns
+         if str(column).strip().lower() == str(id_var).strip().lower()),
+        str(id_var),
+    )
+    x_name = _ginside_column(points, x_var, "X")
+    y_name = _ginside_column(points, y_var, "Y")
+    point_xy = points[[x_name, y_name]].apply(pd.to_numeric, errors="coerce")
+    point_ids = points[id_name].tolist() if id_name in points.columns else []
+    frames = _ginside_frames(polygons, datasets, point_ids)
+    if not frames:
+        raise ValueError(
+            "PROC GINSIDE requires MAP=polygon dataset (or a POLYGON(S)/MAP/POLY "
+            "dataset, or POLY_<id> datasets in WORK)"
+        )
+
+    records = []
+    for frame_name, frame in frames:
+        map_id_name = None
+        for wanted in (id_name, "poly_id", "polyid", "polygon_id", "id"):
+            matches = [c for c in frame.columns if str(c).strip().lower() == str(wanted).strip().lower()]
+            if matches:
+                map_id_name = matches[0]
+                break
+        map_x_name = None
+        map_y_name = None
+        for wanted in (x_name, x_var, "x", "longitude", "long"):
+            matches = [c for c in frame.columns if str(c).strip().lower() == str(wanted).strip().lower()]
+            if matches:
+                map_x_name = matches[0]
+                break
+        for wanted in (y_name, y_var, "y", "latitude", "lat"):
+            matches = [c for c in frame.columns if str(c).strip().lower() == str(wanted).strip().lower()]
+            if matches:
+                map_y_name = matches[0]
+                break
+        if map_x_name is None or map_y_name is None:
+            raise ValueError(
+                f"PROC GINSIDE polygon dataset {frame_name} lacks the X/Y coordinate columns"
+            )
+        group_cols = []
+        if map_id_name is not None:
+            group_cols.append(map_id_name)
+        if "segment" in {str(c).strip().lower() for c in frame.columns}:
+            segment_col = next(c for c in frame.columns if str(c).strip().lower() == "segment")
+            if segment_col not in group_cols:
+                group_cols.append(segment_col)
+        if group_cols:
+            grouped = frame.groupby(group_cols, sort=False, dropna=False)
+            groups = list(grouped)
+        else:
+            groups = [(frame_name, frame)]
+        for group_key, group in groups:
+            if not isinstance(group_key, tuple):
+                group_key = (group_key,)
+            vertices = group[[map_x_name, map_y_name]].apply(pd.to_numeric, errors="coerce")
+            vertices = vertices.dropna()
+            if len(vertices) < 3:
+                continue
+            try:
+                path = Path(vertices.to_numpy(dtype=float))
+            except (ValueError, TypeError):
+                continue
+            if map_id_name is not None:
+                raw_key = group.iloc[0][map_id_name]
+                # SEGMENT may split one logical polygon into several rings;
+                # the requested ID remains the matching key for every ring.
+                key_value = group_key[0]
+            else:
+                raw_key = frame_name
+                key_value = frame_name
+            records.append({
+                "key": _ginside_key(key_value),
+                "raw_key": raw_key,
+                "label": _ginside_label(group_key) if map_id_name is not None else frame_name,
+                "path": path,
+            })
+    if not records:
+        raise ValueError("PROC GINSIDE found no polygon with at least three valid vertices")
+
+    coords = point_xy.to_numpy(dtype=float)
+    inside = np.zeros(len(points), dtype=np.int8)
+    matched = [None] * len(points)
+    matched_labels = [None] * len(points)
+    for row_number, point in enumerate(coords):
+        if not np.isfinite(point).all():
+            continue
+        wanted_key = _ginside_key(point_ids[row_number]) if point_ids else None
+        candidates = records
+        if wanted_key is not None:
+            keyed = [record for record in records if record["key"] == wanted_key]
+            if keyed:
+                candidates = keyed
+        for record in candidates:
+            hit = bool(record["path"].contains_point(point, radius=1e-10 if include_border else 0.0))
+            if hit:
+                inside[row_number] = 1
+                matched[row_number] = record["raw_key"]
+                matched_labels[row_number] = record["label"]
+                break
+
+    result = points.copy()
+    result["inside"] = inside
+    if id_name not in result.columns:
+        result[id_name] = pd.Series(
+            [value if value is not None else np.nan for value in matched],
+            index=result.index,
+            dtype=object,
+        )
+    if inside_only:
+        result = result.loc[result["inside"].to_numpy(dtype=bool)].reset_index(drop=True)
+
+    inside_count = int(result["inside"].sum())
+    outside_count = int(len(result) - inside_count)
+    print(f"  Inclusion counts: {inside_count} inside, {outside_count} outside")
+    print(f"  Inside: {inside_count}; Outside: {outside_count}")
+    if not inside_only:
+        counts: dict[str, int] = {}
+        for hit, label in zip(inside, matched_labels):
+            # The per-polygon report is calculated from the raw point rows,
+            # not from the possibly filtered output.
+            if hit and label is not None:
+                counts[label] = counts.get(label, 0) + 1
+        if counts:
+            print("  By polygon: " + ", ".join(
+                f"{label}={count}" for label, count in sorted(counts.items())
+            ))
+        else:
+            print("  By polygon: none")
+    return result
