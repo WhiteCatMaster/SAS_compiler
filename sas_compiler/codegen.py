@@ -40,7 +40,7 @@ _DISTANCE_STD_METHODS = {"std"}
 CHAR_FUNCS = {
     "upcase", "lowcase", "propcase", "substr", "scan", "put", "strip", "trim",
     "left", "compress", "cats", "catx", "cat", "tranwrd", "ifc", "coalescec",
-    "lpad", "rpad", "strtok",
+    "lpad", "rpad", "strtok", "translate_table", "tran_table",
 }
 
 _FUNC_MAP = {
@@ -59,7 +59,7 @@ _FUNC_MAP = {
 _DIRECT_FUNCS = {
     "substr", "upcase", "lowcase", "propcase", "trim", "strip", "left",
     "compress", "length", "lengthn", "scan", "countw", "cat", "catx",
-    "cats", "tranwrd", "translate", "verify", "prxmatch",
+    "cats", "tranwrd", "translate", "translate_table", "tran_table", "verify", "prxmatch",
     "compbl", "findc", "findw", "dequote",
     "indexc", "indexw", "lpad", "rpad", "strtok", "today", "intck",
     "intnx", "coalesce", "coalescec", "ifn", "ifc", "put", "sas_date",
@@ -588,6 +588,11 @@ class CodeGen:
                 f"{name.upper()}() is not supported in DATA-step expressions: "
                 "this compiler has no persistent informat/format registry"
             )
+        if name == "translate" and len(e.args) == 2 and isinstance(e.args[1], A.BinOp):
+            keyword = e.args[1]
+            if keyword.op == "=" and isinstance(keyword.left, A.Var) and keyword.left.name.lower() == "table":
+                source_code = self.gen_expr(e.args[0], varmap)
+                return f"_r.translate({source_code}, table={self.gen_expr(keyword.right, varmap)})"
         if name in ("lpad", "rpad"):
             if len(e.args) not in (2, 3):
                 raise CodegenError(
@@ -1594,6 +1599,14 @@ class CodeGen:
             self._gen_proc_standard(proc)
         elif name == "stdize":
             self._gen_proc_stdize(proc)
+        elif name == "optex":
+            self._gen_proc_optex(proc)
+        elif name == "timeid":
+            self._gen_proc_timeid(proc)
+        elif name == "trantab":
+            self._gen_proc_trantab(proc)
+        elif name == "ginside":
+            self._gen_proc_ginside(proc)
         elif name == "npar1way":
             self._gen_proc_npar1way(proc)
         elif name == "npvar":
@@ -2318,7 +2331,16 @@ class CodeGen:
         ascending = [not desc for _, desc in by_clause]
         self.w(f"_df = ({self._proc_src(proc, dsname)}).copy()")
         self._gen_proc_filters(proc)
-        self.w(f"_df = _df.sort_values(by={cols!r}, ascending={ascending!r}, kind='mergesort')")
+        sortseq = proc.options.get("sortseq", proc.options.get("trantab"))
+        if sortseq is not None:
+            if sortseq is True or not isinstance(sortseq, str) or not sortseq.strip():
+                raise CodegenError("PROC SORT SORTSEQ= requires a named translation table")
+            self.w(
+                f"_df = _r.apply_translation_table(_df, {cols!r}, {sortseq.strip()!r}, "
+                f"ascending={ascending!r})"
+            )
+        else:
+            self.w(f"_df = _df.sort_values(by={cols!r}, ascending={ascending!r}, kind='mergesort')")
         dupout_raw = proc.options.get("dupout") if isinstance(proc.options.get("dupout"), str) else None
         if proc.options.get("nodupkey"):
             if dupout_raw:
@@ -10122,6 +10144,413 @@ class CodeGen:
             proc.options.get("out") if isinstance(proc.options.get("out"), str) else None,
             out, "_df",
         )
+
+    def _gen_proc_optex(self, proc: A.ProcStep):
+        """Generate a focused D-optimal exact design with PROC OPTEX."""
+        self._validate_proc_options(
+            proc,
+            ("data", "seed", "obs", "firstobs"),
+            "OPTEX",
+        )
+        self._validate_proc_clauses(proc, ("model", "generate", "where"), "OPTEX", "MODEL, GENERATE, WHERE")
+        if not isinstance(proc.options.get("data"), str) or not proc.options.get("data"):
+            raise CodegenError("PROC OPTEX requires DATA=")
+        model_raw = self._clause(proc, "model")
+        if not isinstance(model_raw, str) or not model_raw.strip():
+            raise CodegenError("PROC OPTEX requires a MODEL statement")
+        model_text = re.sub(r"/\*.*?\*/", " ", model_raw, flags=re.S).strip()
+        if "/" in model_text:
+            raise CodegenError(
+                "PROC OPTEX supports only main-effect MODEL terms; "
+                "MODEL options and interactions are not supported"
+            )
+        # A bare whitespace/comma-separated list is the complete focused
+        # grammar.  Reject punctuation instead of silently dropping an
+        # interaction or a response variable.
+        model_for_tokens = model_text.replace(",", " ")
+        model_names = re.findall(r"[A-Za-z_]\w*", model_for_tokens)
+        leftover = re.sub(r"[A-Za-z_]\w*", "", model_for_tokens).strip()
+        if not model_names or leftover or "*" in model_text:
+            raise CodegenError(
+                "PROC OPTEX MODEL accepts numeric main-effect names only; "
+                "interactions and response syntax are not supported"
+            )
+        if len(set(model_names)) != len(model_names):
+            raise CodegenError("PROC OPTEX MODEL variables must be unique")
+
+        generate_raw = self._clause(proc, "generate")
+        if not isinstance(generate_raw, str) or not generate_raw.strip():
+            raise CodegenError("PROC OPTEX requires a GENERATE N=... OUT=... statement")
+        generate_text = self._strip_stmt_keyword(generate_raw, "generate")
+        generate_text = re.sub(r"/\*.*?\*/", " ", generate_text, flags=re.S).strip()
+        if "/" in generate_text:
+            raise CodegenError("PROC OPTEX GENERATE options after '/' are not supported")
+        option_re = re.compile(
+            r"\b(n|out)\s*=\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?|[-+]?\d+)",
+            flags=re.I,
+        )
+        pairs = [(m.group(1).lower(), m.group(2)) for m in option_re.finditer(generate_text)]
+        if not pairs:
+            raise CodegenError("PROC OPTEX GENERATE requires N= and OUT=")
+        remainder = option_re.sub("", generate_text).strip()
+        if remainder:
+            raise CodegenError(
+                "PROC OPTEX GENERATE accepts only N= and OUT= options"
+            )
+        values: dict[str, str] = {}
+        for key, value in pairs:
+            if key in values:
+                raise CodegenError(f"PROC OPTEX GENERATE specifies {key.upper()}= more than once")
+            values[key] = value
+        if "n" not in values or "out" not in values:
+            raise CodegenError("PROC OPTEX GENERATE requires both N= and OUT=")
+        try:
+            design_n = int(values["n"])
+        except (TypeError, ValueError):
+            raise CodegenError("PROC OPTEX GENERATE N= requires a positive integer")
+        if design_n < 1:
+            raise CodegenError("PROC OPTEX GENERATE N= requires a positive integer")
+        out_raw = values["out"]
+        if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?", out_raw):
+            raise CodegenError("PROC OPTEX GENERATE OUT= requires a dataset name")
+        out = normalize_dsname(out_raw)
+        seed_raw = proc.options.get("seed", 1)
+        if seed_raw is True:
+            raise CodegenError("PROC OPTEX SEED= requires an integer")
+        try:
+            seed_value = float(seed_raw)
+        except (TypeError, ValueError, OverflowError):
+            raise CodegenError("PROC OPTEX SEED= requires an integer")
+        if not math.isfinite(seed_value) or not seed_value.is_integer():
+            raise CodegenError("PROC OPTEX SEED= requires an integer")
+        seed = int(seed_value)
+        if seed < 0:
+            raise CodegenError("PROC OPTEX SEED= must be non-negative")
+
+        dsname = self._resolve_ds(proc)
+        self.w(f"_df = ({self._proc_src(proc, dsname)}).copy()")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_df = _r.proc_optex(_df, {model_names!r}, {design_n!r}, seed={seed!r})"
+        )
+        self._store_out(out_raw, out, "_df")
+
+    def _gen_proc_timeid(self, proc: A.ProcStep):
+        """Generate the focused sorted-date TIMEID report."""
+        self._validate_proc_options(
+            proc, ("data", "obs", "firstobs", "interval"), "TIMEID"
+        )
+        self._validate_proc_clauses(proc, ("id", "where"), "TIMEID", "ID, WHERE")
+        id_clause = self._clause(proc, "id")
+        id_var = None
+        clause_interval = None
+        if isinstance(id_clause, str):
+            body = self._strip_stmt_keyword(id_clause, "id")
+            body = re.sub(r"/\*.*?\*/", " ", body, flags=re.S).strip()
+            match = re.match(r"^([A-Za-z_]\w*)(.*)$", body, flags=re.S)
+            if not match:
+                raise CodegenError("PROC TIMEID ID requires a date/datetime variable")
+            id_var = match.group(1).lower()
+            tail = match.group(2).strip()
+            if tail:
+                interval_match = re.fullmatch(
+                    r"interval\s*=\s*([A-Za-z_]\w*)", tail, flags=re.I
+                )
+                if not interval_match:
+                    raise CodegenError(
+                        "PROC TIMEID ID accepts only INTERVAL=DAY|WEEK|MONTH|QTR|YEAR"
+                    )
+                clause_interval = interval_match.group(1).upper()
+        elif id_clause:
+            names = [n for n, _ in id_clause]
+            if len(names) != 1:
+                raise CodegenError("PROC TIMEID ID requires exactly one date/datetime variable")
+            id_var = str(names[0]).lower()
+        if not id_var:
+            raise CodegenError("PROC TIMEID requires an ID date/datetime statement")
+
+        option_interval = proc.options.get("interval")
+        if option_interval is None:
+            option_interval = None
+        elif option_interval is True or not str(option_interval).strip():
+            raise CodegenError("PROC TIMEID INTERVAL= requires an interval name")
+        else:
+            option_interval = str(option_interval).strip().upper()
+        if clause_interval is not None and option_interval is not None:
+            raise CodegenError("PROC TIMEID INTERVAL= may be specified only once")
+        interval = clause_interval or option_interval
+        if interval is not None and interval not in ("DAY", "WEEK", "MONTH", "QTR", "YEAR"):
+            raise CodegenError(
+                f"PROC TIMEID INTERVAL={interval} is not supported "
+                "(supported: DAY, WEEK, MONTH, QTR, YEAR)"
+            )
+        dsname = self._resolve_ds(proc)
+        self.w(f"_df = ({self._proc_src(proc, dsname)}).copy()")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_r.proc_timeid(_df, {id_var!r}, interval={interval!r})"
+        )
+
+    def _gen_proc_trantab(self, proc: A.ProcStep):
+        """Generate focused named TRANSLATE table definitions."""
+        self._validate_proc_options(proc, ("table", "name"), "TRANTAB")
+        clauses = [payload for key, payload in proc.clauses if key == "translate"]
+        if not clauses:
+            raise CodegenError("PROC TRANTAB requires a TRANSLATE statement")
+        unknown = [key for key, _payload in proc.clauses if key != "translate"]
+        if unknown:
+            raise CodegenError(
+                "PROC TRANTAB: unsupported "
+                + ", ".join(sorted({str(key).upper() for key in unknown}))
+                + " statement; supported statements are TRANSLATE"
+            )
+
+        def read_literal(text: str, label: str) -> str:
+            value = text.strip()
+            if not value:
+                raise CodegenError(f"PROC TRANTAB {label} mapping is empty")
+            # SAS doubled quotes are not Python string escapes.
+            if value.startswith("'") and value.endswith("'"):
+                value = value.replace("''", "'")
+            elif value.startswith('"') and value.endswith('"'):
+                value = value.replace('""', '"')
+            if value[:1] in ("'", '"'):
+                quote = value[0]
+                if len(value) < 2 or value[-1] != quote:
+                    raise CodegenError(f"PROC TRANTAB {label} mapping is not a valid string literal")
+                # SAS represents an embedded quote by doubling it.  Decode
+                # that form directly rather than feeding it to Python's
+                # different backslash/escape rules.
+                return value[1:-1].replace(quote * 2, quote)
+            if re.fullmatch(r"[A-Za-z_]\w*", value):
+                return value
+            raise CodegenError(
+                f"PROC TRANTAB {label} mapping must be a quoted string or simple name"
+            )
+
+        def read_value(text: str, position: int = 0):
+            while position < len(text) and text[position].isspace():
+                position += 1
+            if position >= len(text):
+                raise CodegenError("PROC TRANTAB TRANSLATE is missing a mapping value")
+            if text[position] == "(":
+                depth = 0
+                end = None
+                quote = None
+                index = position
+                while index < len(text):
+                    char = text[index]
+                    if quote is not None:
+                        if char == quote:
+                            if index + 1 < len(text) and text[index + 1] == quote:
+                                index += 2
+                                continue
+                            quote = None
+                        index += 1
+                        continue
+                    if char in ("'", '"'):
+                        quote = char
+                    elif char == "(":
+                        depth += 1
+                    elif char == ")":
+                        depth -= 1
+                        if depth == 0:
+                            end = index
+                            break
+                    index += 1
+                if end is None:
+                    raise CodegenError("PROC TRANTAB TRANSLATE has an unterminated parenthesized mapping")
+                return text[position + 1:end].strip(), end + 1
+            if text[position] in ("'", '"'):
+                quote = text[position]
+                end = position + 1
+                while end < len(text):
+                    if text[end] == quote:
+                        if end + 1 < len(text) and text[end + 1] == quote:
+                            end += 2
+                            continue
+                        return text[position:end + 1], end + 1
+                    end += 1
+                raise CodegenError("PROC TRANTAB TRANSLATE has an unterminated string mapping")
+            end = position
+            while end < len(text) and not text[end].isspace():
+                end += 1
+            return text[position:end], end
+
+        default_name = proc.options.get("table") or proc.options.get("name") or "default"
+        if not isinstance(default_name, str) or not re.fullmatch(r"[A-Za-z_]\w*", default_name):
+            raise CodegenError("PROC TRANTAB TABLE= requires a one-level name")
+        default_name = default_name.lower()
+
+        for raw in clauses:
+            text = self._strip_stmt_keyword(raw, "translate")
+            text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S).strip()
+            first_open = text.find("(")
+            if first_open < 0:
+                # Also accept the compact keyword form
+                # ``TRANSLATE [name] FROM='...' TO='...'``.  The
+                # parenthesized form above remains the documented spelling;
+                # this branch is useful when a table is generated from
+                # another NLS tool.
+                from_match = re.search(r"(?is)\bfrom\s*=", text)
+                to_match = re.search(r"(?is)\bto\s*=", text)
+                if not from_match or not to_match or to_match.start() < from_match.end():
+                    raise CodegenError(
+                        "PROC TRANTAB TRANSLATE requires the form TRANSLATE [name] (from) TO (to)"
+                    )
+                prefix = text[:from_match.start()].strip()
+                if prefix.lower() in ("from", "from="):
+                    prefix = ""
+                if prefix:
+                    prefix_match = re.fullmatch(
+                        r"(?:table\s*=\s*)?([A-Za-z_]\w*)", prefix, flags=re.I
+                    )
+                    if not prefix_match:
+                        raise CodegenError("PROC TRANTAB TRANSLATE table name is invalid")
+                    table_name = prefix_match.group(1).lower()
+                else:
+                    table_name = default_name
+                from_text, after_from = read_value(text, from_match.end())
+                tail = text[after_from:]
+                tail_from = re.search(r"(?is)\bto\s*=", tail)
+                if not tail_from:
+                    raise CodegenError("PROC TRANTAB TRANSLATE requires TO=...")
+                to_text, after_to = read_value(tail, tail_from.end())
+                if tail[after_to:].strip():
+                    raise CodegenError("PROC TRANTAB TRANSLATE has trailing text")
+                from_value = read_literal(from_text, "FROM")
+                to_value = read_literal(to_text, "TO")
+                if len(from_value) > 256 or len(to_value) > 256:
+                    raise CodegenError("PROC TRANTAB translation mappings cannot exceed 256 characters")
+                self.w(
+                    f"_r.proc_trantab({table_name!r}, {from_value!r}, {to_value!r})"
+                )
+                continue
+            prefix = text[:first_open].strip()
+            if prefix and prefix.lower() not in ("from", "from="):
+                # Accept ``name (from) TO (to)`` as well as the explicit
+                # ``name FROM (from) TO (to)`` spelling.  A bare ``from``
+                # before the first value is a keyword, not a table name.
+                prefix_match = re.fullmatch(
+                    r"(?:table\s*=\s*)?([A-Za-z_]\w*)(?:\s+from\s*=?\s*)?", prefix, flags=re.I
+                )
+                if not prefix_match:
+                    raise CodegenError("PROC TRANTAB TRANSLATE table name is invalid")
+                table_name = prefix_match.group(1).lower()
+            else:
+                table_name = default_name
+            try:
+                from_text, position = read_value(text, first_open)
+            except CodegenError:
+                raise
+            rest = text[position:].strip()
+            if not rest:
+                raise CodegenError("PROC TRANTAB TRANSLATE requires TO (to)")
+            rest_match = re.match(r"(?is)^(to|from)\s*(?:=\s*)?(.*)$", rest)
+            if not rest_match:
+                raise CodegenError("PROC TRANTAB TRANSLATE requires TO (to)")
+            keyword = rest_match.group(1).lower()
+            value_text = rest_match.group(2).strip()
+            if keyword == "from":
+                try:
+                    _, after_from = read_value(value_text)
+                except CodegenError:
+                    raise
+                tail = value_text[after_from:].strip()
+                tail_match = re.match(r"(?is)^to\s*(?:=\s*)?(.*)$", tail)
+                if not tail_match:
+                    raise CodegenError("PROC TRANTAB TRANSLATE requires TO (to)")
+                to_text_raw = tail_match.group(1).strip()
+            else:
+                to_text_raw = value_text
+            try:
+                to_text, after_to = read_value(to_text_raw)
+            except CodegenError:
+                raise
+            if to_text_raw[after_to:].strip():
+                raise CodegenError("PROC TRANTAB TRANSLATE has trailing text after TO mapping")
+            from_value = read_literal(from_text, "FROM")
+            to_value = read_literal(to_text, "TO")
+            if len(from_value) > 256 or len(to_value) > 256:
+                raise CodegenError("PROC TRANTAB translation mappings cannot exceed 256 characters")
+            self.w(
+                f"_r.proc_trantab({table_name!r}, {from_value!r}, {to_value!r})"
+            )
+
+    def _gen_proc_ginside(self, proc: A.ProcStep):
+        """Generate the focused point-in-polygon PROC GINSIDE step."""
+        self._validate_proc_options(
+            proc,
+            (
+                "data", "map", "polygon", "polygons", "out",
+                "includeborder", "insideonly", "obs", "firstobs",
+            ),
+            "GINSIDE",
+        )
+        self._validate_proc_clauses(proc, ("id", "x", "y", "where"), "GINSIDE", "ID, X, Y, WHERE")
+        id_clause = self._clause(proc, "id")
+        if isinstance(id_clause, str):
+            id_text = self._strip_stmt_keyword(id_clause, "id")
+            id_names = re.findall(r"[A-Za-z_]\w*", id_text)
+            if not id_names or re.sub(r"[A-Za-z_]\w*", "", id_text).strip():
+                raise CodegenError("PROC GINSIDE ID accepts one polygon ID variable")
+        elif id_clause:
+            id_names = [n for n, _ in id_clause]
+        else:
+            id_names = []
+        if len(id_names) != 1:
+            raise CodegenError("PROC GINSIDE requires exactly one ID polygon variable")
+
+        def coordinate(key: str) -> str:
+            raw = self._clause(proc, key)
+            if not isinstance(raw, str):
+                raise CodegenError(f"PROC GINSIDE requires an {key.upper()} statement")
+            text = self._strip_stmt_keyword(raw, key)
+            text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S).strip()
+            if not re.fullmatch(r"[A-Za-z_]\w*", text):
+                raise CodegenError(
+                    f"PROC GINSIDE {key.upper()} accepts one coordinate variable name"
+                )
+            return text.lower()
+
+        x_name = coordinate("x")
+        y_name = coordinate("y")
+        if "data" in proc.options and (
+            not isinstance(proc.options.get("data"), str)
+            or not proc.options.get("data", "").strip()
+        ):
+            raise CodegenError("PROC GINSIDE DATA= requires a dataset name")
+        map_values = [
+            (key, proc.options[key])
+            for key in ("map", "polygon", "polygons")
+            if key in proc.options
+        ]
+        for key, value in map_values:
+            if not isinstance(value, str) or not value.strip():
+                raise CodegenError(f"PROC GINSIDE {key.upper()}= requires a dataset name")
+        if len({str(value).lower() for _key, value in map_values}) > 1:
+            raise CodegenError("PROC GINSIDE specifies more than one polygon dataset option")
+        dsname = self._resolve_ds(proc)
+        map_key = map_values[0][0] if map_values else None
+        if map_key is None:
+            map_expr = "None"
+        else:
+            map_expr, _flat = self._src_for_option(proc, map_key)
+        out_raw = proc.options.get("out")
+        if out_raw is not None and (
+            not isinstance(out_raw, str) or not out_raw.strip()
+        ):
+            raise CodegenError("PROC GINSIDE OUT= requires a dataset name")
+        out = normalize_dsname(out_raw) if out_raw else dsname
+        self.w(f"_df = ({self._proc_src(proc, dsname)}).copy()")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_df = _r.proc_ginside(_df, {map_expr}, datasets=_DS, "
+            f"id_var={id_names[0]!r}, x_var={x_name!r}, y_var={y_name!r}, "
+            f"include_border={bool(proc.options.get('includeborder'))!r}, "
+            f"inside_only={bool(proc.options.get('insideonly'))!r})"
+        )
+        self._store_out(out_raw, out, "_df")
 
     def _gen_proc_hpbin(self, proc: A.ProcStep):
         dsname = self._resolve_ds(proc)
