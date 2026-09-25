@@ -1578,9 +1578,17 @@ class CodeGen:
                     row[name] = raw
                 else:
                     try:
-                        row[name] = float(raw)
+                        val = float(raw)
                     except ValueError:
-                        row[name] = float("nan")
+                        val = float("nan")
+                    # A DATALINES value too large for a double (e.g. 1e400)
+                    # has no SAS representation. Reading it as infinity would
+                    # put a value no SAS numeric column can hold into the
+                    # dataset, so it becomes missing here -- the same
+                    # complete-case exclusion SAS applies to a missing.
+                    if val == float("inf") or val == float("-inf"):
+                        val = float("nan")
+                    row[name] = val
             rows.append(row)
         return rows
 

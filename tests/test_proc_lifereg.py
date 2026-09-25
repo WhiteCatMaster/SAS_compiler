@@ -340,28 +340,41 @@ proc lifereg data=src; model time=x; run;
     with pytest.raises(RuntimeError, match="numeric"):
         run_sas(char)
 
-    # Build an explicit non-finite source row because the ordinary SAS missing
-    # marker maps to NaN and is intentionally dropped.
-    inf = """
+    # A non-finite value can no longer reach a PROC through a DATA step: a
+    # DATALINES constant too large for a double and an arithmetic overflow are
+    # both read as missing, exactly as SAS treats them, and are dropped by the
+    # complete-case filter. The guard is still exercised directly, so assert
+    # it at the unit level rather than through a program that can no longer
+    # produce the condition.
+    import pandas as _pd
+    from sas_compiler import runtime as _rt
+
+    with pytest.raises(RuntimeError, match="non-finite"):
+        _rt.proc_lifereg_fit(
+            _pd.DataFrame({"time": [1.0, 2.0, float("inf")], "x": [0.0, 1.0, 2.0]}),
+            time_var="time",
+            xs=["x"],
+        )
+
+    # The user-visible consequence: an overflowed value is read as missing, so
+    # it is excluded by the complete-case filter rather than kept as infinity.
+    overflow = """
 data src;
-  input time x;
+  input x;
   datalines;
-1e400 0
-2 1
-3 2
-4 3
-5 4
-6 5
-7 6
-8 7
-9 8
-10 9
+1
+2
+3
 ;
 run;
-proc lifereg data=src; model time=x; run;
+data src2;
+  set src;
+  y = 1e308 * 10;
+run;
+proc lifereg data=src2; model y=x; run;
 """
-    with pytest.raises(RuntimeError, match="non-finite"):
-        run_sas(inf)
+    with pytest.raises(RuntimeError, match="no complete observations"):
+        run_sas(overflow)
 
 
 def test_public_compile_source_pipeline_contains_lifereg_call():

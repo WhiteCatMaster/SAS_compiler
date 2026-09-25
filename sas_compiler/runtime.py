@@ -706,12 +706,22 @@ def sdiv(a, b):
 
 
 def spow(a, b):
+    """SAS `**`: a real result, or missing.
+
+    Python's float `**` returns a *complex* number for a negative base with a
+    fractional exponent -- `(-8) ** (1/3)` is `1+1.732j`. SAS has no complex
+    type, so such a result is missing, and letting the complex value through
+    would put it in a numeric column.
+    """
     try:
         if is_missing(a) or is_missing(b):
             return MISSING
-        return float(a) ** float(b)
-    except (TypeError, ValueError, OverflowError):
+        val = float(a) ** float(b)
+    except (TypeError, ValueError, OverflowError, ZeroDivisionError):
         return MISSING
+    if isinstance(val, complex):
+        return MISSING
+    return val
 
 
 def concat(a, b) -> str:
@@ -2560,6 +2570,62 @@ def read_infile_columns(path, items, firstobs=1, obs=None):
 
 
 # ---------------- output finalization ----------------
+def _sas_numeric_columns(df: pd.DataFrame) -> list:
+    """Columns of ``df`` that hold SAS numeric values.
+
+    A SAS numeric column can only be a real number or missing, so any column
+    holding a non-numeric Python object is a character column and is left
+    alone.  Genuine object-typed numeric columns (e.g. one built from mixed
+    input) are included so their infinities are still cleaned.
+    """
+    cols = []
+    for c in df.columns:
+        dt = df[c].dtype
+        # A boolean column is not a SAS numeric (SAS has no boolean type, and
+        # True/False must never be coerced to 1/0 by the overflow sweep).
+        # Note is_numeric_dtype() is itself True for bool dtypes, so the
+        # bool test has to come first and exclude them.
+        if pd.api.types.is_bool_dtype(dt):
+            continue
+        if pd.api.types.is_numeric_dtype(dt):
+            cols.append(c)
+        elif dt == object:
+            # Only treat as numeric if every non-missing value is a real.
+            vals = df[c].dropna().tolist()
+            if vals and all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals
+            ):
+                cols.append(c)
+    return cols
+
+
+def _replace_infinities(df: pd.DataFrame) -> pd.DataFrame:
+    """Turn overflow results in numeric columns into missing, as SAS does.
+
+    Python arithmetic overflows to infinity where SAS yields missing
+    (``1e308 + 1e308``), and an infinity is not a value a SAS numeric column
+    can hold. Cleaning at the dataset boundary catches every arithmetic path --
+    the inlined ``+``/``-``/``*`` operators included -- without threading an
+    overflow check through each one.
+
+    An infinity that arrived as *overflow from arithmetic* is what this
+    converts to missing.  An infinity written as a literal in the source (a
+    ``1e400`` in a DATALINES record) is also converted: SAS has no
+    representation for either, and a numeric column should never hold an
+    infinity.  PROCs that need to diagnose malformed input do so on the
+    *source text* rather than on a stored infinity.
+    """
+    for c in _sas_numeric_columns(df):
+        col = df[c]
+        if col.dtype == object:
+            df[c] = pd.to_numeric(col, errors="coerce")
+        values = df[c].to_numpy(dtype="float64", na_value=np.nan)
+        mask = np.isinf(values)
+        if mask.any():
+            df.loc[mask, c] = np.nan
+    return df
+
+
 def finalize_dataset(rows, keep=None, drop=None, rename=None, fallback_cols=None) -> pd.DataFrame:
     if not rows:
         if keep:
@@ -2570,7 +2636,7 @@ def finalize_dataset(rows, keep=None, drop=None, rename=None, fallback_cols=None
             cols = []
         df = pd.DataFrame(columns=cols)
     else:
-        df = pd.DataFrame(rows)
+        df = _replace_infinities(pd.DataFrame(rows))
     if keep:
         present = [c for c in keep if c in df.columns]
         df = df[present]

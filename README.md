@@ -104,6 +104,20 @@ A few small but load-bearing fixes are worth calling out for contributors:
   See "Comparison semantics" below and
   `tests/test_comparison_semantics.py`.
 
+* **Complex and infinite values leaked into numeric columns**
+  (`sas_compiler/runtime.py`, `sas_compiler/codegen.py`): SAS numerics are
+  64-bit doubles with no complex type, but `**` returned Python's complex
+  result for a negative base with a fractional exponent, so
+  `(-8) ** (1/3)` put `1+1.732j` into a numeric column. `spow` now returns
+  missing for any non-real result. Separately, Python arithmetic overflows
+  where SAS yields missing (`1e308 + 1e308` produced `inf`), so
+  `finalize_dataset` now converts infinities to missing in numeric columns —
+  cleaning at that boundary covers the `+`/`-`/`*` operators codegen inlines
+  as plain Python, without threading a check through each. A `DATALINES`
+  value too large for a double (`1e400`) is likewise read as missing. The
+  sweep skips character and boolean columns, so `True`/`False` is never
+  coerced to `1`/`0`.
+
 * **Character functions returned `'.'` for a missing argument**
   (`sas_compiler/runtime.py`): `sas_text` renders a numeric missing as `'.'`,
   which is correct when a number is being *formatted* (`PUT`), but wrong
@@ -165,7 +179,7 @@ Verify locally:
 ```
 .venv/bin/python -m sas_compiler.cli examples/basics.sas --run
 .venv/bin/python -m sas_compiler.cli no_such_file.sas --run; echo $?
-.venv/bin/python -m pytest tests/test_string_count_find.py tests/test_comparison_semantics.py tests/test_date_intervals.py tests/test_row_initialization.py tests/test_char_missing.py -q
+.venv/bin/python -m pytest tests/test_string_count_find.py tests/test_comparison_semantics.py tests/test_date_intervals.py tests/test_row_initialization.py tests/test_char_missing.py tests/test_numeric_overflow.py -q
 ```
 
 ## What's supported
@@ -352,6 +366,14 @@ and `IN` all share one comparison core, so they share one set of SAS rules:
   runtime, a documented simplification of SAS's distinction between a blank
   character value and a true missing; a real numeric `0` is never mistaken
   for either. See `tests/test_char_missing.py`.
+- **A numeric column never holds a complex number or an infinity.** `**` with
+  a negative base and a fractional exponent is missing rather than the
+  `1+1.732j` Python computes, and arithmetic that overflows (`1e308 + 1e308`,
+  `2 ** 1024`) is missing rather than `inf`, matching SAS. A `DATALINES` value
+  too large for a double (`1e400`) is read as missing for the same reason.
+  Boolean columns are exempt from the overflow sweep, so a comparison result
+  stays `True`/`False` instead of being coerced to `1`/`0`.
+  See `tests/test_numeric_overflow.py`.
 
 ### Row initialization and BY groups
 
