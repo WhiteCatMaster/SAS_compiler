@@ -164,7 +164,8 @@ def test_quarter_intervals(capsys):
     assert row["q"] == 1.0
     from datetime import date
 
-    assert row["d"] == float((date(2010, 4, 1) - date(1960, 1, 1)).days)
+    # INTNX keeps the day-of-month: 15FEB + 1 quarter is 15APR, not 01APR.
+    assert row["d"] == float((date(2010, 4, 15) - date(1960, 1, 1)).days)
 
 
 def test_sort_dupout(capsys):

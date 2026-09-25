@@ -104,12 +104,25 @@ A few small but load-bearing fixes are worth calling out for contributors:
   See "Comparison semantics" below and
   `tests/test_comparison_semantics.py`.
 
-Verify all four locally:
+* **`INTNX`/`INTCK` used the wrong interval boundaries**
+  (`sas_compiler/runtime.py`, `sas_compiler/macro.py`): `INTNX` discarded the
+  day-of-month and returned the first day of the target period, so
+  `intnx('month', '15JAN2010'd, 1)` gave `01FEB2010` where SAS gives
+  `15FEB2010`, and `intnx('qtr', '15FEB2010'd, 1)` gave `01APR2010` instead
+  of `15APR2010`. It also advanced weeks by seven days, landing on the same
+  weekday rather than the Sunday that bounds a SAS week, and never clamped
+  to the last valid day of the target month. `INTCK` computed weeks as
+  `days // 7`, so `intck('week', '01JAN2010'd, '10JAN2010'd)` reported `1`
+  instead of `2`. Both now share one interval-boundary implementation, and
+  the previously duplicated macro `%SYSFUNC` copy was corrected to match.
+  See "Date interval functions" below and `tests/test_date_intervals.py`.
+
+Verify locally:
 
 ```
 .venv/bin/python -m sas_compiler.cli examples/basics.sas --run
 .venv/bin/python -m sas_compiler.cli no_such_file.sas --run; echo $?
-.venv/bin/python -m pytest tests/test_string_count_find.py tests/test_comparison_semantics.py -q
+.venv/bin/python -m pytest tests/test_string_count_find.py tests/test_comparison_semantics.py tests/test_date_intervals.py -q
 ```
 
 ## What's supported
@@ -212,7 +225,8 @@ arguments or the current PDV's key-variable values when omitted), a
 table-lookup pattern without a separate HASH object, date/time/datetime
 literals (`'01JAN2010'd`, `'12:34't`, `'01JAN2010:12:34:56'dt`),
 `TITLE`/`FOOTNOTE` (shown on `PROC PRINT` output), and a broad function
-library (string,
+library (date-interval semantics are described under
+"Date interval functions" below; string,
 numeric, date, `LAG`, `DIF`, `IFN`/`IFC`, `COALESCE`,
 `TRANSLATE`, `VERIFY`, `PRXMATCH`, `COMPBL`, `REVERSE`, `QUOTE`,
 `DEQUOTE`, `FINDC`, `FINDW`, etc).
@@ -287,6 +301,39 @@ and `IN` all share one comparison core, so they share one set of SAS rules:
   `IN` renders the number as SAS text (`1.0` becomes `'1'`, so `1.0 IN ('1')`
   is true), while the ordinary comparison operators use Python's `str`
   (`1.0` becomes `'1.0'`). Prefer comparing like types.
+
+### Date interval functions
+
+`INTNX` and `INTCK` follow SAS's two easily-confused rules:
+
+- `INTNX(interval, start, n)` with the default alignment keeps the
+  **day-of-month**, so `intnx('month', '15JAN2010'd, 1)` is `15FEB2010` and
+  not `01FEB2010`. `week` is the exception — SAS weeks begin on Sunday, so
+  the result is always a Sunday: advancing one week from Friday `15JAN2010`
+  gives Sunday `17JAN2010`, and from Friday `01JAN2010` gives Sunday
+  `03JAN2010`. `month` and `year`
+  advance the same-named period keeping the day (and month, for `year`);
+  `qtr` and `semiyear` land on the first month of the target period with the
+  original day-of-month, matching the canonical SAS example
+  `intnx('qtr', '15FEB2010'd, 1)` = `15APR2010`. The day is clamped to the
+  last valid day of the target month, so `intnx('month', '31JAN2010'd, 1)` is
+  `28FEB2010` (`29FEB` in a leap year) and `intnx('year', '29FEB2012'd, 1)`
+  is `28FEB2013`.
+- `INTCK(interval, start, end)` counts the interval **boundaries** inside
+  `(start, end]` — not elapsed days divided by the interval length. Week
+  boundaries are Sundays, so `intck('week', '01JAN2010'd, '10JAN2010'd)` is
+  `2` (crossing 03JAN and 10JAN) rather than the `1` a `days // 7`
+  calculation gives. `day` is the exception: it counts whole days and, as in
+  SAS, is **signed** when `end` precedes `start`; the coarser intervals count
+  boundaries and so return `0` for a reversed span.
+- The two are consistent by construction: `intck(unit, a, b)` equals the
+  number of `n > 0` for which `intnx(unit, a, n) <= b`.
+- The macro `%SYSFUNC(INTCK(...))`/`%SYSFUNC(INTNX(...))` path implements
+  the same rules. It is a mirrored standalone copy rather than a call into
+  `runtime.py`, because the macro processor is the pipeline's first pass and
+  deliberately avoids importing the pandas/duckdb runtime; the two are kept in
+  step by `tests/test_date_intervals.py`, which asserts they agree.
+  See `tests/test_date_intervals.py`.
 - The colon/truncated-comparison operators `=:`, `^=:`/`~=:`, `<:`, `>:`,
   `<=:`, and `>=:` — plus their keyword spellings `EQ:`, `NE:`, `LT:`, `GT:`,
   `LE:`, `GE:` — compare only up to the length of the shorter operand, which

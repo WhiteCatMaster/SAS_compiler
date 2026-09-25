@@ -8,6 +8,7 @@ calls into this module.
 from __future__ import annotations
 
 import atexit
+import calendar
 import csv
 import html as _html
 import itertools
@@ -1981,7 +1982,72 @@ def weekday_(sasnum):
     return float(d.isoweekday() % 7 + 1) if d else MISSING
 
 
+def _sas_sunday(d: date) -> date:
+    """Most recent Sunday at or before ``d`` (SAS's default WEEKDAY=1)."""
+    return d - timedelta(days=d.isoweekday() % 7)
+
+
+def _add_months_clamped(d: date, months: int) -> date:
+    """Shift ``d`` by whole months, clamping to the last valid day.
+
+    SAS keeps the day-of-month when it exists in the target month and falls
+    back to that month's last day when it does not, so 31JAN + 1 month is
+    28FEB (or 29FEB) rather than an invalid date.
+    """
+    total = d.year * 12 + (d.month - 1) + months
+    y, m = divmod(total, 12)
+    m += 1
+    return date(y, m, min(d.day, calendar.monthrange(y, m)[1]))
+
+
+def _clamp_day(first_of_month: date, day: int) -> date:
+    """Return ``day`` of ``first_of_month``'s month, clamped to its length."""
+    return first_of_month.replace(day=min(day, calendar.monthrange(first_of_month.year, first_of_month.month)[1]))
+
+
+def _intnx_date(interval: str, d: date, n: int):
+    """SAS INTNX with the default alignment, or ``None`` for an unknown unit.
+
+    With the default alignment SAS keeps the day-of-month, so
+    INTNX('month', 15JAN2020, 1) is 15FEB2020 and not the first of the month.
+    The day is clamped to the last valid day of the target month, so 31JAN
+    plus one month is 28FEB (29FEB in a leap year).
+
+    ``week`` is special because its boundaries are Sundays, so the result is a
+    Sunday rather than the same weekday.
+
+    ``month`` and ``year`` advance the same-named period, keeping day-of-month
+    (and month, for ``year``).  ``qtr`` and ``semiyear`` instead land on the
+    first month of the target period with the original day-of-month, which is
+    what the canonical SAS example shows: INTNX('qtr', 15FEB2020, 1) is
+    15APR2020, not 15MAY2020.
+    """
+    if interval == "day":
+        return d + timedelta(days=n)
+    if interval == "week":
+        return _sas_sunday(d) + timedelta(weeks=n)
+    if interval == "month":
+        return _add_months_clamped(d, n)
+    if interval == "year":
+        return _add_months_clamped(d, 12 * n)
+    if interval in ("qtr", "quarter"):
+        total = d.year * 4 + (d.month - 1) // 3 + n
+        y, q = divmod(total, 4)
+        return _clamp_day(date(y, q * 3 + 1, 1), d.day)
+    if interval in ("semiyear", "halfyear"):
+        total = d.year * 2 + (d.month - 1) // 6 + n
+        y, h = divmod(total, 2)
+        return _clamp_day(date(y, h * 6 + 1, 1), d.day)
+    return None
+
+
 def intck(interval, start, end):
+    """SAS INTCK: how many whole ``interval`` boundaries lie in (start, end].
+
+    ``day`` counts whole days and, as in SAS, is signed when ``end`` precedes
+    ``start``.  Every coarser interval counts boundaries, so a negative span
+    yields 0 rather than a negative count.
+    """
     d1, d2 = _to_date(start), _to_date(end)
     if not d1 or not d2:
         return MISSING
@@ -1989,16 +2055,21 @@ def intck(interval, start, end):
     if interval == "day":
         return float((d2 - d1).days)
     if interval == "week":
-        return float((d2 - d1).days // 7)
-    if interval == "month":
-        return float((d2.year - d1.year) * 12 + (d2.month - d1.month))
-    if interval in ("qtr", "quarter"):
-        return float((d2.year - d1.year) * 4 + ((d2.month - 1) // 3 - (d1.month - 1) // 3))
-    if interval in ("semiyear", "halfyear"):
-        return float((d2.year - d1.year) * 2 + ((d2.month - 1) // 6 - (d1.month - 1) // 6))
-    if interval == "year":
-        return float(d2.year - d1.year)
-    return MISSING
+        # Boundaries are Sundays; count the Sundays in (d1, d2].
+        return float(max(0, (d2 - _sas_sunday(d1)).days // 7))
+    step = {"month": 1, "quarter": 3, "qtr": 3, "semiyear": 6, "halfyear": 6, "year": 12}.get(interval)
+    if step is None:
+        return MISSING
+    # INTNX is monotone in n, so seed with a calendar-difference estimate and
+    # then walk to the exact count.  The estimate is only ever off when the
+    # start's day-of-month gets clamped in a target month, so this converges
+    # in a couple of steps regardless of how far apart the dates are.
+    n = max(0, ((d2.year - d1.year) * 12 + (d2.month - d1.month)) // step)
+    while _intnx_date(interval, d1, n + 1) <= d2:
+        n += 1
+    while n > 0 and _intnx_date(interval, d1, n) > d2:
+        n -= 1
+    return float(n)
 
 
 def intnx(interval, start, n, alignment=None):
@@ -2006,27 +2077,8 @@ def intnx(interval, start, n, alignment=None):
     if not d:
         return MISSING
     interval = interval.strip().lower()
-    n = int(n)
-    if interval == "day":
-        d2 = d + timedelta(days=n)
-    elif interval == "week":
-        d2 = d + timedelta(weeks=n)
-    elif interval == "month":
-        total = d.year * 12 + (d.month - 1) + n
-        y, m = divmod(total, 12)
-        day = 1
-        d2 = date(y, m + 1, day)
-    elif interval in ("qtr", "quarter"):
-        total = d.year * 4 + (d.month - 1) // 3 + n
-        y, q = divmod(total, 4)
-        d2 = date(y, q * 3 + 1, 1)
-    elif interval in ("semiyear", "halfyear"):
-        total = d.year * 2 + (d.month - 1) // 6 + n
-        y, h = divmod(total, 2)
-        d2 = date(y, h * 6 + 1, 1)
-    elif interval == "year":
-        d2 = date(d.year + n, d.month, 1)
-    else:
+    d2 = _intnx_date(interval, d, int(n))
+    if d2 is None:
         return MISSING
     return float((d2 - SAS_EPOCH).days)
 

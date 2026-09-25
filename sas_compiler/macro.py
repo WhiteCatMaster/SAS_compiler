@@ -47,6 +47,57 @@ _KEYWORDS = {
 }
 
 
+def _macro_add_months_clamped(d: datetime.date, months: int) -> datetime.date:
+    """Shift ``d`` by whole months, clamping to the last valid day.
+
+    Mirrors ``runtime._add_months_clamped``; see the note on the INTCK branch
+    in ``_do_sysfunc`` for why the two are duplicated rather than shared.
+    """
+    total = d.year * 12 + (d.month - 1) + months
+    y, m = divmod(total, 12)
+    m += 1
+    if m == 12:
+        last = 31
+    else:
+        last = (datetime.date(y, m + 1, 1) - datetime.timedelta(days=1)).day
+    return datetime.date(y, m, min(d.day, last))
+
+
+def _macro_intnx_date(unit: str, d: datetime.date, n: int):
+    """SAS INTNX with the default alignment, or ``None`` for an unknown unit.
+
+    SAS keeps the day-of-month, so INTNX('month', 15JAN2020, 1) is 15FEB2020.
+    WEEK boundaries are Sundays.  QTR/SEMIYEAR land on the first month of the
+    target period with the original day-of-month, so INTNX('qtr', 15FEB2020, 1)
+    is 15APR2020.  See ``runtime._intnx_date`` for the full rationale.
+    """
+    if unit == "day":
+        return d + datetime.timedelta(days=n)
+    if unit == "week":
+        return (d - datetime.timedelta(days=d.isoweekday() % 7)) + datetime.timedelta(weeks=n)
+    if unit == "month":
+        return _macro_add_months_clamped(d, n)
+    if unit == "year":
+        return _macro_add_months_clamped(d, 12 * n)
+    if unit in ("qtr", "quarter"):
+        total = d.year * 4 + (d.month - 1) // 3 + n
+        y, q = divmod(total, 4)
+        first = datetime.date(y, q * 3 + 1, 1)
+        return first.replace(day=min(d.day, _macro_days_in_month(first)))
+    if unit in ("semiyear", "halfyear"):
+        total = d.year * 2 + (d.month - 1) // 6 + n
+        y, h = divmod(total, 2)
+        first = datetime.date(y, h * 6 + 1, 1)
+        return first.replace(day=min(d.day, _macro_days_in_month(first)))
+    return None
+
+
+def _macro_days_in_month(d: datetime.date) -> int:
+    if d.month == 12:
+        return 31
+    return (datetime.date(d.year, d.month + 1, 1) - datetime.timedelta(days=1)).day
+
+
 @dataclass
 class MacroDef:
     name: str
@@ -1336,16 +1387,25 @@ class MacroProcessor:
             d2 = self._sas_days_to_date(strip(fargs[2]))
             if not d1 or not d2:
                 return "."
+            # Keep in step with runtime.intck -- this module is a standalone
+            # first pass and deliberately does not import the runtime, so the
+            # two implementations are mirrored rather than shared.
             if unit == "day":
                 result = str((d2 - d1).days)
             elif unit == "week":
-                result = str((d2 - d1).days // 7)
-            elif unit == "month":
-                result = str((d2.year - d1.year) * 12 + (d2.month - d1.month))
-            elif unit == "year":
-                result = str(d2.year - d1.year)
+                sunday = d1 - datetime.timedelta(days=d1.isoweekday() % 7)
+                result = str(max(0, (d2 - sunday).days // 7))
             else:
-                result = "."
+                step = {"month": 1, "quarter": 3, "qtr": 3,
+                        "semiyear": 6, "halfyear": 6, "year": 12}.get(unit)
+                if step is None:
+                    return "."
+                n = max(0, ((d2.year - d1.year) * 12 + (d2.month - d1.month)) // step)
+                while _macro_intnx_date(unit, d1, n + 1) <= d2:
+                    n += 1
+                while n > 0 and _macro_intnx_date(unit, d1, n) > d2:
+                    n -= 1
+                result = str(n)
             return self._format_number_light(self._to_num(result), strip(outer_fmt)) if outer_fmt and result != "." else result
         if fname == "intnx" and len(fargs) >= 3:
             unit = strip(fargs[0]).lower()
@@ -1353,19 +1413,9 @@ class MacroProcessor:
             n = int(self._to_num(strip(fargs[2])))
             if not d:
                 return "."
-            if unit == "day":
-                d2 = d + datetime.timedelta(days=n)
-            elif unit == "week":
-                d2 = d + datetime.timedelta(weeks=n)
-            elif unit == "month":
-                total = d.year * 12 + (d.month - 1) + n
-                y, mo = divmod(total, 12)
-                d2 = datetime.date(y, mo + 1, 1)
-            elif unit == "year":
-                d2 = datetime.date(d.year + n, d.month, 1)
-            else:
-                result = "."
-                return result
+            d2 = _macro_intnx_date(unit, d, n)
+            if d2 is None:
+                return "."
             result = str((d2 - datetime.date(1960, 1, 1)).days)
             return self._format_number_light(self._to_num(result), strip(outer_fmt)) if outer_fmt else result
         if fname in ("putn", "putc"):
