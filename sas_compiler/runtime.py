@@ -579,6 +579,54 @@ def ge(a, b):
     return _cmp(a, b) >= 0
 
 
+def _colon_cmp(a, b):
+    """SAS colon/truncated comparison: compare only the prefix up to the
+    shorter string length. For character values this implements SAS's
+    `=:`/`EQ:` semantics (truncate the longer to the shorter); for numeric
+    values the modifier has no effect and falls back to normal comparison."""
+    if isinstance(a, str) or isinstance(b, str):
+        sa = "" if is_missing(a) else sas_text(a)
+        sb = "" if is_missing(b) else sas_text(b)
+        n = min(len(sa), len(sb))
+        sa, sb = sa[:n], sb[:n]
+        if sa < sb:
+            return -1
+        if sa > sb:
+            return 1
+        return 0
+    return _cmp(a, b)
+
+
+def eq_colon(a, b):
+    return _colon_cmp(a, b) == 0
+
+
+def ne_colon(a, b):
+    return _colon_cmp(a, b) != 0
+
+
+def lt_colon(a, b):
+    return _colon_cmp(a, b) < 0
+
+
+def gt_colon(a, b):
+    return _colon_cmp(a, b) > 0
+
+
+def le_colon(a, b):
+    return _colon_cmp(a, b) <= 0
+
+
+def ge_colon(a, b):
+    return _colon_cmp(a, b) >= 0
+
+
+def sas_between(value, low, high) -> bool:
+    """SAS BETWEEN: value between low and high inclusive, using SAS comparison
+    semantics (missing sorts lowest)."""
+    return ge(value, low) and le(value, high)
+
+
 def _in_character_text(v) -> str:
     """Return the character value used by SAS IN comparisons.
 
@@ -738,9 +786,132 @@ def scan(s, n, delims=" ,;.-/"):
     return ""
 
 
-def countw(s, delims=" ,;.-/"):
-    s = sas_text(s)
-    return len([w for w in re.split("[" + re.escape(delims) + "]+", s) if w != ""])
+def countw(s, delimiters=None, modifiers=None):
+    """SAS COUNTW: number of words in s delimited by characters in delimiters.
+
+    Signature ``COUNTW(string <,chars> <,modifiers>)``. ``modifiers`` may
+    contain ``I`` (case-insensitive is ignored for counting) and ``T``
+    (trim leading/trailing blanks from string before counting).  A numeric
+    missing *string* is treated as blank (0 words); a missing *modifiers*
+    propagates as a numeric missing, matching the project's existing
+    ``LPAD``/``STRTOK`` convention.  When *delimiters* is omitted the SAS
+    default delimiter set (blank and common punctuation) is used; an
+    explicitly empty delimiter list means the whole non-blank string is one
+    word.
+    """
+    s_text = _char_argument(s)
+    if s_text is MISSING:
+        return 0.0
+    # Disambiguate COUNTW(s, 'i') where the second arg looks like modifiers:
+    # SAS treats COUNTW with a single optional argument as chars, not
+    # modifiers.  Callers that need modifiers must pass the delimiter
+    # explicitly (use "" for default delimiters).  Hence no auto-detection.
+    if delimiters is None:
+        delim_text = " ,;.-/"
+    else:
+        d = _char_argument(delimiters)
+        if d is MISSING:
+            return MISSING
+        delim_text = sas_text(d)
+        # Empty delimiters handled below; default already covered.
+    mods = ""
+    if modifiers is not None:
+        m = _char_argument(modifiers)
+        if m is MISSING:
+            return MISSING
+        mods = sas_text(m).lower()
+    if "t" in mods:
+        s_text = s_text.strip()
+    if not s_text:
+        return 0.0
+    if not delim_text:
+        return 1.0 if s_text.strip() != "" else 0.0
+    pattern = "[" + re.escape(delim_text) + "]+"
+    words = [w for w in re.split(pattern, s_text) if w != ""]
+    return float(len(words))
+
+
+def countc(string, chars, modifiers=None):
+    """SAS COUNTC: count characters in *string* that appear in *chars*.
+
+    Modifiers: ``I`` case-insensitive, ``V`` count the complement (chars NOT
+    in the list).  Both may be combined (``VI``).  A numeric missing
+    *string* or *chars* is treated as blank (0).  A missing *modifiers*
+    propagates as numeric missing.
+    """
+    s_text = _char_argument(string)
+    if s_text is MISSING:
+        s_text = ""
+    c_text = _char_argument(chars)
+    if c_text is MISSING:
+        c_text = ""
+    mods = ""
+    if modifiers is not None:
+        m = _char_argument(modifiers)
+        if m is MISSING:
+            return MISSING
+        mods = sas_text(m).lower()
+    if "i" in mods:
+        s_low = s_text.lower()
+        c_low = c_text.lower()
+        if "v" in mods:
+            return float(sum(1 for ch in s_low if ch not in c_low))
+        return float(sum(1 for ch in s_low if ch in c_low))
+    if "v" in mods:
+        return float(sum(1 for ch in s_text if ch not in c_text))
+    return float(sum(1 for ch in s_text if ch in c_text))
+
+
+def count_(string, substring, modifiers=None):
+    """SAS COUNT: non-overlapping occurrences of *substring* in *string*.
+
+    Modifiers: ``I`` ignore case, ``T`` trim trailing (and leading) blanks
+    from both arguments before searching.  An empty or numeric-missing
+    *substring* yields 0.  A numeric-missing *string* is treated as blank.
+    """
+    s_text = _char_argument(string)
+    if s_text is MISSING:
+        s_text = ""
+    sub_text = _char_argument(substring)
+    if sub_text is MISSING:
+        return 0.0
+    sub_text = sas_text(sub_text)
+    if sub_text == "":
+        return 0.0
+    mods = ""
+    if modifiers is not None:
+        m = _char_argument(modifiers)
+        if m is MISSING:
+            return MISSING
+        mods = sas_text(m).lower()
+    if "t" in mods:
+        s_text = s_text.strip()
+        sub_text = sub_text.strip()
+        if sub_text == "":
+            return 0.0
+    if "i" in mods:
+        s_low = s_text.lower()
+        sub_low = sub_text.lower()
+        cnt = 0
+        idx = 0
+        slen = len(sub_low)
+        while True:
+            pos = s_low.find(sub_low, idx)
+            if pos == -1:
+                break
+            cnt += 1
+            idx = pos + slen
+        return float(cnt)
+    cnt = 0
+    idx = 0
+    slen = len(sub_text)
+    while True:
+        pos = s_text.find(sub_text, idx)
+        if pos == -1:
+            break
+        cnt += 1
+        idx = pos + slen
+    return float(cnt)
 
 
 def repeat(s, n):
@@ -983,50 +1154,283 @@ def dequote(s):
 
 def findc(s, chars, modifiers=None, start=None):
     """FINDC(s, chars): 1-based position of the first char of s found in
-    chars (0 when none). Modifiers: 'i' ignores case. A negative `start`
-    searches right-to-left and returns a negative position."""
-    s = sas_text(s)
-    if isinstance(modifiers, str) and "i" in modifiers.lower():
-        s, chars = s.lower(), sas_text(chars).lower()
-    else:
-        chars = sas_text(chars)
+    chars (0 when none). Modifiers: 'i' ignores case, 't' trims trailing
+    blanks from s and chars. A negative `start` searches right-to-left and
+    returns a negative position.  Numeric missing string/chars are treated
+    as blank (0); missing modifiers/start propagates as missing."""
+    s_text = _char_argument(s)
+    if s_text is MISSING:
+        s_text = ""
+    c_text = _char_argument(chars)
+    if c_text is MISSING:
+        c_text = ""
+    mods = ""
+    if modifiers is not None:
+        # FINDC signature is FINDC(string, chars <,modifiers> <,start>);
+        # allow the 3-arg shorthand FINDC(s,c, start) where start is numeric.
+        if start is None and isinstance(modifiers, (int, float)):
+            start = modifiers
+            mods = ""
+        elif start is None and isinstance(modifiers, str) and re.fullmatch(r"[+-]?\d+(?:\.\d+)?", modifiers.strip()):
+            # Numeric string used as startpos (e.g. FINDC('abc','b','2'))
+            try:
+                start = int(float(modifiers))
+                mods = ""
+            except ValueError:
+                mods = sas_text(modifiers).lower()
+        else:
+            m = _char_argument(modifiers)
+            if m is MISSING:
+                return MISSING
+            mods = sas_text(m).lower()
+    if start is not None:
+        sv = _char_argument(start) if isinstance(start, str) else start
+        if sv is MISSING:
+            return MISSING
+    if "t" in mods:
+        s_text = s_text.strip()
+        c_text = c_text.strip()
+    if "i" in mods:
+        s_text = s_text.lower()
+        c_text = c_text.lower()
     try:
-        pos = int(start) if start is not None else 1
+        pos = int(float(start)) if start is not None else 1
     except (TypeError, ValueError):
         pos = 1
     if pos >= 1:
-        for i in range(pos - 1, len(s)):
-            if s[i] in chars:
-                return i + 1
-        return 0
-    for i in range(len(s) + pos, -1, -1):
-        if 0 <= i < len(s) and s[i] in chars:
-            return -(i + 1)
-    return 0
+        if pos > len(s_text):
+            return 0
+        for i in range(pos - 1, len(s_text)):
+            if s_text[i] in c_text:
+                return float(i + 1)
+        return 0.0
+    # Negative start: search right-to-left; SAS returns negative position.
+    # Convert to 1-based start, clamp.
+    start_idx = len(s_text) + pos  # pos negative, e.g. -1 => len-1 (0-based)
+    if start_idx < 0:
+        return 0.0
+    if start_idx >= len(s_text):
+        start_idx = len(s_text) - 1
+    for i in range(start_idx, -1, -1):
+        if s_text[i] in c_text:
+            return float(-(i + 1))
+    return 0.0
+
+
+def find_(string, substring, modifiers=None, start=None):
+    """SAS FIND: 1-based position of *substring* in *string*.
+
+    Signature ``FIND(string, substring <,modifiers> <,startpos>)``.  The
+    3-argument shorthand ``FIND(s, sub, startpos)`` (numeric third arg) is
+    also accepted.  Modifiers: ``I`` ignore case, ``T`` trim blanks from
+    both arguments.  A negative *startpos* searches right-to-left for the
+    last occurrence at or before that position.  Numeric missing inputs are
+    treated as blank (0); missing modifiers/start propagates as missing.
+    """
+    s_text = _char_argument(string)
+    if s_text is MISSING:
+        s_text = ""
+    sub_text = _char_argument(substring)
+    if sub_text is MISSING:
+        return 0.0
+    sub_text = sas_text(sub_text)
+    mods = ""
+    # Disambiguate FIND(s, sub, 3) vs FIND(s, sub, 'i')
+    if modifiers is not None and start is None:
+        if isinstance(modifiers, (int, float)):
+            start = modifiers
+            mods = ""
+        elif isinstance(modifiers, str) and re.fullmatch(r"[+-]?\d+(?:\.\d+)?", modifiers.strip()):
+            try:
+                start = int(float(modifiers.strip()))
+                mods = ""
+            except ValueError:
+                m = _char_argument(modifiers)
+                if m is MISSING:
+                    return MISSING
+                mods = sas_text(m).lower()
+        else:
+            m = _char_argument(modifiers)
+            if m is MISSING:
+                return MISSING
+            mods = sas_text(m).lower()
+    elif modifiers is not None:
+        m = _char_argument(modifiers)
+        if m is MISSING:
+            return MISSING
+        mods = sas_text(m).lower()
+    if start is not None and isinstance(start, str):
+        sv = _char_argument(start)
+        if sv is MISSING:
+            return MISSING
+        try:
+            start = int(float(sas_text(sv)))
+        except (TypeError, ValueError):
+            return MISSING
+    elif start is not None:
+        try:
+            if is_missing(start):
+                return MISSING
+            start = int(float(start))
+        except (TypeError, ValueError):
+            return MISSING
+    else:
+        start = 1
+    if "t" in mods:
+        s_text = s_text.strip()
+        sub_text = sub_text.strip()
+    if sub_text == "":
+        return 0.0
+    search_s = s_text
+    search_sub = sub_text
+    if "i" in mods:
+        search_s = s_text.lower()
+        search_sub = sub_text.lower()
+    if start >= 1:
+        if start > len(search_s):
+            return 0.0
+        pos = search_s.find(search_sub, start - 1)
+        return float(pos + 1) if pos != -1 else 0.0
+    # Negative start: rightmost occurrence at or before |start|. SAS signals
+    # a right-to-left search by returning a *negative* position.
+    pos1 = len(search_s) + start + 1  # 1-based inclusive bound
+    if pos1 < 1:
+        return 0.0
+    if pos1 > len(search_s):
+        pos1 = len(search_s)
+    # Search in prefix that can still start at pos1
+    end = pos1 - 1 + len(search_sub)
+    prefix = search_s[:end] if end < len(search_s) else search_s
+    pos = prefix.rfind(search_sub)
+    # Ensure the found start <= pos1-1 (0-based)
+    while pos != -1 and pos + 1 > pos1:
+        # Found beyond bound; search earlier
+        prefix = search_s[:pos]
+        pos = prefix.rfind(search_sub)
+    return -float(pos + 1) if pos != -1 else 0.0
 
 
 def findw(s, word, delims=None, modifiers=None, start=None):
-    """FINDW(s, word): 1-based character position where `word` appears as a
-    whole word (delimited); 0 when absent. Approximation of SAS's default
-    delimiter set when `delims` is omitted; negative `start` is treated
-    as 1 (forward search)."""
-    s = sas_text(s)
-    word = sas_text(word)
-    d = sas_text(delims) if delims is not None else " .,;:-/()[]{}'\"_=+*^~!?|\\\t"
-    mods = sas_text(modifiers).lower() if modifiers is not None else ""
+    """SAS FINDW: 1-based character position of *word* as a delimited word
+    in *s* (0 when absent).
+
+    Signature ``FINDW(string, word <,chars> <,modifiers> <,startpos>)``.
+    ``chars`` is the delimiter list (each char is a separator); when
+    omitted the SAS default delimiter set is used.  Modifiers: ``I``
+    case-insensitive, ``T`` trim blanks from string and word.  A negative
+    *startpos* searches right-to-left and reports a negative position.
+    Numeric missing string/word are treated as blank (0); missing
+    modifiers/start propagates as missing.
+    """
+    s_text = _char_argument(s)
+    if s_text is MISSING:
+        s_text = ""
+    w_text = _char_argument(word)
+    if w_text is MISSING:
+        return 0.0
+    w_text = sas_text(w_text)
+    # Overload handling: FINDW(s, w, 'i') vs FINDW(s,w, delims)
+    # SAS positional: FINDW(string, word <,chars> <,modifiers> <,startpos>)
+    # so the third arg is always chars if present.  We keep it simple: third
+    # is delimiters, fourth is modifiers.
+    d_text = None
+    if delims is not None:
+        d = _char_argument(delims)
+        if d is MISSING:
+            return MISSING
+        d_text = sas_text(d)
+    else:
+        d_text = " .,;:-/()[]{}'\"_=+*^~!?|\\\t"
+    mods = ""
+    if modifiers is not None:
+        # FINDW 4-arg case may pass numeric start as modifiers when called
+        # as FINDW(s,w, delims, start) with 4 args? But our signature has
+        # 5 args.  Handle numeric modifiers as start alias.
+        if start is None and isinstance(modifiers, (int, float)):
+            start = modifiers
+            mods = ""
+        elif start is None and isinstance(modifiers, str) and re.fullmatch(r"[+-]?\d+(?:\.\d+)?", modifiers.strip()):
+            try:
+                start = int(float(modifiers.strip()))
+                mods = ""
+            except ValueError:
+                m = _char_argument(modifiers)
+                if m is MISSING:
+                    return MISSING
+                mods = sas_text(m).lower()
+        else:
+            m = _char_argument(modifiers)
+            if m is MISSING:
+                return MISSING
+            mods = sas_text(m).lower()
+    if start is not None:
+        if isinstance(start, str):
+            sv = _char_argument(start)
+            if sv is MISSING:
+                return MISSING
+            try:
+                start = int(float(sas_text(sv)))
+            except (TypeError, ValueError):
+                return MISSING
+        else:
+            try:
+                if is_missing(start):
+                    return MISSING
+                start = int(float(start))
+            except (TypeError, ValueError):
+                return MISSING
+    else:
+        start = 1
+    if "t" in mods:
+        s_text = s_text.strip()
+        w_text = w_text.strip()
+        if w_text == "":
+            return 0.0
+    if w_text == "":
+        return 0.0
     flags = re.IGNORECASE if "i" in mods else 0
-    try:
-        pos = int(start) if start is not None else 1
-    except (TypeError, ValueError):
-        pos = 1
-    if pos < 1:
-        pos = 1
-    seq = s[pos - 1:]
-    dc = re.escape(d)
-    m = re.search(r"(?:(?<=^)|(?<=[" + dc + r"]))" + re.escape(word) + r"(?:(?=$)|(?=[" + dc + r"]))", seq, flags)
-    if not m:
-        return 0
-    return pos + m.start()
+    dc = re.escape(d_text) if d_text else ""
+    # Build word-boundary pattern: word must be delimited on both sides.
+    # Empty delimiter list from caller means no word boundaries (never found
+    # unless the whole string equals word).
+    if not d_text:
+        # No delimiters: only match when the whole trimmed string equals word
+        cmp_s = s_text.lower() if "i" in mods else s_text
+        cmp_w = w_text.lower() if "i" in mods else w_text
+        if cmp_s == cmp_w:
+            # Respect startpos
+            if start >= 1:
+                return 1.0 if start == 1 else 0.0
+            # Negative start: if start position covers the word, return -1
+            # (a right-to-left search reports a negative position in SAS)
+            pos1 = len(s_text) + start + 1
+            return -1.0 if pos1 >= 1 else 0.0
+        return 0.0
+    pattern = r"(?:(?<=^)|(?<=[" + dc + r"]))" + re.escape(w_text) + r"(?:(?=$)|(?=[" + dc + r"]))"
+    if start >= 1:
+        if start > len(s_text):
+            return 0.0
+        seq = s_text[start - 1:]
+        m = re.search(pattern, seq, flags)
+        if not m:
+            return 0.0
+        return float(start + m.start())
+    # Negative start: search right-to-left. SAS signals a right-to-left search
+    # by returning a *negative* position.
+    pos1 = len(s_text) + start + 1
+    if pos1 < 1:
+        return 0.0
+    if pos1 > len(s_text):
+        pos1 = len(s_text)
+    # Prefix that could contain a word starting at or before pos1
+    # Need to include enough tail to allow word starting at pos1
+    end = pos1 - 1 + len(w_text)
+    prefix = s_text[:end] if end < len(s_text) else s_text
+    best = -1
+    for m in re.finditer(pattern, prefix, flags):
+        if m.start() + 1 <= pos1:
+            best = m.start()
+    return -float(best + 1) if best != -1 else 0.0
 
 
 def _char_argument(value):
@@ -2148,10 +2552,9 @@ def proc_corr_with_report(df: pd.DataFrame, cols: list, with_cols: list):
 
 def proc_univariate_normality(s: pd.Series):
     """Print PROC UNIVARIATE's 'Tests for Normality' block for one variable's
-    non-missing values. Matches real SAS's default battery (Shapiro-Wilk,
-    Kolmogorov-Smirnov, Cramer-von Mises, Anderson-Darling) only in part:
-    this implementation covers Shapiro-Wilk and Kolmogorov-Smirnov. See the
-    README for the documented scope cut on the other two.
+    non-missing values. Covers SAS's full default battery: Shapiro-Wilk,
+    Kolmogorov-Smirnov, Cramer-von Mises, and Anderson-Darling (the latter
+    two were previously documented scope cuts and are now implemented).
     """
     from scipy import stats as _stats
 
@@ -2184,6 +2587,81 @@ def proc_univariate_normality(s: pd.Series):
                 print(f"  Kolmogorov-Smirnov D={d:.4f}  Pr > D={p:.4f}")
             except Exception:
                 print("  Kolmogorov-Smirnov not computed")
+
+    # Cramer-von Mises: W2 and Pr > W2 (via scipy.stats.cramervonmises).
+    if n < 2:
+        print("  Cramer-von Mises   not computed (N < 2)")
+    else:
+        std = s.std(ddof=1)
+        if not std or pd.isna(std):
+            print("  Cramer-von Mises   not computed (zero variance)")
+        else:
+            try:
+                res = _stats.cramervonmises(s, "norm", args=(s.mean(), std))
+                print(f"  Cramer-von Mises   W-Sq={res.statistic:.4f}  Pr > W-Sq={res.pvalue:.4f}")
+            except Exception:
+                print("  Cramer-von Mises   not computed")
+
+    # Anderson-Darling: A2 and Pr > A2. Prefer statsmodels' normal_ad for a
+    # direct p-value; fall back to scipy.stats.anderson which reports the
+    # statistic and critical values.
+    if n < 2:
+        print("  Anderson-Darling   not computed (N < 2)")
+    else:
+        std = s.std(ddof=1)
+        if not std or pd.isna(std):
+            print("  Anderson-Darling   not computed (zero variance)")
+        else:
+            try:
+                try:
+                    from statsmodels.stats.diagnostic import normal_ad as _normal_ad
+                    ad_stat, p_val = _normal_ad(s)
+                    print(f"  Anderson-Darling   A-Sq={float(ad_stat):.4f}  Pr > A-Sq={float(p_val):.4f}")
+                except Exception:
+                    res = _stats.anderson(s, dist="norm")
+                    crit = ", ".join(f"{c:.3f}" for c in res.critical_values)
+                    sig = ", ".join(f"{lvl:.1f}%" for lvl in res.significance_level)
+                    print(f"  Anderson-Darling   A2={res.statistic:.4f}  Critical Values: {crit} (sig {sig})")
+            except Exception:
+                print("  Anderson-Darling   not computed")
+
+
+def proc_univariate_histogram(df: pd.DataFrame, var: str, out_path: str, normal: bool = False) -> str:
+    """Render a PROC UNIVARIATE HISTOGRAM for one numeric variable.
+
+    Draws a matplotlib histogram of the non-missing values of ``var`` and
+    saves it to ``out_path`` (PNG). When ``normal`` is True an overlaid
+    Normal density curve (fitted from the same sample mean/std) is drawn,
+    matching SAS's ``HISTOGRAM var / NORMAL;`` option for the Normal
+    distribution only — other distribution overlays from real SAS
+    (e.g. ``/ WEIBULL``) are out of scope and raise a compile-time error
+    in the codegen caller instead of being approximated.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    s = pd.to_numeric(df[var], errors="coerce").dropna()
+    if len(s) == 0:
+        raise RuntimeError(f"PROC UNIVARIATE HISTOGRAM: variable {var!r} has no non-missing values")
+    fig, ax = plt.subplots()
+    ax.hist(s, bins="auto", density=True, alpha=0.6, color="steelblue", edgecolor="black")
+    if normal:
+        mean, std = float(s.mean()), float(s.std(ddof=1))
+        if std and not pd.isna(std) and std > 0:
+            xs = np.linspace(float(s.min()), float(s.max()), 200)
+            ys = (1 / (std * np.sqrt(2 * np.pi))) * np.exp(-0.5 * ((xs - mean) / std) ** 2)
+            ax.plot(xs, ys, color="red", linestyle="--", label="Normal")
+            ax.legend()
+    ax.set_xlabel(var)
+    ax.set_ylabel("Density")
+    ax.set_title(f"Histogram of {var}" + (" with Normal Curve" if normal else ""))
+    fig.tight_layout()
+    fig.savefig(out_path)
+    plt.close(fig)
+    print(f"PROC UNIVARIATE HISTOGRAM: saved {out_path}")
+    return out_path
 
 
 def proc_capability_report(s: pd.Series, lsl: float | None, usl: float | None) -> dict:

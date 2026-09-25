@@ -54,11 +54,12 @@ _FUNC_MAP = {
     "time": "time_", "datetime": "datetime_",
     "hour": "hour_", "minute": "minute_", "second": "second_",
     "reverse": "reverse_", "quote": "quote_",
+    "find": "find_", "count": "count_",
 }
 
 _DIRECT_FUNCS = {
     "substr", "upcase", "lowcase", "propcase", "trim", "strip", "left",
-    "compress", "length", "lengthn", "scan", "countw", "cat", "catx",
+    "compress", "length", "lengthn", "scan", "countw", "countc", "cat", "catx",
     "cats", "tranwrd", "translate", "translate_table", "tran_table", "verify", "prxmatch",
     "compbl", "findc", "findw", "dequote",
     "indexc", "indexw", "lpad", "rpad", "strtok", "today", "intck",
@@ -122,6 +123,11 @@ def _rewrite_expr(e: A.Expr, arrname: str, idxvar: str) -> A.Expr:
         return A.BinOp(e.op, _rewrite_expr(e.left, arrname, idxvar), _rewrite_expr(e.right, arrname, idxvar))
     if isinstance(e, A.UnaryOp):
         return A.UnaryOp(e.op, _rewrite_expr(e.operand, arrname, idxvar))
+    if isinstance(e, A.Between):
+        return A.Between(expr=_rewrite_expr(e.expr, arrname, idxvar),
+                         low=_rewrite_expr(e.low, arrname, idxvar),
+                         high=_rewrite_expr(e.high, arrname, idxvar),
+                         negated=e.negated)
     if isinstance(e, A.Call):
         return A.Call(e.name, [_rewrite_expr(a, arrname, idxvar) for a in e.args])
     return e
@@ -200,6 +206,7 @@ class CodeGen:
         self.sgscatter_counter = 0  # for default OUT= filenames (sgscatter_1.png, ...)
         self.gplot_counter = 0  # for default OUT= filenames (gplot_1.png, ...)
         self.gchart_counter = 0  # for default OUT= filenames (gchart_1.png, ...)
+        self.univariate_counter = 0  # for default HISTOGRAM filenames (univariate_1.png, ...)
         self.loop_stack: list = []
         self.fcmp_functions: set = set()  # PROC FCMP function names, callable by name
         self.fcmp_char_functions: set = set()  # ...and which of those return character
@@ -387,12 +394,22 @@ class CodeGen:
         if isinstance(e, A.UnaryOp):
             operand = self.gen_expr(e.operand, varmap)
             if e.op == "not":
+                # NOT BETWEEN is represented as Between(negated=True); a
+                # leading NOT in front of a BETWEEN predicate arrives here as
+                # UnaryOp(not, Between(...)). Keep the same between helper and
+                # negate the result rather than generating a separate truthy
+                # wrapper.
+                if isinstance(e.operand, A.Between):
+                    inner = self._gen_between(e.operand, varmap)
+                    return f"(not {inner})"
                 return f"(not _r.truthy({operand}))"
             if e.op == "-":
                 return f"(-({operand}))"
             return operand
         if isinstance(e, A.BinOp):
             return self._gen_binop(e, varmap)
+        if isinstance(e, A.Between):
+            return self._gen_between(e, varmap)
         if isinstance(e, A.Call):
             return self._gen_call(e, varmap)
         if isinstance(e, A.HashMethodCall):
@@ -483,7 +500,18 @@ class CodeGen:
         cmp_map = {"=": "eq", "^=": "ne", "~=": "ne", "<": "lt", ">": "gt", "<=": "le", ">=": "ge"}
         if e.op in cmp_map:
             return f"_r.{cmp_map[e.op]}({left}, {right})"
+        colon_map = {"=:": "eq_colon", "^=:": "ne_colon", "~=:": "ne_colon",
+                     "<:": "lt_colon", ">:": "gt_colon", "<=:": "le_colon", ">=:": "ge_colon"}
+        if e.op in colon_map:
+            return f"_r.{colon_map[e.op]}({left}, {right})"
         raise CodegenError(f"unsupported operator {e.op!r}")
+
+    def _gen_between(self, e: A.Between, varmap: str) -> str:
+        val = self.gen_expr(e.expr, varmap)
+        lo = self.gen_expr(e.low, varmap)
+        hi = self.gen_expr(e.high, varmap)
+        inner = f"_r.sas_between({val}, {lo}, {hi})"
+        return f"(not {inner})" if e.negated else inner
 
     def _fcmp_call_args_code(self, name: str, args: list, varmap: str) -> str:
         """Build the comma-joined Python argument-expression list for a call
@@ -607,6 +635,26 @@ class CodeGen:
             if len(e.args) not in (1, 2, 3):
                 raise CodegenError(
                     "STRTOK() requires source, with optional delimiter and part-number arguments"
+                )
+        elif name in ("countc", "count"):
+            if len(e.args) not in (2, 3):
+                raise CodegenError(
+                    f"{name.upper()}() requires string and substring/chars, with an optional modifiers argument"
+                )
+        elif name in ("find", "findc"):
+            if len(e.args) not in (2, 3, 4):
+                raise CodegenError(
+                    f"{name.upper()}() requires string and substring/chars, with optional modifiers and startpos arguments"
+                )
+        elif name == "findw":
+            if len(e.args) not in (2, 3, 4, 5):
+                raise CodegenError(
+                    "FINDW() requires string and word, with optional delimiters, modifiers and startpos arguments"
+                )
+        elif name == "countw":
+            if len(e.args) not in (1, 2, 3):
+                raise CodegenError(
+                    "COUNTW() requires string, with optional delimiters and modifiers arguments"
                 )
 
         args_code = ", ".join(self.gen_expr(a, varmap) for a in e.args)
@@ -2233,9 +2281,10 @@ class CodeGen:
             by_only_cols = [c for c in by_cols if c not in cols and c not in id_only_cols]
             keep_cols = cols + id_only_cols + by_only_cols
             self.w(f"_req = {cols!r}")
-            self.w("_miss = [c for c in _req if c not in _df.columns]")
+            self.w("_col_map = {str(c).lower(): c for c in _df.columns}")
+            self.w("_miss = [c for c in _req if c.lower() not in _col_map]")
             self.w("if _miss: print(f\"warning: PROC PRINT VAR not found: {', '.join(_miss)}\")")
-            self.w(f"_df = _df[[c for c in {keep_cols!r} if c in _df.columns]]")
+            self.w(f"_df = _df[[_col_map[c.lower()] for c in {keep_cols!r} if c.lower() in _col_map]]")
         self.w(f"_fmts = dict(_FMT.get({dsname!r}, {{}}))")
         fmt_clause = self._clause(proc, "format")
         if fmt_clause:
@@ -2243,8 +2292,9 @@ class CodeGen:
             self.w(f"_fmts.update({inline!r})")
             self.w(f"_FMT[{dsname!r}] = dict(_fmts)")
         if by_cols:
-            self.w(f"_bycols = [c for c in {by_cols!r} if c in _df.columns]")
-            self.w(f"_bymiss = [c for c in {by_cols!r} if c not in _df.columns]")
+            self.w("_by_map = {str(c).lower(): c for c in _df.columns}")
+            self.w(f"_bycols = [_by_map[c.lower()] for c in {by_cols!r} if c.lower() in _by_map]")
+            self.w(f"_bymiss = [c for c in {by_cols!r} if c.lower() not in _by_map]")
             self.w("if _bymiss: print(f\"warning: PROC PRINT BY not found: {', '.join(_bymiss)}\")")
             self.w("if _bycols: _df = _df.sort_values(by=_bycols, kind='mergesort').reset_index(drop=True)")
         sum_clause = self._clause(proc, "sum")
@@ -3243,6 +3293,13 @@ class CodeGen:
                             self.w(f"_r.db_rename_table({lib.lower()!r}, {old_tbl.lower()!r}, {new_tbl.lower()!r})")
 
     def _gen_proc_univariate(self, proc: A.ProcStep):
+        """PROC UNIVARIATE: moments, quantiles, normality tests, and optional
+        HISTOGRAM statement. The HISTOGRAM extension renders a matplotlib
+        histogram PNG for one variable (``HISTOGRAM var;`` or
+        ``HISTOGRAM var / NORMAL;``) and returns that path. ``NORMAL`` is the
+        only supported distribution overlay; SAS's other HISTOGRAM distribution
+        options (WEIBULL, ... ) are rejected with a clear compile error rather
+        than being approximated."""
         dsname = self._resolve_ds(proc)
         var_clause = self._clause(proc, "var")
         self.w(f"_df = {self._proc_src(proc, dsname)}")
@@ -3294,6 +3351,40 @@ class CodeGen:
         if output_clause and output_clause.get("out"):
             out = output_clause["out"]
             self._store_out(output_clause.get("out_raw"), out, "pd.DataFrame(_uni_rows)")
+        # HISTOGRAM var [/ NORMAL] -- render after the per-variable block so
+        # the filtered _df is already available. Each HISTOGRAM statement
+        # produces one PNG file (default univariate_N.png like SGPLOT).
+        hist_clauses = [payload for k, payload in proc.clauses if k == "histogram"]
+        for raw in hist_clauses:
+            # Raw payload may be "histogram x / normal" (generic parser includes
+            # the keyword) or just "x / normal"; handle both.
+            text = str(raw).strip() if isinstance(raw, str) else ""
+            if text.lower().startswith("histogram"):
+                text = text[9:].strip()
+            text = text.rstrip(";").strip()
+            # Strip optional "/ NORMAL" suffix case-insensitively.
+            normal = bool(re.search(r"(?i)\bnormal\b", text))
+            # Reject unsupported distribution overlays explicitly.
+            if re.search(r"(?i)\b(weibull|gamma|beta|exponential|lognormal)\b", text):
+                raise CodegenError(
+                    "PROC UNIVARIATE HISTOGRAM only supports / NORMAL overlay; "
+                    f"got {raw!r}"
+                )
+            # Variable name is the first token before "/" and whitespace.
+            before_slash = text.split("/")[0].strip()
+            tokens = [tok for tok in re.split(r"[\s,]+", before_slash) if tok]
+            if not tokens:
+                raise CodegenError("PROC UNIVARIATE HISTOGRAM requires a variable name")
+            if len(tokens) > 1:
+                raise CodegenError(
+                    f"PROC UNIVARIATE HISTOGRAM supports one variable per statement; got {tokens!r}"
+                )
+            var_name = tokens[0].lower()
+            if not re.fullmatch(r"[a-z_]\w*", var_name):
+                raise CodegenError(f"PROC UNIVARIATE HISTOGRAM has invalid variable name {var_name!r}")
+            self.univariate_counter += 1
+            hist_path = f"univariate_{self.univariate_counter}.png"
+            self.w(f"_r.proc_univariate_histogram(_df, {var_name!r}, {hist_path!r}, normal={normal!r})")
 
     def _gen_proc_capability(self, proc: A.ProcStep):
         """PROC CAPABILITY: Normal-distribution process capability indices

@@ -2017,22 +2017,71 @@ class Parser:
             f"unexpected token {tok.value!r} after {operator_name.upper()} list"
         )
 
+    def _consume_colon_suffix(self) -> bool:
+        """Consume a trailing ':' after a comparison operator if present."""
+        if self.peek().type == TokType.OP and self.peek().value == ":":
+            self.advance()
+            return True
+        return False
+
     def parse_cmp(self):
         left = self.parse_concat()
         while True:
             t = self.peek()
             op = None
+            has_colon = False
+            # BETWEEN / NOT BETWEEN have lower visual priority than IN but are
+            # still comparison-level predicates. Detect them before ordinary
+            # operators so `a not between 1 and 5` parses as one predicate
+            # instead of `a not` + `between`.
+            if (
+                t.type == TokType.IDENT
+                and t.value.lower() == "not"
+                and self.peek(1).type == TokType.IDENT
+                and self.peek(1).value.lower() == "between"
+            ):
+                self.advance()  # NOT
+                self.advance()  # BETWEEN
+                low = self.parse_concat()
+                if not self.is_kw("and"):
+                    raise self._err("BETWEEN requires 'low AND high'; missing AND", self.peek().pos)
+                self.advance()  # AND
+                high = self.parse_concat()
+                left = A.Between(expr=left, low=low, high=high, negated=True)
+                continue
+            if t.type == TokType.IDENT and t.value.lower() == "between":
+                self.advance()
+                low = self.parse_concat()
+                if not self.is_kw("and"):
+                    raise self._err("BETWEEN requires 'low AND high'; missing AND", self.peek().pos)
+                self.advance()  # AND
+                high = self.parse_concat()
+                left = A.Between(expr=left, low=low, high=high, negated=False)
+                continue
             if t.type == TokType.OP and t.value in ("=", "^=", "~=", "<", ">", "<=", ">="):
                 op = t.value
                 self.advance()
+                has_colon = self._consume_colon_suffix()
+                if has_colon:
+                    op = op + ":"
             elif t.type == TokType.OP and t.value == "?":
-                # SAS `?` operator is an alias for CONTAINS.
+                # SAS `?` operator is an alias for CONTAINS. The colon prefix
+                # modifier applies only to comparison operators; CONTAINS is not
+                # a comparison in that sense and `?:` is rejected rather than
+                # approximated.
+                if self.peek(1).type == TokType.OP and self.peek(1).value == ":":
+                    raise self._err("colon modifier ':' is not supported for CONTAINS/? operator")
                 op = "contains"
                 self.advance()
             elif t.type == TokType.IDENT and t.value.lower() in _CMP_WORDS:
                 op = _CMP_WORDS[t.value.lower()]
                 self.advance()
+                has_colon = self._consume_colon_suffix()
+                if has_colon:
+                    op = op + ":"
             elif t.type == TokType.IDENT and t.value.lower() in ("contains", "like"):
+                if self.peek(1).type == TokType.OP and self.peek(1).value == ":":
+                    raise self._err(f"colon modifier ':' is not supported for {t.value.upper()} operator")
                 op = t.value.lower()
                 self.advance()
             elif t.type == TokType.IDENT and t.value.lower() == "in":

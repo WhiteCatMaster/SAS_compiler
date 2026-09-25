@@ -38,9 +38,12 @@ _WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _KEYWORDS = {
     "macro", "mend", "let", "if", "then", "else", "do", "end",
     "to", "by", "until", "while", "put", "global", "local",
-    "eval", "str", "nrstr", "quote", "bquote", "upcase", "lowcase",
-    "length", "substr", "scan", "index", "sysfunc", "qsysfunc",
-    "sysevalf", "trim", "left", "cmpres", "syscall",
+    "eval", "str", "nrstr", "quote", "bquote", "nrbquote", "nrquote",
+    "upcase", "lowcase", "length", "substr", "scan", "index",
+    "sysfunc", "qsysfunc", "sysevalf", "trim", "qtrim", "left", "qleft",
+    "right", "qright", "cmpres", "qcmpres", "compbl", "verify",
+    "tranwrd", "repeat", "symexist", "symglobl", "symlocal", "symdel",
+    "symget", "syscall", "include",
 }
 
 
@@ -112,6 +115,10 @@ class MacroProcessor:
         }
         today = datetime.date.today()
         self.scopes[0]["sysdate9"] = today.strftime("%d%b%Y").upper()
+        # %include recursion guard: track active include stack and depth
+        self._include_stack: list[str] = []
+        self._include_depth: int = 0
+        self._include_limit: int = 20
 
     # ---------------- variable scoping ----------------
     def get_var(self, name: str) -> str:
@@ -146,6 +153,15 @@ class MacroProcessor:
         sc = Scanner(text)
         expanded = self._parse_program(sc, stop_at_mend=False)
         return ExpandedMacroText(expanded, self.export_state())
+
+    def _macro_err(self, msg: str, sc: Scanner | None = None, pos: int | None = None) -> MacroError:
+        if pos is None and sc is not None:
+            pos = sc.pos
+        if pos is not None:
+            text = sc.text if sc is not None else ""
+            line, col = _line_col(text, pos)
+            return MacroError(f"line {line}, col {col}: {msg}")
+        return MacroError(msg)
 
     # ---------------- core scanning helpers ----------------
     def _skip_ws(self, sc: Scanner):
@@ -214,7 +230,7 @@ class MacroProcessor:
 
     @staticmethod
     def _match_kw_at(text: str, i: int, kw: str) -> bool:
-        if text[i] != "%":
+        if i < 0 or i >= len(text) or text[i] != "%":
             return False
         wl = len(kw)
         if text[i + 1:i + 1 + wl].lower() != kw.lower():
@@ -485,16 +501,31 @@ class MacroProcessor:
         if wl in ("quote", "bquote", "nrbquote", "nrquote"):
             sc.pos = m.end()
             return True, self._do_str(sc, resolve_inner=True)
-        if wl == "upcase":
+        if wl == "superq":
+            sc.pos = m.end()
+            return True, self._do_superq(sc)
+        if wl == "unquote":
+            sc.pos = m.end()
+            return True, self._do_unquote(sc)
+        if wl == "dequote":
+            sc.pos = m.end()
+            return True, self._do_dequote(sc)
+        if wl in ("upcase", "qupcase"):
             sc.pos = m.end()
             return True, self._simple_text_func(sc, str.upper)
-        if wl == "lowcase":
+        if wl in ("lowcase", "qlowcase"):
             sc.pos = m.end()
             return True, self._simple_text_func(sc, str.lower)
-        if wl == "trim":
+        if wl in ("trim", "qtrim"):
             sc.pos = m.end()
             return True, self._simple_text_func(sc, lambda s: s.strip())
-        if wl == "cmpres":
+        if wl in ("left", "qleft"):
+            sc.pos = m.end()
+            return True, self._simple_text_func(sc, lambda s: s.lstrip())
+        if wl in ("right", "qright"):
+            sc.pos = m.end()
+            return True, self._simple_text_func(sc, lambda s: s.rstrip())
+        if wl in ("cmpres", "qcmpres", "compbl", "qcompbl"):
             sc.pos = m.end()
             return True, self._simple_text_func(sc, lambda s: re.sub(r"\s+", " ", s.strip()))
         if wl == "length":
@@ -506,12 +537,33 @@ class MacroProcessor:
         if wl in ("scan", "qscan"):
             sc.pos = m.end()
             return True, self._do_macro_scan(sc)
-        if wl == "qupcase":
-            sc.pos = m.end()
-            return True, self._simple_text_func(sc, str.upper)
         if wl == "index":
             sc.pos = m.end()
             return True, self._do_macro_index(sc)
+        if wl == "verify":
+            sc.pos = m.end()
+            return True, self._do_verify(sc)
+        if wl == "tranwrd":
+            sc.pos = m.end()
+            return True, self._do_tranwrd(sc)
+        if wl == "repeat":
+            sc.pos = m.end()
+            return True, self._do_repeat(sc)
+        if wl == "symexist":
+            sc.pos = m.end()
+            return True, self._do_symexist(sc)
+        if wl == "symglobl":
+            sc.pos = m.end()
+            return True, self._do_symglobl(sc)
+        if wl == "symlocal":
+            sc.pos = m.end()
+            return True, self._do_symlocal(sc)
+        if wl == "symdel":
+            sc.pos = m.end()
+            return True, self._do_symdel(sc)
+        if wl == "symget":
+            sc.pos = m.end()
+            return True, self._do_symget(sc)
         if wl in ("sysfunc", "qsysfunc"):
             sc.pos = m.end()
             return True, self._do_sysfunc(sc)
@@ -578,21 +630,56 @@ class MacroProcessor:
         parts = []
         depth = 0
         buf = []
-        for c in s:
-            if c == "(":
+        in_squote = False
+        in_dquote = False
+        i = 0
+        while i < len(s):
+            c = s[i]
+            if in_squote:
+                buf.append(c)
+                if c == "'":
+                    # SAS doubles '' to escape a single quote inside a quoted string
+                    if i + 1 < len(s) and s[i + 1] == "'":
+                        buf.append(s[i + 1])
+                        i += 1
+                    else:
+                        in_squote = False
+                i += 1
+                continue
+            if in_dquote:
+                buf.append(c)
+                if c == '"':
+                    if i + 1 < len(s) and s[i + 1] == '"':
+                        buf.append(s[i + 1])
+                        i += 1
+                    else:
+                        in_dquote = False
+                i += 1
+                continue
+            if c == "'":
+                in_squote = True
+                buf.append(c)
+            elif c == '"':
+                in_dquote = True
+                buf.append(c)
+            elif c == "(":
                 depth += 1
+                buf.append(c)
             elif c == ")":
                 depth -= 1
-            if c == "," and depth == 0:
+                buf.append(c)
+            elif c == "," and depth == 0:
                 parts.append("".join(buf))
                 buf = []
             else:
                 buf.append(c)
+            i += 1
         parts.append("".join(buf))
         return parts
 
     def _do_macro_call(self, sc: Scanner, name_lower: str) -> str:
         mdef = self.macros[name_lower]
+        call_start = sc.pos - len(name_lower) - 1
         args_raw = []
         if sc.peek() == "(":
             sc.pos += 1
@@ -600,7 +687,7 @@ class MacroProcessor:
             buf = []
             while depth > 0:
                 if sc.eof():
-                    raise MacroError(f"unterminated call to %{mdef.name}")
+                    raise self._macro_err(f"unterminated call to %{mdef.name}", sc, call_start)
                 c = sc.text[sc.pos]
                 if c == "(":
                     depth += 1
@@ -651,9 +738,10 @@ class MacroProcessor:
     # ---------------- %let / %global / %local ----------------
     def _do_let(self, sc: Scanner):
         self._skip_ws(sc)
+        start = sc.pos
         raw, _ = self._find_top_level(sc, [";"])
         if "=" not in raw:
-            raise MacroError(f"%let missing '=': {raw!r}")
+            raise self._macro_err(f"%let missing '=': {raw!r}", sc, start)
         name, value = raw.split("=", 1)
         name = name.strip()
         val_sc = Scanner(value)
@@ -662,28 +750,73 @@ class MacroProcessor:
         return ""
 
     def _do_include(self, sc: Scanner) -> str:
+        inc_start = sc.pos
         self._skip_ws(sc)
+        path_start = sc.pos
+        raw_path = ""
         if sc.peek() in ("'", '"'):
             q = sc.peek()
             sc.pos += 1
             start = sc.pos
-            while not sc.eof() and sc.peek() != q:
+            # SAS doubles the quote char to escape it inside the path literal
+            while not sc.eof():
+                if sc.peek() == q:
+                    if sc.pos + 1 < len(sc.text) and sc.text[sc.pos + 1] == q:
+                        sc.pos += 2
+                        continue
+                    break
                 sc.pos += 1
-            path = sc.text[start:sc.pos]
-            sc.pos += 1
+            raw_path = sc.text[start:sc.pos]
+            if not sc.eof():
+                sc.pos += 1  # closing quote
+            # resolve macro variables inside the quoted path (e.g. "&dir/file.sas")
+            raw_path = self._parse_program(Scanner(raw_path), stop_at_mend=False, fragment=True).strip()
+            # dequote doubled quotes: '' -> ' and "" -> "
+            raw_path = raw_path.replace(q * 2, q)
+            # raw_path now holds the resolved path; strip any surrounding quotes left
+            path = raw_path.strip()
         else:
+            # bare token – may contain &var – capture up to option slash or ';'
+            # SAS %include may have options after the path: %include "file" / source2;
             start = sc.pos
-            while not sc.eof() and sc.text[sc.pos] not in " \t\r\n;":
+            while not sc.eof() and sc.text[sc.pos] not in " \t\r\n;/":
+                # allow macro trigger chars inside the token
                 sc.pos += 1
-            path = sc.text[start:sc.pos]
+            raw_path = sc.text[start:sc.pos].strip()
+            # resolve any macro variables in the unquoted path
+            raw_path = self._parse_program(Scanner(raw_path), stop_at_mend=False, fragment=True).strip() if raw_path else ""
+            path = raw_path.strip()
+            # strip any accidental surrounding quotes after resolution
+            if len(path) >= 2 and path[0] == path[-1] and path[0] in ("'", '"'):
+                path = path[1:-1]
+        # consume any include options up to the terminating ';' (e.g. / SOURCE2, LRECL=...)
         j = sc.text.find(";", sc.pos)
-        sc.pos = (j + 1) if j != -1 else len(sc.text)
+        if j == -1:
+            raise self._macro_err("%include missing terminating ';'", sc, inc_start)
+        sc.pos = j + 1
+        if not path:
+            raise self._macro_err("%include missing filename", sc, path_start)
+        # recursion / depth guard
+        import os
+        # normalize to an absolute, resolved path for cycle detection when possible
+        norm_path = os.path.abspath(path) if not path.startswith("<") else path
+        if norm_path in self._include_stack:
+            chain = " -> ".join(self._include_stack + [norm_path])
+            raise self._macro_err(f"%include circular include detected: {chain}", sc, path_start)
+        if self._include_depth >= self._include_limit:
+            raise self._macro_err(f"%include nesting limit ({self._include_limit}) exceeded", sc, path_start)
+        self._include_depth += 1
+        self._include_stack.append(norm_path)
         try:
-            with open(path) as f:
-                content = f.read()
-        except OSError as e:
-            raise MacroError(f"%include: cannot read {path!r}: {e}")
-        return self._parse_program(Scanner(content), stop_at_mend=False)
+            try:
+                with open(path, encoding="utf-8", errors="strict") as f:
+                    content = f.read()
+            except OSError as e:
+                raise self._macro_err(f"%include: cannot read {path!r}: {e}", sc, path_start)
+            return self._parse_program(Scanner(content), stop_at_mend=False)
+        finally:
+            self._include_stack.pop()
+            self._include_depth -= 1
 
     def _do_scope_decl(self, sc: Scanner, kind: str):
         raw, _ = self._find_top_level(sc, [";"])
@@ -794,9 +927,10 @@ class MacroProcessor:
             return "".join(out)
 
         # iterative: var = start %to stop [%by inc]
+        header_start = sc.pos
         header_raw, _ = self._find_top_level(sc, [";"])
         if "=" not in header_raw:
-            raise MacroError(f"malformed %do: {header_raw!r}")
+            raise self._macro_err(f"malformed %do: {header_raw!r}", sc, header_start)
         varname, rest = header_raw.split("=", 1)
         varname = varname.strip()
         rest_sc = Scanner(rest)
@@ -826,7 +960,7 @@ class MacroProcessor:
             i += by_n
             guard += 1
             if guard > 1000000:
-                raise MacroError("macro %do loop exceeded iteration limit")
+                raise self._macro_err("macro %do loop exceeded iteration limit", sc, header_start)
         return "".join(out)
 
     @staticmethod
@@ -857,10 +991,14 @@ class MacroProcessor:
         self._skip_ws(sc)
         if sc.peek() != "(":
             return ""
+        start = sc.pos
         sc.pos += 1
         depth = 1
         buf = []
         while depth > 0:
+            if sc.eof():
+                line, col = _line_col(sc.text, start)
+                raise MacroError(f"line {line}, col {col}: unterminated % function call (missing ')')")
             c = sc.text[sc.pos]
             if c == "(":
                 depth += 1
@@ -877,7 +1015,36 @@ class MacroProcessor:
         inner = self._read_call_args(sc)
         if resolve_inner:
             return self._parse_program(Scanner(inner), stop_at_mend=False, fragment=True)
+        # %str/%nrstr mask special characters; simulate the critical SAS behaviour
+        # where a doubled percent (%%) inside the quoting function yields a
+        # single percent in the result, while otherwise the raw text is preserved.
+        # This makes `%str(%%)` -> `%` and keeps `%str(a;b)` from splitting.
+        if "%%" in inner:
+            return inner.replace("%%", "%")
         return inner
+
+    def _do_superq(self, sc: Scanner) -> str:
+        """%superq(var) returns the variable value masked (no further &/% resolution)."""
+        inner = self._read_call_args(sc)
+        # inner is a var name, possibly with leading/trailing whitespace; don't
+        # expand nested macro triggers inside it, just strip and look up.
+        name = inner.strip()
+        # also handle quoted form %superq('a b') — not expanded
+        if name and name[0] in ("'", '"') and len(name) >= 2 and name[-1] == name[0]:
+            name = name[1:-1]
+        return self.get_var(name)
+
+    def _do_unquote(self, sc: Scanner) -> str:
+        inner = self._read_call_args(sc)
+        # %unquote removes macro quoting (no-op for our string model) but
+        # does resolve any masking such as %% -> %
+        resolved = self._parse_program(Scanner(inner), stop_at_mend=False, fragment=True)
+        return resolved.replace("%%", "%")
+
+    def _do_dequote(self, sc: Scanner) -> str:
+        inner = self._read_call_args(sc)
+        resolved = self._parse_program(Scanner(inner), stop_at_mend=False, fragment=True)
+        return self._strip_outer_quotes(resolved)
 
     def _simple_text_func(self, sc: Scanner, fn) -> str:
         inner = self._read_call_args(sc)
@@ -917,13 +1084,96 @@ class MacroProcessor:
         inner = self._read_call_args(sc)
         parts = self._split_top_commas(inner)
         parts = [self._parse_program(Scanner(p), stop_at_mend=False, fragment=True).strip() for p in parts]
+        if len(parts) < 2:
+            return "0"
         pos = parts[0].find(parts[1])
         return str(pos + 1)
+
+    def _do_verify(self, sc: Scanner) -> str:
+        inner = self._read_call_args(sc)
+        parts = self._split_top_commas(inner)
+        parts = [self._parse_program(Scanner(p), stop_at_mend=False, fragment=True) for p in parts]
+        # SAS %VERIFY returns 0 if every char of first arg is in second set, else 1-based pos of first non-matching
+        if len(parts) < 2:
+            return "0"
+        s = self._strip_outer_quotes(parts[0]).strip()
+        if not s:
+            return "0"
+        # %VERIFY is case-sensitive: the second argument is a literal character set.
+        charset = self._strip_outer_quotes(parts[1])
+        for idx, ch in enumerate(s):
+            if ch not in charset:
+                return str(idx + 1)
+        return "0"
+
+    def _do_tranwrd(self, sc: Scanner) -> str:
+        inner = self._read_call_args(sc)
+        parts = self._split_top_commas(inner)
+        parts = [self._parse_program(Scanner(p), stop_at_mend=False, fragment=True).strip() for p in parts]
+        if len(parts) < 3:
+            return self._strip_outer_quotes(parts[0]) if parts else ""
+        src = self._strip_outer_quotes(parts[0])
+        frm = self._strip_outer_quotes(parts[1])
+        to = self._strip_outer_quotes(parts[2])
+        return src.replace(frm, to) if frm else src
+
+    def _do_repeat(self, sc: Scanner) -> str:
+        inner = self._read_call_args(sc)
+        parts = self._split_top_commas(inner)
+        parts = [self._parse_program(Scanner(p), stop_at_mend=False, fragment=True) for p in parts]
+        if not parts:
+            return ""
+        s = self._strip_outer_quotes(parts[0])
+        n = int(self._to_num(self._strip_outer_quotes(parts[1]).strip())) if len(parts) >= 2 else 1
+        # SAS %REPEAT repeats string n times; clamp to reasonable limit to avoid DoS
+        n = max(0, min(n, 10000))
+        return s * n
+
+    def _do_symexist(self, sc: Scanner) -> str:
+        inner = self._read_call_args(sc)
+        resolved = self._parse_program(Scanner(inner), stop_at_mend=False, fragment=True).strip()
+        name = self._strip_outer_quotes(resolved).strip()
+        return "1" if self.has_var(name) else "0"
+
+    def _do_symglobl(self, sc: Scanner) -> str:
+        inner = self._read_call_args(sc)
+        resolved = self._parse_program(Scanner(inner), stop_at_mend=False, fragment=True).strip()
+        name = self._strip_outer_quotes(resolved).strip()
+        return "1" if name.lower() in self.scopes[0] else "0"
+
+    def _do_symlocal(self, sc: Scanner) -> str:
+        inner = self._read_call_args(sc)
+        resolved = self._parse_program(Scanner(inner), stop_at_mend=False, fragment=True).strip()
+        name = self._strip_outer_quotes(resolved).strip()
+        # SYMLOCAL true if defined in a non-global scope
+        return "1" if any(name.lower() in s for s in self.scopes[1:]) else "0"
+
+    def _do_symdel(self, sc: Scanner) -> str:
+        inner = self._read_call_args(sc)
+        parts = self._split_top_commas(inner)
+        for p in parts:
+            resolved = self._parse_program(Scanner(p), stop_at_mend=False, fragment=True).strip()
+            name = self._strip_outer_quotes(resolved).strip()
+            # SAS %SYMDEL deletes a global macro variable (and local if present in current scope)
+            name_l = name.lower()
+            if name_l in self.scopes[0]:
+                del self.scopes[0][name_l]
+            if len(self.scopes) > 1 and name_l in self.scopes[-1]:
+                del self.scopes[-1][name_l]
+        return ""
+
+    def _do_symget(self, sc: Scanner) -> str:
+        inner = self._read_call_args(sc)
+        resolved = self._parse_program(Scanner(inner), stop_at_mend=False, fragment=True).strip()
+        name = self._strip_outer_quotes(resolved).strip()
+        return self.get_var(name)
 
     def _do_eval(self, sc: Scanner):
         inner = self._read_call_args(sc)
         resolved = self._parse_program(Scanner(inner), stop_at_mend=False, fragment=True)
         val = self._eval_arith(resolved)
+        if isinstance(val, bool):
+            return int(val)
         if isinstance(val, float) and val.is_integer():
             return int(val)
         return val
@@ -933,6 +1183,8 @@ class MacroProcessor:
         parts = self._split_top_commas(inner)
         expr = self._parse_program(Scanner(parts[0]), stop_at_mend=False, fragment=True)
         val = self._eval_arith(expr, integer_div=False)
+        if isinstance(val, bool):
+            val = int(val)
         mode = parts[1].strip().lower() if len(parts) > 1 else None
         if mode == "ceil":
             import math
@@ -946,6 +1198,16 @@ class MacroProcessor:
             return 1 if val else 0
         return self._fmt_num(val)
 
+    @staticmethod
+    def _strip_outer_quotes(s: str) -> str:
+        s = s.strip()
+        if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+            inner = s[1:-1]
+            # SAS doubles the quote char to escape it: '' inside '' -> '
+            q = s[0]
+            return inner.replace(q * 2, q)
+        return s
+
     def _do_sysfunc(self, sc: Scanner) -> str:
         inner = self._read_call_args(sc)
         resolved = self._parse_program(Scanner(inner), stop_at_mend=False, fragment=True).strip()
@@ -955,48 +1217,140 @@ class MacroProcessor:
         fname = m.group(1).lower()
         fargs = self._split_top_commas(m.group(2)) if m.group(2).strip() else []
         fargs = [a.strip() for a in fargs]
+        # convenience: outer format argument for %sysfunc(func(...), format)
+        outer_fmt = m.group(3).strip() if m.group(3) else None
+        strip = self._strip_outer_quotes
+
         if fname == "today" or fname == "date":
             days = (datetime.date.today() - datetime.date(1960, 1, 1)).days
-            return str(days)
-        if fname == "trim":
-            return fargs[0].strip("'\" ") if fargs else ""
+            result = str(days)
+            return self._format_number_light(self._to_num(result), strip(outer_fmt)) if outer_fmt else result
+        if fname == "time":
+            now = datetime.datetime.now()
+            secs = now.hour * 3600 + now.minute * 60 + now.second
+            result = str(secs)
+            return self._format_number_light(self._to_num(result), strip(outer_fmt)) if outer_fmt else result
+        if fname == "datetime":
+            now = datetime.datetime.now()
+            days = (now.date() - datetime.date(1960, 1, 1)).days
+            secs = days * 86400 + now.hour * 3600 + now.minute * 60 + now.second
+            result = str(secs)
+            return self._format_number_light(self._to_num(result), strip(outer_fmt)) if outer_fmt else result
+        if fname in ("trim", "btrim"):
+            return strip(fargs[0]) if fargs else ""
+        if fname == "strip":
+            return strip(fargs[0]).strip() if fargs else ""
+        if fname == "left":
+            return strip(fargs[0]).lstrip() if fargs else ""
+        if fname == "right":
+            return strip(fargs[0]).rstrip() if fargs else ""
         if fname == "upcase":
-            return fargs[0].strip("'\"").upper() if fargs else ""
+            return strip(fargs[0]).upper() if fargs else ""
         if fname == "lowcase":
-            return fargs[0].strip("'\"").lower() if fargs else ""
+            return strip(fargs[0]).lower() if fargs else ""
         if fname == "compress":
-            return re.sub(r"\s+", "", fargs[0].strip("'\"")) if fargs else ""
+            # SAS COMPRESS without second arg removes blanks; with chars removes those
+            src = strip(fargs[0]) if fargs else ""
+            if len(fargs) >= 2:
+                chars = strip(fargs[1])
+                return src.translate(str.maketrans("", "", chars)) if chars else src
+            return re.sub(r"\s+", "", src)
+        if fname == "dequote":
+            return strip(fargs[0]) if fargs else ""
+        if fname == "quote":
+            if not fargs:
+                return '""'
+            val = strip(fargs[0])
+            escaped = val.replace('"', '""')
+            return f'"{escaped}"'
+        if fname == "length" or fname == "len":
+            return str(len(strip(fargs[0]))) if fargs else "0"
+        if fname == "substr" or fname == "substrn":
+            if not fargs:
+                return ""
+            s = strip(fargs[0])
+            pos = int(self._to_num(strip(fargs[1]))) if len(fargs) >= 2 else 1
+            start = max(pos - 1, 0)
+            if len(fargs) >= 3:
+                length = int(self._to_num(strip(fargs[2])))
+                result = s[start:start + length]
+            else:
+                result = s[start:]
+            return self._format_number_light(self._to_num(result), strip(outer_fmt)) if outer_fmt else result
+        if fname in ("scan", "qscan"):
+            if not fargs:
+                return ""
+            s = strip(fargs[0])
+            n = int(self._to_num(strip(fargs[1]))) if len(fargs) >= 2 else 1
+            delims = strip(fargs[2]) if len(fargs) >= 3 else " ,;."
+            words = re.split("[" + re.escape(delims) + "]+", s)
+            words = [w for w in words if w != ""]
+            result = words[n - 1] if 1 <= n <= len(words) else ""
+            return self._format_number_light(self._to_num(result), strip(outer_fmt)) if outer_fmt else result
+        if fname == "index" or fname == "find":
+            if len(fargs) < 2:
+                return "0"
+            pos = strip(fargs[0]).find(strip(fargs[1]))
+            return str(pos + 1)
+        if fname == "tranwrd":
+            if len(fargs) < 3:
+                return strip(fargs[0]) if fargs else ""
+            src = strip(fargs[0])
+            frm = strip(fargs[1])
+            to = strip(fargs[2])
+            result = src.replace(frm, to) if frm else src
+            return self._format_number_light(self._to_num(result), strip(outer_fmt)) if outer_fmt else result
+        if fname in ("cats", "catx", "cat", "catt", "cats", "cats"):
+            if fname == "catx":
+                if not fargs:
+                    return ""
+                delim = strip(fargs[0])
+                parts = [strip(a).strip() for a in fargs[1:]]
+                parts = [p for p in parts if p != ""]
+                return delim.join(parts)
+            # cats/catt/cat: strip then concat (cats strips both, catt strips trailing, cat preserves)
+            if fname == "cats":
+                parts = [strip(a).strip() for a in fargs]
+                return "".join(parts)
+            if fname == "catt":
+                parts = [strip(a).rstrip() for a in fargs]
+                return "".join(parts)
+            return "".join(strip(a) for a in fargs)
         if fname == "mdy" and len(fargs) >= 3:
-            m_, d_, y_ = (self._to_num(a) for a in fargs[:3])
+            m_, d_, y_ = (self._to_num(strip(a)) for a in fargs[:3])
             try:
                 d = datetime.date(int(y_), int(m_), int(d_))
-                return str((d - datetime.date(1960, 1, 1)).days)
+                result = str((d - datetime.date(1960, 1, 1)).days)
             except (ValueError, OverflowError):
-                return "."
+                result = "."
+            return self._format_number_light(self._to_num(result), strip(outer_fmt)) if outer_fmt and result != "." else result
         if fname in ("year", "month", "day") and fargs:
-            d = self._sas_days_to_date(fargs[0])
+            d = self._sas_days_to_date(strip(fargs[0]))
             if not d:
                 return "."
-            return str(getattr(d, fname))
+            result = str(getattr(d, fname))
+            return self._format_number_light(self._to_num(result), strip(outer_fmt)) if outer_fmt else result
         if fname == "intck" and len(fargs) >= 3:
-            unit = fargs[0].strip("'\" ").lower()
-            d1 = self._sas_days_to_date(fargs[1])
-            d2 = self._sas_days_to_date(fargs[2])
+            unit = strip(fargs[0]).lower()
+            d1 = self._sas_days_to_date(strip(fargs[1]))
+            d2 = self._sas_days_to_date(strip(fargs[2]))
             if not d1 or not d2:
                 return "."
             if unit == "day":
-                return str((d2 - d1).days)
-            if unit == "week":
-                return str((d2 - d1).days // 7)
-            if unit == "month":
-                return str((d2.year - d1.year) * 12 + (d2.month - d1.month))
-            if unit == "year":
-                return str(d2.year - d1.year)
-            return "."
+                result = str((d2 - d1).days)
+            elif unit == "week":
+                result = str((d2 - d1).days // 7)
+            elif unit == "month":
+                result = str((d2.year - d1.year) * 12 + (d2.month - d1.month))
+            elif unit == "year":
+                result = str(d2.year - d1.year)
+            else:
+                result = "."
+            return self._format_number_light(self._to_num(result), strip(outer_fmt)) if outer_fmt and result != "." else result
         if fname == "intnx" and len(fargs) >= 3:
-            unit = fargs[0].strip("'\" ").lower()
-            d = self._sas_days_to_date(fargs[1])
-            n = int(self._to_num(fargs[2]))
+            unit = strip(fargs[0]).lower()
+            d = self._sas_days_to_date(strip(fargs[1]))
+            n = int(self._to_num(strip(fargs[2])))
             if not d:
                 return "."
             if unit == "day":
@@ -1010,14 +1364,155 @@ class MacroProcessor:
             elif unit == "year":
                 d2 = datetime.date(d.year + n, d.month, 1)
             else:
-                return "."
-            return str((d2 - datetime.date(1960, 1, 1)).days)
-        if fname == "putn" and fargs:
-            value = self._to_num(fargs[0])
-            fmt = fargs[1].strip("'\" ") if len(fargs) > 1 else ""
+                result = "."
+                return result
+            result = str((d2 - datetime.date(1960, 1, 1)).days)
+            return self._format_number_light(self._to_num(result), strip(outer_fmt)) if outer_fmt else result
+        if fname in ("putn", "putc"):
+            if not fargs:
+                return ""
+            if fname == "putn":
+                value = self._to_num(strip(fargs[0]))
+            else:
+                # putc: character value, format rendering is still numeric-light for comma etc
+                value = strip(fargs[0])
+                try:
+                    value = self._to_num(value)
+                except Exception:
+                    pass
+            fmt = strip(fargs[1]) if len(fargs) > 1 else (strip(outer_fmt) if outer_fmt else "")
+            if isinstance(value, str) and not isinstance(value, (int, float)):
+                # if still string and fmt requested, return as-is
+                return value
             return self._format_number_light(value, fmt)
-        if fname == "inputn" and fargs:
-            return self._fmt_num(self._to_num(fargs[0]))
+        if fname in ("inputn", "inputc", "input"):
+            if not fargs:
+                return ""
+            return self._fmt_num(self._to_num(strip(fargs[0])))
+        # --- numeric / math helpers frequently used via %SYSFUNC ---
+        if fname == "abs":
+            if not fargs:
+                return "0"
+            return self._fmt_num(abs(self._to_num(strip(fargs[0]))))
+        if fname == "ceil":
+            import math
+            if not fargs:
+                return "0"
+            return str(int(math.ceil(self._to_num(strip(fargs[0])))))
+        if fname == "floor":
+            import math
+            if not fargs:
+                return "0"
+            return str(int(math.floor(self._to_num(strip(fargs[0])))))
+        if fname == "round":
+            if not fargs:
+                return "0"
+            val = self._to_num(strip(fargs[0]))
+            # second arg is fuzz/decimal handling like SAS ROUND(x, unit) – support integer dec form
+            if len(fargs) >= 2:
+                unit = self._to_num(strip(fargs[1]))
+                if unit == 0:
+                    return self._fmt_num(val)
+                # SAS ROUND(value, unit) rounds to nearest multiple of unit
+                import math
+                return self._fmt_num(round(val / unit) * unit)
+            return self._fmt_num(round(val))
+        if fname == "mod":
+            if len(fargs) < 2:
+                return "0"
+            a = self._to_num(strip(fargs[0]))
+            b = self._to_num(strip(fargs[1]))
+            if b == 0:
+                return "0"
+            # match SAS MOD which keeps sign of dividend (Python % differs for negatives)
+            # Use truncating remainder: a - int(a/b)*b
+            return self._fmt_num(a - int(a / b) * b)
+        if fname == "int":
+            if not fargs:
+                return "0"
+            import math
+            return str(int(math.trunc(self._to_num(strip(fargs[0])))))
+        if fname == "sqrt":
+            import math
+            if not fargs:
+                return "."
+            v = self._to_num(strip(fargs[0]))
+            if v < 0:
+                return "."
+            return self._fmt_num(math.sqrt(v))
+        if fname in ("log", "log10", "exp"):
+            import math
+            if not fargs:
+                return "."
+            v = self._to_num(strip(fargs[0]))
+            try:
+                if fname == "log":
+                    return self._fmt_num(math.log(v)) if v > 0 else "."
+                if fname == "log10":
+                    return self._fmt_num(math.log10(v)) if v > 0 else "."
+                return self._fmt_num(math.exp(v))
+            except (ValueError, OverflowError):
+                return "."
+        if fname == "sign":
+            if not fargs:
+                return "0"
+            v = self._to_num(strip(fargs[0]))
+            return str(1 if v > 0 else (-1 if v < 0 else 0))
+        if fname in ("min", "max"):
+            if not fargs:
+                return "."
+            vals = [self._to_num(strip(a)) for a in fargs]
+            return self._fmt_num(min(vals) if fname == "min" else max(vals))
+        if fname == "sum":
+            if not fargs:
+                return "0"
+            return self._fmt_num(sum(self._to_num(strip(a)) for a in fargs))
+        if fname == "mean":
+            if not fargs:
+                return "."
+            vals = [self._to_num(strip(a)) for a in fargs]
+            return self._fmt_num(sum(vals) / len(vals)) if vals else "."
+        if fname == "verify":
+            if len(fargs) < 2:
+                return "0"
+            s = strip(fargs[0])
+            cs = strip(fargs[1])
+            if not s:
+                return "0"
+            for idx, ch in enumerate(s):
+                if ch not in cs:
+                    return str(idx + 1)
+            return "0"
+        if fname == "countc" or fname == "count":
+            if len(fargs) < 2:
+                return "0"
+            s = strip(fargs[0])
+            sub = strip(fargs[1])
+            return str(s.count(sub))
+        if fname == "symget":
+            if not fargs:
+                return ""
+            return self.get_var(strip(fargs[0]))
+        if fname == "symexist":
+            if not fargs:
+                return "0"
+            return "1" if self.has_var(strip(fargs[0])) else "0"
+        if fname == "symglobl":
+            if not fargs:
+                return "0"
+            return "1" if strip(fargs[0]).lower() in self.scopes[0] else "0"
+        if fname == "symlocal":
+            if not fargs:
+                return "0"
+            name = strip(fargs[0]).lower()
+            return "1" if any(name in s for s in self.scopes[1:]) else "0"
+        if fname == "repeat":
+            if not fargs:
+                return ""
+            s = strip(fargs[0])
+            n = int(self._to_num(strip(fargs[1]))) if len(fargs) >= 2 else 1
+            n = max(0, min(n, 10000))
+            return s * n
         # unrecognized: best-effort passthrough of the raw call text
         return resolved
 
@@ -1122,6 +1617,99 @@ class MacroProcessor:
         def parse_cmp(self):
             v = self.parse_add()
             self._ws()
+            # IN predicate:  value IN (list)  -> membership test (SAS space/comma list, parens required)
+            # Handled before other comparators so ``a IN (1,2)`` doesn't fall through.
+            if self._peek_word("in"):
+                self.pos += 2
+                self._ws()
+                if self.pos < self.n and self.text[self.pos] == "(":
+                    self.pos += 1
+                    depth = 1
+                    start = self.pos
+                    in_squote = False
+                    in_dquote = False
+                    while self.pos < self.n and depth > 0:
+                        c = self.text[self.pos]
+                        if in_squote:
+                            if c == "'":
+                                in_squote = False
+                            self.pos += 1
+                            continue
+                        if in_dquote:
+                            if c == '"':
+                                in_dquote = False
+                            self.pos += 1
+                            continue
+                        if c == "'":
+                            in_squote = True
+                        elif c == '"':
+                            in_dquote = True
+                        elif c == "(":
+                            depth += 1
+                        elif c == ")":
+                            depth -= 1
+                            if depth == 0:
+                                break
+                        self.pos += 1
+                    inner = self.text[start:self.pos]
+                    if self.pos < self.n and self.text[self.pos] == ")":
+                        self.pos += 1
+                    # split inner on commas and whitespace, respecting quoted strings
+                    items: list[str] = []
+                    buf = ""
+                    iq = False
+                    dq = False
+                    for ch in inner:
+                        if iq:
+                            buf += ch
+                            if ch == "'":
+                                iq = False
+                            continue
+                        if dq:
+                            buf += ch
+                            if ch == '"':
+                                dq = False
+                            continue
+                        if ch == "'":
+                            iq = True
+                            buf += ch
+                        elif ch == '"':
+                            dq = True
+                            buf += ch
+                        elif ch == ",":
+                            if buf.strip():
+                                items.append(buf.strip())
+                            buf = ""
+                        elif ch in " \t\r\n":
+                            if buf.strip():
+                                items.append(buf.strip())
+                                buf = ""
+                        else:
+                            buf += ch
+                    if buf.strip():
+                        items.append(buf.strip())
+                    # strip outer quotes from each item for comparison parity (like SAS)
+                    def _unq(s: str) -> str:
+                        s = s.strip()
+                        if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+                            return s[1:-1].replace(s[0]*2, s[0])
+                        return s
+                    v_str = str(v).strip()
+                    v_unq = _unq(v_str)
+                    # numeric vs string membership: try numeric first
+                    an = self._maybe_num(v)
+                    for it in items:
+                        it_u = _unq(it.strip())
+                        bn = self._maybe_num(it_u)
+                        if an is not None and bn is not None:
+                            if an == bn:
+                                return True
+                        else:
+                            if v_unq == it_u:
+                                return True
+                    return False
+                # bare IN without parens – not a valid SAS predicate, treat as false
+                return False
             ops = [("=", "eq"), ("^=", "ne"), ("ne", None), ("<=", "le"), (">=", "ge"),
                    ("<", "lt"), (">", "gt"), ("eq", None), ("le", None), ("ge", None),
                    ("lt", None), ("gt", None)]
@@ -1213,8 +1801,19 @@ class MacroProcessor:
                         v = self._num(v) * self._num(right)
                     else:
                         v = self._divide(self._num(v), self._num(right))
-                else:
-                    break
+                    continue
+                if self._peek_word("mod"):
+                    self.pos += 3
+                    right = self.parse_unary()
+                    a = self._num(v)
+                    b = self._num(right)
+                    if b == 0:
+                        v = 0
+                    else:
+                        # SAS MOD keeps sign of dividend (truncating remainder)
+                        v = a - int(a / b) * b
+                    continue
+                break
             return v
 
         def parse_pow(self):

@@ -44,6 +44,15 @@ class BinOp(Expr):
 
 
 @dataclass
+class Between(Expr):
+    """SAS BETWEEN predicate: expr [NOT] BETWEEN low AND high."""
+    expr: Expr
+    low: Expr
+    high: Expr
+    negated: bool = False
+
+
+@dataclass
 class UnaryOp(Expr):
     op: str
     operand: Expr
