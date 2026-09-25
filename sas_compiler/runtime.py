@@ -7142,6 +7142,884 @@ def proc_mixed_fit(df: pd.DataFrame, y: str, xs: list, subject_var: str):
     return None
 
 
+# Focused PROC GLIMMIX distribution vocabulary.  The Bayesian GLMM classes
+# below support exactly these two response families in this compiler; Normal
+# observations belong to the separate PROC MIXED implementation.
+GLIMMIX_DIST_NAMES = frozenset({"binary", "poisson"})
+GLIMMIX_LINK_NAMES = frozenset({"logit", "log"})
+
+
+def proc_glimmix_fit(
+    df: pd.DataFrame,
+    y: str,
+    xs: list,
+    subject_var: str,
+    dist: str = "binary",
+    link: str | None = None,
+    out_stats: dict | None = None,
+):
+    """Fit the focused single-random-intercept PROC GLIMMIX model.
+
+    ``BinomialBayesMixedGLM`` and ``PoissonBayesMixedGLM`` are used through
+    statsmodels' formula interface.  The random-intercept design is
+    ``0 + C(SUBJECT=)`` and the fixed effects are plain numeric MODEL
+    predictors.  Variational Bayes (``fit_vb``) is the primary estimator: it
+    is substantially more stable than the Laplace optimizer for small binary
+    repeated-measures examples while retaining the same posterior mean/SD
+    result contract.  A deterministic seed keeps compiler examples and tests
+    reproducible.
+
+    Complete rows are selected jointly for response, predictors, and subject;
+    the returned scored frame preserves their input order.  ``P=`` and its
+    documented aliases contain fixed-effect fitted values on the response
+    scale (probabilities for BINARY and nonnegative means for POISSON).  The
+    focused grammar intentionally has no event/trial responses, categorical
+    effects, random slopes, R-side covariance structures, or extra
+    GLIMMIX/OUTPUT statements.
+    """
+    import warnings
+
+    from statsmodels.genmod.bayes_mixed_glm import (
+        BinomialBayesMixedGLM,
+        PoissonBayesMixedGLM,
+    )
+
+    if not isinstance(df, pd.DataFrame):
+        raise RuntimeError("PROC GLIMMIX: input data must be a pandas DataFrame")
+    if isinstance(df.columns, pd.MultiIndex):
+        raise RuntimeError("PROC GLIMMIX: multi-index column names are not supported")
+    work = df.copy()
+    normalized_columns = [str(column).lower() for column in work.columns]
+    if len(set(normalized_columns)) != len(normalized_columns):
+        raise RuntimeError(
+            "PROC GLIMMIX: input data contains duplicate variable names after "
+            "case normalization"
+        )
+    work.columns = normalized_columns
+    y = str(y or "").lower()
+    xs = [str(name).lower() for name in (xs or [])]
+    subject_var = str(subject_var or "").lower()
+    if not y:
+        raise RuntimeError("PROC GLIMMIX: MODEL response is required")
+    if not subject_var:
+        raise RuntimeError("PROC GLIMMIX: a SUBJECT= variable is required")
+    if len(xs) != len(set(xs)):
+        raise RuntimeError("PROC GLIMMIX: MODEL predictor names must be unique")
+    if y in xs:
+        raise RuntimeError(
+            "PROC GLIMMIX: the response cannot also be a MODEL predictor"
+        )
+    if subject_var in [y] + xs:
+        raise RuntimeError(
+            "PROC GLIMMIX: the SUBJECT= variable must be distinct from the "
+            "response and MODEL predictors"
+        )
+
+    dist_key = str(dist or "binary").strip().lower()
+    dist_aliases = {
+        "binary": "binary", "binomial": "binary", "bin": "binary", "b": "binary",
+        "poisson": "poisson", "pois": "poisson", "p": "poisson",
+    }
+    if dist_key in {"normal", "gaussian", "nor", "n"}:
+        raise RuntimeError(
+            "PROC GLIMMIX: DIST=NORMAL is not supported; use DIST=BINARY or "
+            "DIST=POISSON (the Normal linear mixed model is PROC MIXED)"
+        )
+    if dist_key not in dist_aliases:
+        raise RuntimeError(
+            f"PROC GLIMMIX: unsupported DIST={dist!r}; supported distributions "
+            "are BINARY and POISSON"
+        )
+    dist_key = dist_aliases[dist_key]
+    link_key = str(link or ("logit" if dist_key == "binary" else "log")).strip().lower()
+    if link_key not in GLIMMIX_LINK_NAMES:
+        raise RuntimeError(
+            f"PROC GLIMMIX: unsupported LINK={link!r}; BINARY supports LOGIT "
+            "and POISSON supports LOG"
+        )
+    if (dist_key == "binary" and link_key != "logit") or (
+        dist_key == "poisson" and link_key != "log"
+    ):
+        raise RuntimeError(
+            "PROC GLIMMIX: the BINARY/POISSON families require LOGIT/LOG, respectively"
+        )
+
+    required = list(dict.fromkeys([y] + xs + [subject_var]))
+    missing = [name for name in required if name not in work.columns]
+    if missing:
+        raise RuntimeError(
+            "PROC GLIMMIX: variable(s) not found in DATA=: "
+            + ", ".join(repr(name) for name in missing)
+        )
+    for name in [y] + xs:
+        series = work[name]
+        if not pd.api.types.is_numeric_dtype(series):
+            raise RuntimeError(
+                f"PROC GLIMMIX: MODEL variable {name!r} must be numeric"
+            )
+        converted = pd.to_numeric(series, errors="coerce")
+        observed = converted.notna().to_numpy()
+        if np.any(observed):
+            values = converted[observed].to_numpy(dtype=float)
+            if not np.all(np.isfinite(values)):
+                raise RuntimeError(
+                    f"PROC GLIMMIX: MODEL variable {name!r} contains a non-finite value"
+                )
+        work[name] = converted
+
+    subject_series = work[subject_var]
+    if pd.api.types.is_numeric_dtype(subject_series):
+        converted_subject = pd.to_numeric(subject_series, errors="coerce")
+        observed = converted_subject.notna().to_numpy()
+        if np.any(observed):
+            values = converted_subject[observed].to_numpy(dtype=float)
+            if not np.all(np.isfinite(values)):
+                raise RuntimeError(
+                    f"PROC GLIMMIX: SUBJECT= variable contains a non-finite value"
+                )
+        work[subject_var] = converted_subject
+        subject_missing = converted_subject.isna()
+    elif (
+        pd.api.types.is_string_dtype(subject_series)
+        or pd.api.types.is_object_dtype(subject_series)
+        or isinstance(subject_series.dtype, pd.CategoricalDtype)
+    ):
+        work[subject_var] = subject_series
+        subject_missing = subject_series.isna()
+        if pd.api.types.is_object_dtype(subject_series) or pd.api.types.is_string_dtype(
+            subject_series
+        ):
+            blank = subject_series.map(
+                lambda value: isinstance(value, str) and value.strip() == ""
+            ).fillna(True)
+            subject_missing = subject_missing | blank
+    else:
+        raise RuntimeError(
+            f"PROC GLIMMIX: SUBJECT= variable {subject_var!r} must be numeric "
+            "or character"
+        )
+
+    complete = work[[y] + xs].notna().all(axis=1) & ~subject_missing
+    keep_positions = np.flatnonzero(complete.to_numpy(dtype=bool))
+    sub = work.iloc[keep_positions].copy()
+    if sub.empty:
+        raise RuntimeError(
+            "PROC GLIMMIX: no complete observations remain after dropping missing "
+            "response, predictor, or SUBJECT= values"
+        )
+    n = len(sub)
+    n_parameters = len(xs) + 1
+    if n <= n_parameters:
+        raise RuntimeError(
+            f"PROC GLIMMIX: too few complete observations ({n}) to fit "
+            f"{n_parameters} regression parameter(s)"
+        )
+    n_subjects = int(sub[subject_var].nunique(dropna=True))
+    if n_subjects < 2:
+        raise RuntimeError(
+            "PROC GLIMMIX: the SUBJECT= variable has fewer than 2 distinct "
+            f"complete subjects; got {n_subjects}"
+        )
+    fixed_design = np.column_stack(
+        [np.ones(n, dtype=float)] + [sub[name].to_numpy(dtype=float) for name in xs]
+    )
+    if np.linalg.matrix_rank(fixed_design) < n_parameters:
+        raise RuntimeError(
+            "PROC GLIMMIX: the fixed-effects design matrix is rank deficient"
+        )
+
+    response = sub[y].to_numpy(dtype=float)
+    if dist_key == "binary":
+        levels = set(np.unique(response).tolist())
+        if levels != {0.0, 1.0}:
+            raise RuntimeError(
+                "PROC GLIMMIX: a BINARY response must contain only numeric 0/1 "
+                f"values with both levels present; got {sorted(levels)!r}"
+            )
+        model_class = BinomialBayesMixedGLM
+        dist_label = "Binary"
+        link_label = "Logit"
+    else:
+        if np.any(response < 0) or np.any(response != np.floor(response)):
+            raise RuntimeError(
+                "PROC GLIMMIX: a POISSON response must contain nonnegative integer counts"
+            )
+        model_class = PoissonBayesMixedGLM
+        dist_label = "Poisson"
+        link_label = "Log"
+
+    formula = f"{y} ~ " + (" + ".join(xs) if xs else "1")
+    vc_formulas = {"subject": f"0 + C({subject_var})"}
+    try:
+        model = model_class.from_formula(formula, vc_formulas, sub)
+    except Exception as exc:
+        raise RuntimeError(f"PROC GLIMMIX: model construction failed: {exc}") from exc
+
+    # ``fit_vb`` is available in statsmodels 0.14/0.15, the supported
+    # dependency range.  Keep a MAP fallback for minor statsmodels point
+    # releases where a VB optimizer may fail on a nearly separated sample.
+    caught: list[warnings.WarningMessage] = []
+    result = None
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = model.fit_vb(
+                rng=20260925,
+                minim_opts={"maxiter": 1000},
+            )
+    except Exception as vb_exc:
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                result = model.fit_map(
+                    rng=20260925,
+                    minim_opts={"maxiter": 1000},
+                )
+        except Exception as map_exc:
+            raise RuntimeError(
+                f"PROC GLIMMIX: model fit failed (VB: {vb_exc}; MAP: {map_exc})"
+            ) from map_exc
+    if result is None:
+        raise RuntimeError("PROC GLIMMIX: model fit did not produce estimates")
+
+    try:
+        fe_mean = np.asarray(result.fe_mean, dtype=float).reshape(-1)
+        fe_sd = np.asarray(result.fe_sd, dtype=float).reshape(-1)
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise RuntimeError(
+            f"PROC GLIMMIX: could not read fixed-effect estimates: {exc}"
+        ) from exc
+    if len(fe_mean) != n_parameters or not np.all(np.isfinite(fe_mean)):
+        raise RuntimeError("PROC GLIMMIX: fitted fixed effects are invalid")
+    if len(fe_sd) != n_parameters or not np.all(np.isfinite(fe_sd)):
+        raise RuntimeError("PROC GLIMMIX: fitted fixed-effect posterior SDs are invalid")
+
+    try:
+        fitted = np.asarray(result.predict(), dtype=float).reshape(-1)
+    except Exception:
+        eta = fixed_design @ fe_mean
+        fitted = (
+            1.0 / (1.0 + np.exp(-np.clip(eta, -700, 700)))
+            if dist_key == "binary"
+            else np.exp(np.clip(eta, -700, 700))
+        )
+    if len(fitted) != n or not np.all(np.isfinite(fitted)):
+        raise RuntimeError("PROC GLIMMIX: fitted values are non-finite or incomplete")
+    if dist_key == "binary":
+        fitted = np.clip(fitted, 0.0, 1.0)
+    else:
+        fitted = np.maximum(fitted, 0.0)
+
+    try:
+        random_sd = float(np.exp(np.asarray(result.vcp_mean, dtype=float).reshape(-1)[0]))
+    except (AttributeError, TypeError, ValueError, IndexError):
+        random_sd = float("nan")
+    random_variance = random_sd * random_sd if np.isfinite(random_sd) else float("nan")
+    try:
+        convergence = bool(getattr(getattr(result, "optim_retvals", None), "success", True))
+    except Exception:
+        convergence = True
+
+    def _fmt(value):
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return "."
+        if not np.isfinite(value):
+            return "."
+        if value != 0.0 and (abs(value) >= 1.0e5 or abs(value) < 1.0e-4):
+            return f"{value:.4e}"
+        return f"{value:.6g}"
+
+    print("The GLIMMIX Procedure")
+    print()
+    print("GLIMMIX Model Information")
+    print(f"  Distribution: {dist_label}")
+    print(f"  Link Function: {link_label}")
+    print(f"  Estimator: {model_class.__name__}")
+    print(f"  Dependent Variable: {y}")
+    print(f"  Random Effects: {subject_var} (single random intercept)")
+    print(f"  Number of Observations Used: {n}")
+    print(f"  Number of Observations: {n}")
+    print(f"  Observations Excluded: {len(df) - n}")
+    print(f"  Number of Subjects: {n_subjects}")
+    print("  Estimation: Variational Bayes")
+    print(f"  Convergence: {'converged' if convergence else 'warning'}")
+    print()
+    print("Parameter Estimates (Posterior Mean)")
+    print(
+        f"{'Parameter':<24}{'Estimate':>16}{'Post. SD':>16}"
+        f"{'z':>14}{'Pr > |z|':>14}"
+    )
+    for i, name in enumerate(["Intercept"] + xs):
+        z_value = fe_mean[i] / fe_sd[i] if fe_sd[i] > 0 else float("nan")
+        p_value = math.erfc(abs(z_value) / math.sqrt(2.0)) if np.isfinite(z_value) else float("nan")
+        print(
+            f"{name:<24}{_fmt(fe_mean[i]):>16}{_fmt(fe_sd[i]):>16}"
+            f"{_fmt(z_value):>14}{_fmt(p_value):>14}"
+        )
+    print()
+    print("Covariance Parameter Estimates")
+    print(f"  Subject Variance ({subject_var}): {_fmt(random_variance)}")
+    print(f"  Random Intercept Variance: {_fmt(random_variance)}")
+    print("  R-side covariance structures are not used in this focused subset.")
+    print()
+    print("Fitted Values")
+    print("  P= contains fixed-effect fitted values on the response scale.")
+    print()
+
+    if out_stats is None:
+        return None
+    aliases = {
+        "p": fitted,
+        "pred": fitted,
+        "predicted": fitted,
+        "prediction": fitted,
+    }
+    result_df = work.iloc[keep_positions].copy()
+    for stat, names in (out_stats or {}).items():
+        values = aliases.get(str(stat).lower())
+        if values is None:
+            continue
+        if isinstance(names, str):
+            names = [names]
+        for name in names or []:
+            result_df[str(name).lower()] = values
+    return result_df
+
+
+
+def _panel_normalize_id_values(series: pd.Series, label: str) -> tuple[pd.Series, pd.Series]:
+    """Validate a panel ID column and return (values, missing-mask)."""
+    if pd.api.types.is_numeric_dtype(series):
+        values = pd.to_numeric(series, errors="coerce")
+        observed = values.notna().to_numpy()
+        if np.any(observed):
+            numeric = values[observed].to_numpy(dtype=float)
+            if not np.all(np.isfinite(numeric)):
+                raise RuntimeError(
+                    f"PROC PANEL: ID variable {label!r} contains a non-finite value"
+                )
+        return values, values.isna()
+    if (
+        pd.api.types.is_string_dtype(series)
+        or pd.api.types.is_object_dtype(series)
+        or isinstance(series.dtype, pd.CategoricalDtype)
+    ):
+        missing = series.isna()
+        if pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series):
+            missing = missing | series.map(
+                lambda value: isinstance(value, str) and value.strip() == ""
+            ).fillna(True)
+        return series, missing
+    raise RuntimeError(
+        f"PROC PANEL: ID variable {label!r} must be numeric or character"
+    )
+
+
+def _panel_ols_fit(y: np.ndarray, X: np.ndarray, names: list[str], label: str):
+    n, p = X.shape
+    if n <= p:
+        raise RuntimeError(
+            f"PROC PANEL: too few complete observations ({n}) to fit "
+            f"{p} parameter(s) for {label}"
+        )
+    beta, _resid, rank, _singular = np.linalg.lstsq(X, y, rcond=None)
+    if rank < p:
+        raise RuntimeError(
+            f"PROC PANEL: the {label} design matrix is rank deficient"
+        )
+    fitted = X @ beta
+    residual = y - fitted
+    dof = max(int(n - p), 1)
+    sigma2 = float(np.dot(residual, residual) / dof)
+    xtx_inv = np.linalg.pinv(X.T @ X)
+    covariance = sigma2 * xtx_inv
+    se = np.sqrt(np.maximum(np.diag(covariance), 0.0))
+    if not np.all(np.isfinite(beta)) or not np.all(np.isfinite(se)):
+        raise RuntimeError(f"PROC PANEL: {label} produced non-finite estimates")
+    return {
+        "beta": np.asarray(beta, dtype=float),
+        "cov": np.asarray(covariance, dtype=float),
+        "se": np.asarray(se, dtype=float),
+        "fitted": np.asarray(fitted, dtype=float),
+        "residual": np.asarray(residual, dtype=float),
+        "sigma2": sigma2,
+        "n": n,
+        "p": p,
+        "names": list(names),
+    }
+
+
+def _panel_within_fit(
+    y_values: np.ndarray,
+    x_values: np.ndarray,
+    entity_values: pd.Series,
+    xs: list[str],
+):
+    """Within-transform OLS with one entity fixed effect per group."""
+    if not xs:
+        raise RuntimeError(
+            "PROC PANEL: FIXONE requires at least one within-varying predictor"
+        )
+    frame = pd.DataFrame({"__entity": entity_values.to_numpy()})
+    for i, name in enumerate(xs):
+        frame[name] = x_values[:, i]
+    frame["__y"] = y_values
+    value_cols = list(xs) + ["__y"]
+    means = frame.groupby(
+        "__entity", sort=False, dropna=False, observed=True
+    )[value_cols].transform("mean")
+    counts = frame.groupby(
+        "__entity", sort=False, dropna=False, observed=True
+    )["__y"].transform("size")
+    usable = counts.to_numpy(dtype=int) > 1
+    y_wide = frame["__y"].to_numpy(dtype=float) - means["__y"].to_numpy(dtype=float)
+    x_group_means = np.column_stack(
+        [means[name].to_numpy(dtype=float) for name in xs]
+    )
+    x_wide = x_values - x_group_means
+    usable &= np.all(np.isfinite(x_wide), axis=1)
+    usable &= np.isfinite(y_wide)
+    if int(usable.sum()) <= len(xs):
+        raise RuntimeError(
+            "PROC PANEL: too few within-entity observations for FIXONE"
+        )
+    if np.linalg.matrix_rank(x_wide[usable]) < len(xs):
+        raise RuntimeError(
+            "PROC PANEL: the within-transformed FIXONE design is rank deficient"
+        )
+    beta, _resid, rank, _singular = np.linalg.lstsq(
+        x_wide[usable], y_wide[usable], rcond=None
+    )
+    if rank < len(xs):
+        raise RuntimeError("PROC PANEL: the within-transformed FIXONE design is rank deficient")
+    fitted = means["__y"].to_numpy(dtype=float) + x_values @ beta
+    residual = y_values - fitted
+    dof = max(int(usable.sum() - len(xs)), 1)
+    sigma2 = float(np.dot(residual[usable], residual[usable]) / dof)
+    covariance = sigma2 * np.linalg.pinv(x_wide[usable].T @ x_wide[usable])
+    se = np.sqrt(np.maximum(np.diag(covariance), 0.0))
+    if not np.all(np.isfinite(beta)) or not np.all(np.isfinite(se)):
+        raise RuntimeError("PROC PANEL: FIXONE produced non-finite estimates")
+    return {
+        "beta": np.asarray(beta, dtype=float),
+        "cov": np.asarray(covariance, dtype=float),
+        "se": np.asarray(se, dtype=float),
+        "fitted": np.asarray(fitted, dtype=float),
+        "residual": np.asarray(residual, dtype=float),
+        "sigma2": sigma2,
+        "n": int(usable.sum()),
+        "p": len(xs),
+        "names": list(xs),
+        "entity_means": means["__y"].to_numpy(dtype=float),
+    }
+
+
+def _panel_random_effects_fit(
+    sub: pd.DataFrame, y: str, xs: list[str], entity: str
+):
+    import warnings
+    import statsmodels.formula.api as smf
+
+    formula = f"{y} ~ " + (" + ".join(xs) if xs else "1")
+    try:
+        model = smf.mixedlm(formula, data=sub, groups=sub[entity])
+        result = None
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for method in (["lbfgs", "powell"], "powell", "cg"):
+                try:
+                    candidate = model.fit(reml=False, method=method, disp=False)
+                except Exception:
+                    continue
+                if bool(getattr(candidate, "converged", False)):
+                    result = candidate
+                    break
+                if result is None:
+                    result = candidate
+        if result is None:
+            raise RuntimeError("all MixedLM optimizers failed")
+    except Exception as exc:
+        raise RuntimeError(f"PROC PANEL: RANONE model fit failed: {exc}") from exc
+    if not bool(getattr(result, "converged", False)):
+        raise RuntimeError("PROC PANEL: the RANONE mixed-effects model did not converge")
+    try:
+        beta = np.asarray(result.fe_params, dtype=float).reshape(-1)
+        raw_cov = result.cov_params()
+        expected = len(xs) + 1
+        if hasattr(raw_cov, "loc") and hasattr(result.fe_params, "index"):
+            labels = list(result.fe_params.index)
+            cov = np.asarray(raw_cov.loc[labels, labels], dtype=float)
+        else:
+            full_cov = np.asarray(raw_cov, dtype=float)
+            if full_cov.ndim != 2:
+                full_cov = np.diag(np.asarray(full_cov, dtype=float).reshape(-1))
+            # MixedLMResults.cov_params() includes variance parameters after
+            # the fixed-effect block.  Hausman inference needs the fixed-effect
+            # covariance submatrix only.
+            cov = full_cov[:expected, :expected]
+        fitted = np.asarray(result.fittedvalues, dtype=float).reshape(-1)
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise RuntimeError(
+            f"PROC PANEL: could not read RANONE estimates: {exc}"
+        ) from exc
+    expected = len(xs) + 1
+    if len(beta) != expected or cov.shape != (expected, expected):
+        raise RuntimeError("PROC PANEL: RANONE returned an unexpected parameter shape")
+    se = np.sqrt(np.maximum(np.diag(cov), 0.0))
+    if not np.all(np.isfinite(beta)) or not np.all(np.isfinite(se)):
+        raise RuntimeError("PROC PANEL: RANONE produced non-finite estimates")
+    if len(fitted) != len(sub) or not np.all(np.isfinite(fitted)):
+        raise RuntimeError("PROC PANEL: RANONE fitted values are non-finite")
+    try:
+        cov_re = result.cov_re
+        group_variance = float(
+            cov_re.iloc[0, 0] if hasattr(cov_re, "iloc") else np.asarray(cov_re).reshape(-1)[0]
+        )
+    except (AttributeError, TypeError, ValueError, IndexError) as exc:
+        raise RuntimeError(f"PROC PANEL: could not read RANONE variance: {exc}") from exc
+    if not np.isfinite(group_variance):
+        # A zero/boundary random-effect variance can leave statsmodels without
+        # a finite covariance entry; the fixed-effect fit is still usable.
+        group_variance = 0.0
+    if group_variance < 0:
+        raise RuntimeError("PROC PANEL: RANONE returned an invalid group variance")
+    residual_scale = float(getattr(result, "scale", float("nan")))
+    if not np.isfinite(residual_scale) or residual_scale < 0:
+        residual_scale = 0.0
+    return {
+        "beta": beta,
+        "cov": cov,
+        "se": se,
+        "fitted": fitted,
+        "residual": sub[y].to_numpy(dtype=float) - fitted,
+        "sigma2": residual_scale,
+        "group_variance": group_variance,
+        "n": len(sub),
+        "p": expected,
+        "names": ["Intercept"] + list(xs),
+        "result": result,
+    }
+
+
+def _panel_hausman(fixed: dict, random: dict):
+    """Hausman contrast of FE and RE slope coefficients."""
+    if not fixed["names"]:
+        return None
+    fbeta = np.asarray(fixed["beta"], dtype=float)
+    rbeta = np.asarray(random["beta"], dtype=float)[1:]
+    fcov = np.asarray(fixed["cov"], dtype=float)
+    rcov = np.asarray(random["cov"], dtype=float)[1:, 1:]
+    if len(fbeta) != len(rbeta) or fcov.shape != rcov.shape:
+        return None
+    difference = fbeta - rbeta
+    vdiff = fcov - rcov
+    # A conventional Hausman covariance difference is positive definite in
+    # well-behaved samples.  Use a symmetric eigenvalue cutoff and generalized
+    # inverse for finite-sample boundary cases rather than failing the whole
+    # PROC after both component fits succeeded.
+    try:
+        eigenvalues, eigenvectors = np.linalg.eigh((vdiff + vdiff.T) / 2.0)
+        cutoff = max(float(np.max(np.abs(eigenvalues))) * 1e-10, 1e-14)
+        positive = eigenvalues > cutoff
+        if np.any(positive):
+            inv = (eigenvectors[:, positive] / eigenvalues[positive]) @ eigenvectors[:, positive].T
+        else:
+            inv = np.linalg.pinv(vdiff, rcond=1e-10)
+        statistic = float(difference @ inv @ difference)
+    except (np.linalg.LinAlgError, ValueError, FloatingPointError):
+        return None
+    if not np.isfinite(statistic):
+        return None
+    statistic = max(0.0, statistic)
+    from scipy.stats import chi2
+    return statistic, int(len(difference)), float(chi2.sf(statistic, len(difference)))
+
+
+def _print_panel_parameter_table(result: dict, title: str):
+    def fmt(value):
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return "."
+        if not np.isfinite(value):
+            return "."
+        return f"{value:.8g}"
+    print(title)
+    print(f"{'Parameter':<24}{'Estimate':>16}{'Std Error':>16}")
+    for i, name in enumerate(result["names"]):
+        print(f"{name:<24}{fmt(result['beta'][i]):>16}{fmt(result['se'][i]):>16}")
+    print()
+
+
+def proc_panel_fit(
+    df: pd.DataFrame,
+    y: str,
+    xs: list,
+    id_vars: list | None = None,
+    method: str = "pooled",
+    out_stats: dict | None = None,
+    procedure: str = "PANEL",
+    time_var: str | None = None,
+    entity_var: str | None = None,
+    hausman: bool = False,
+):
+    """Fit the focused PROC PANEL/TSCSREG panel-data subset.
+
+    ``method='pooled'`` is ordinary OLS with an intercept.  ``fixone``
+    performs the standard entity within transformation using only numpy and
+    pandas.  ``ranone`` uses statsmodels ``MixedLM`` with one random
+    intercept.  ``both`` fits FIXONE and RANONE and reports a Hausman contrast
+    of their slope coefficients.  The time ID is required syntactically but
+    no time fixed effects, dynamic lag/lead terms, Parks autocorrelation, or
+    GMM estimators are supported.
+    """
+    if not isinstance(df, pd.DataFrame):
+        raise RuntimeError("PROC PANEL: input data must be a pandas DataFrame")
+    if isinstance(df.columns, pd.MultiIndex):
+        raise RuntimeError("PROC PANEL: multi-index column names are not supported")
+    # The compiler-facing form passes [entity, time].  Also accept the natural
+    # direct-runtime shorthand entity_var= plus time_var= (and the positional
+    # ``entity, time`` shorthand) so the helper is convenient outside generated
+    # code without changing the codegen contract.
+    if entity_var is not None:
+        if time_var is None:
+            raise RuntimeError(
+                "PROC PANEL: time_var is required when entity_var is supplied"
+            )
+        id_vars = [entity_var, time_var]
+    elif time_var is not None:
+        if isinstance(id_vars, str):
+            id_vars = [id_vars, time_var]
+        else:
+            id_vars = list(id_vars or []) + [time_var]
+    if isinstance(id_vars, str):
+        parts = [part for part in re.split(r"[\s,]+", id_vars.strip()) if part]
+        if len(parts) == 1 and time_var is None and re.fullmatch(r"[A-Za-z_]\w*", str(method)):
+            # ``proc_panel_fit(df, y, xs, "firm", "year")`` maps the fifth
+            # positional argument to ``method`` under older helper signatures.
+            parts = [parts[0], str(method)]
+            method = "pooled"
+        id_vars = parts
+    id_vars = [str(name).lower() for name in (id_vars or [])]
+    if len(id_vars) != 2 or len(set(id_vars)) != 2:
+        raise RuntimeError(
+            "PROC PANEL: id_vars must contain exactly the entity ID and time ID"
+        )
+    entity, time_id = id_vars
+    y = str(y or "").lower()
+    xs = [str(name).lower() for name in (xs or [])]
+    method_text = str(method or "pooled").lower()
+    method_pieces = [piece for piece in re.split(r"[\s,]+", method_text) if piece]
+    if len(method_pieces) > 1 and set(method_pieces) <= {"fixone", "ranone"}:
+        method_key = "both"
+    else:
+        method_key = method_text
+    if hausman:
+        if method_key == "pooled":
+            method_key = "both"
+        elif method_key == "fixone":
+            method_key = "both"
+        elif method_key == "ranone":
+            method_key = "both"
+    if method_key in {"fixone", "ranone", "pooled", "both"}:
+        pass
+    elif method_key in {"hausman", "hausman.test"}:
+        method_key = "both"
+    elif method_key in {"fe", "fixed"}:
+        method_key = "fixone"
+    elif method_key in {"re", "random"}:
+        method_key = "ranone"
+    else:
+        raise RuntimeError(
+            f"PROC PANEL: unsupported estimation method {method!r}; use POOLED, "
+            "FIXONE, or RANONE"
+        )
+    if not y:
+        raise RuntimeError("PROC PANEL: MODEL response is required")
+    if len(xs) != len(set(xs)):
+        raise RuntimeError("PROC PANEL: MODEL predictor names must be unique")
+    if y in xs:
+        raise RuntimeError("PROC PANEL: the response cannot also be a predictor")
+    if entity in [y] + xs or time_id in [y] + xs:
+        raise RuntimeError(
+            "PROC PANEL: entity/time ID variables cannot be response or predictors"
+        )
+
+    work = df.copy()
+    normalized_columns = [str(column).lower() for column in work.columns]
+    if len(set(normalized_columns)) != len(normalized_columns):
+        raise RuntimeError(
+            "PROC PANEL: input data contains duplicate variable names after case normalization"
+        )
+    work.columns = normalized_columns
+    required = list(dict.fromkeys([y] + xs + id_vars))
+    missing = [name for name in required if name not in work.columns]
+    if missing:
+        raise RuntimeError(
+            "PROC PANEL: variable(s) not found in DATA=: "
+            + ", ".join(repr(name) for name in missing)
+        )
+    for name in [y] + xs:
+        if not pd.api.types.is_numeric_dtype(work[name]):
+            raise RuntimeError(f"PROC PANEL: MODEL variable {name!r} must be numeric")
+        converted = pd.to_numeric(work[name], errors="coerce")
+        observed = converted.notna().to_numpy()
+        if np.any(observed) and not np.all(
+            np.isfinite(converted[observed].to_numpy(dtype=float))
+        ):
+            raise RuntimeError(
+                f"PROC PANEL: MODEL variable {name!r} contains a non-finite value"
+            )
+        work[name] = converted
+    entity_values, entity_missing = _panel_normalize_id_values(work[entity], entity)
+    time_values, time_missing = _panel_normalize_id_values(work[time_id], time_id)
+    work[entity] = entity_values
+    work[time_id] = time_values
+    complete = (
+        work[[y] + xs].notna().all(axis=1)
+        & ~entity_missing
+        & ~time_missing
+    )
+    keep_positions = np.flatnonzero(complete.to_numpy(dtype=bool))
+    sub = work.iloc[keep_positions].copy()
+    if sub.empty:
+        raise RuntimeError(
+            "PROC PANEL: no complete observations remain after dropping missing "
+            "response, predictor, or ID values"
+        )
+    n_entities = int(sub[entity].nunique(dropna=True))
+    n_times = int(sub[time_id].nunique(dropna=True))
+    n = len(sub)
+    if method_key in {"fixone", "ranone", "both"} and n_entities < 2:
+        raise RuntimeError(
+            "PROC PANEL: at least two complete entity IDs are required for "
+            "FIXONE/RANONE"
+        )
+    y_values = sub[y].to_numpy(dtype=float)
+    x_values = (
+        np.column_stack([sub[name].to_numpy(dtype=float) for name in xs])
+        if xs else np.empty((n, 0), dtype=float)
+    )
+    if method_key in {"ranone", "both"}:
+        fixed_design = np.column_stack([np.ones(n, dtype=float), x_values])
+        if np.linalg.matrix_rank(fixed_design) < len(xs) + 1:
+            raise RuntimeError(
+                "PROC PANEL: the RANONE fixed-effects design matrix is rank deficient"
+            )
+
+    if method_key == "pooled":
+        design = np.column_stack([np.ones(n, dtype=float), x_values])
+        primary = _panel_ols_fit(
+            y_values, design, ["Intercept"] + xs, "pooled OLS"
+        )
+        secondary = None
+    elif method_key == "fixone":
+        primary = _panel_within_fit(y_values, x_values, sub[entity], xs)
+        secondary = None
+    elif method_key == "ranone":
+        primary = _panel_random_effects_fit(sub, y, xs, entity)
+        secondary = None
+    else:
+        fixed = _panel_within_fit(y_values, x_values, sub[entity], xs)
+        random = _panel_random_effects_fit(sub, y, xs, entity)
+        primary = fixed
+        secondary = random
+
+    print(f"The {str(procedure).upper()} Procedure")
+    print()
+    if method_key == "pooled":
+        print("Panel Estimation Method: Pooled OLS")
+    elif method_key == "fixone":
+        print("Panel Estimation Method: FIXONE (entity fixed effects)")
+    elif method_key == "ranone":
+        print("Panel Estimation Method: RANONE (entity random effects)")
+    else:
+        print("Panel Estimation Methods: FIXONE and RANONE")
+    print(f"Number of Observations Used: {n}")
+    print(f"Number of Observations: {n}")
+    print(f"Observations Excluded: {len(df) - n}")
+    print(f"Number of Entities: {n_entities}")
+    print(f"Number of Groups: {n_entities}")
+    print(f"Number of Cross Sections: {n_entities}")
+    print(f"Number of Time Series: {n_times}")
+    print(f"Entity ID: {entity}")
+    print(f"Time ID: {time_id}")
+    if method_key in {"ranone", "both"}:
+        print("Estimator: statsmodels MixedLM (RANONE)")
+    print()
+    _print_panel_parameter_table(
+        primary,
+        "Parameter Estimates (FIXONE slopes)"
+        if method_key == "fixone"
+        else "Parameter Estimates (POOLED)"
+        if method_key == "pooled"
+        else "Parameter Estimates (RANONE)"
+        if method_key == "ranone"
+        else "Parameter Estimates (FIXONE slopes)",
+    )
+    if method_key == "ranone":
+        print("Variance Components")
+        print(f"  Entity Variance: {primary['group_variance']:.8g}")
+        print(f"  Group Variance: {primary['group_variance']:.8g}")
+        print(f"  Residual Variance: {primary['sigma2']:.8g}")
+        print()
+    if secondary is not None:
+        _print_panel_parameter_table(secondary, "Parameter Estimates (RANONE)")
+        print("Variance Components")
+        print(f"  Entity Variance: {secondary['group_variance']:.8g}")
+        print(f"  Group Variance: {secondary['group_variance']:.8g}")
+        print(f"  Residual Variance: {secondary['sigma2']:.8g}")
+        print()
+        hausman = _panel_hausman(primary, secondary)
+        if hausman is not None:
+            statistic, df, p_value = hausman
+            print("Hausman Test for Random Effects")
+            print(f"{'DF':<8}{'Value':>16}{'Pr > ChiSq':>16}")
+            print(f"{df:<8}{statistic:.8g}{p_value:>16.8g}")
+            print(f"  DF: {df}")
+            print(f"  Value: {statistic:.8g}")
+            print(f"  Pr > ChiSq: {p_value:.8g}")
+        else:
+            print("Hausman Test for Random Effects: not available for this rank-deficient fit")
+        print()
+
+    if out_stats is None:
+        return None
+    aliases = {
+        "p": primary["fitted"],
+        "pred": primary["fitted"],
+        "predicted": primary["fitted"],
+        "prediction": primary["fitted"],
+    }
+    result_df = work.iloc[keep_positions].copy()
+    for stat, names in (out_stats or {}).items():
+        values = aliases.get(str(stat).lower())
+        if values is None:
+            continue
+        if isinstance(names, str):
+            names = [names]
+        for name in names or []:
+            result_df[str(name).lower()] = values
+    return result_df
+
+
+def proc_tscsreg_fit(
+    df: pd.DataFrame,
+    y: str,
+    xs: list,
+    id_vars: list,
+    method: str = "pooled",
+    out_stats: dict | None = None,
+):
+    """Alias runtime entry point for the accepted TSCSREG spelling."""
+    return proc_panel_fit(
+        df, y, xs, id_vars, method=method, out_stats=out_stats,
+        procedure="TSCSREG",
+    )
+
+
 def proc_hpmixed_fit(
     df: pd.DataFrame,
     y: str,

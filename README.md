@@ -605,7 +605,23 @@ interactions, character or event/trial responses, Poisson/Gamma/etc.,
 `NOINT`/`OFFSET`/`SCALE`/confidence controls, `WITHIN=`, MDEP/unstructured/fixed
 working correlations, model-based standard errors, `BY`/`FREQ`/`WEIGHT`, SAS's
 weighted GEE for monotone dropout, or PROC/graphics options; each unsupported
-form raises a clear compile error rather than being ignored), and
+form raises a clear compile error rather than being ignored), `GLIMMIX`
+(a focused generalized-linear mixed model: `DATA=`, one `CLASS` subject,
+a plain numeric `MODEL response = x1 x2 ...`, and exactly one
+`RANDOM INTERCEPT / SUBJECT=subject` statement. `DIST=BINARY` uses
+statsmodels `BinomialBayesMixedGLM` with `LINK=LOGIT`; `DIST=POISSON` uses
+`PoissonBayesMixedGLM` with `LINK=LOG`. Complete rows are scored with
+`OUTPUT OUT=ds P=fit` (also `PREDICTED=`), retaining input order. Normal
+responses are intentionally rejected (use PROC MIXED), as are categorical
+effects beyond the subject, random slopes, and R-side covariance structures;
+see `examples/proc_glimmix.sas`), `PANEL` (and its `TSCSREG` alias: requires
+`DATA=`, `ID entity time;`, and a plain numeric `MODEL`; the default is
+pooled OLS, `FIXONE` performs the pandas/numpy entity within transformation,
+and `RANONE` uses statsmodels `MixedLM`. Supplying `FIXONE RANONE` (or
+`HAUSMAN`) fits both and reports a Hausman statistic. `OUTPUT OUT=ds P=fit`
+writes complete-case fitted values. Time effects, dynamic panels, Parks
+autocorrelation, and GMM options are rejected explicitly; see
+`examples/proc_panel.sas`), and
 `SURVEYLOGISTIC`
 (survey-weighted binary logistic regression -- same `MODEL y = x1 x2
 ...;` parsing as `LOGISTIC`/`REG` (plain numeric predictors, no
@@ -1757,7 +1773,7 @@ like `SGPLOT`, not a data table) — `ANOM` is chart-/print-only, like
 `TTEST`/`ANOVA`/`CLUSTER`).
 `MODEL y = x1 x2
 ...;` is the shared syntax for `REG`, `LOGISTIC`, `GLM`, `ANOVA`,
-`GENMOD`, `GEE`, `ROBUSTREG`, `QUANTREG`, `COUNTREG`, `TOBIT`, `LIFEREG`, `CATMOD`, `MIXED`, `HPMIXED`, `PLS`,
+`GENMOD`, `GEE`, `GLIMMIX`, `PANEL`/`TSCSREG`, `ROBUSTREG`, `QUANTREG`, `COUNTREG`, `TOBIT`, `LIFEREG`, `CATMOD`, `MIXED`, `HPMIXED`, `PLS`,
 `GLMSELECT`, `GAM`, `RSREG`, `HPSPLIT`, `HPNEURAL`, and `LOESS` (scoped to a
 single predictor for `LOESS` only; `NLIN`
 uses its own `MODEL y = <expr>;` shape, described above, not this shared
@@ -2008,7 +2024,7 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
   time).
 - The following PROC names are not implemented and raise a clear
   `NotImplementedError` naming the missing PROC, rather than silently doing
-  nothing: `GLIMMIX`, `CALIS`, `PANEL`, `TSCSREG`, `SGMAP`, `TEMPLATE`,
+  nothing: `CALIS`, `SGMAP`, `TEMPLATE`,
   `DOCUMENT`, `METADATA`, `DS2`, `LUA`, `GROOVY`, `MCMC`, `BCHOICE`,
   `ICPHREG`, `ADAPTIVEREG`, `TRANSREG`, `PRINQUAL`, `OPTEX`, `SIMLIN`,
   `SIMSYSTEM`, `SSM`, `X12`, `X13`, `GINSIDE`, `GEOCODE`, `MAPIMPORT`,

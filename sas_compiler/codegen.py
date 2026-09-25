@@ -1614,6 +1614,10 @@ class CodeGen:
             self._gen_proc_genmod(proc)
         elif name == "gee":
             self._gen_proc_gee(proc)
+        elif name == "glimmix":
+            self._gen_proc_glimmix(proc)
+        elif name in ("panel", "tscsreg"):
+            self._gen_proc_panel(proc)
         elif name == "discrim":
             self._gen_proc_discrim(proc)
         elif name == "candisc":
@@ -4940,6 +4944,627 @@ class CodeGen:
             f"corr={corr!r}, out_stats={out_stats_lit})"
         )
         if out:
+            self._store_out(out_raw, out, "_scored")
+
+    @staticmethod
+    def _glimmix_output_stats(output_clause):
+        """Validate the deliberately tiny GLIMMIX OUTPUT surface."""
+        if output_clause.get("unsupported_tokens"):
+            tokens = ", ".join(
+                str(token).upper()
+                for token in output_clause.get("unsupported_tokens", [])
+            )
+            raise CodegenError(
+                f"PROC GLIMMIX: unsupported OUTPUT statistic(s): {tokens}; "
+                "the focused subset supports P= / PREDICTED="
+            )
+        aliases = {"p": "p", "pred": "p", "predicted": "p", "prediction": "p"}
+        result: dict[str, list[str]] = {}
+        used_names: set[str] = set()
+        for statkw, var, names in output_clause.get("stats", []):
+            key = str(statkw).lower()
+            canonical = aliases.get(key)
+            if canonical is None:
+                raise CodegenError(
+                    f"PROC GLIMMIX: unsupported OUTPUT statistic {str(statkw).upper()!r}; "
+                    "the focused subset supports P= / PREDICTED="
+                )
+            if var is not None:
+                raise CodegenError(
+                    f"PROC GLIMMIX: OUTPUT {str(statkw).upper()}(...) form is "
+                    "not supported; use P=column-name"
+                )
+            if isinstance(names, str):
+                names = [names]
+            names = list(names or [])
+            if not names:
+                raise CodegenError(
+                    f"PROC GLIMMIX: OUTPUT {str(statkw).upper()}= requires an "
+                    "output variable name"
+                )
+            for raw_name in names:
+                name = str(raw_name).lower()
+                if not re.fullmatch(r"[a-z_]\w*", name):
+                    raise CodegenError(
+                        f"PROC GLIMMIX: invalid OUTPUT column name {raw_name!r}"
+                    )
+                if name in used_names:
+                    raise CodegenError(
+                        f"PROC GLIMMIX: OUTPUT column {name.upper()!r} is specified "
+                        "more than once"
+                    )
+                used_names.add(name)
+                result.setdefault(canonical, []).append(name)
+        if not result:
+            raise CodegenError(
+                "PROC GLIMMIX OUTPUT requires at least one of P= or PREDICTED="
+            )
+        return result
+
+    @staticmethod
+    def _panel_output_stats(output_clause, label="PANEL"):
+        """Validate the fitted-value-only PANEL/TSCSREG OUTPUT surface."""
+        if output_clause.get("unsupported_tokens"):
+            tokens = ", ".join(
+                str(token).upper()
+                for token in output_clause.get("unsupported_tokens", [])
+            )
+            raise CodegenError(
+                f"PROC PANEL: unsupported OUTPUT statistic(s): {tokens}; "
+                "the focused subset supports P= / PREDICTED="
+            )
+        aliases = {"p": "p", "pred": "p", "predicted": "p", "prediction": "p"}
+        result: dict[str, list[str]] = {}
+        used_names: set[str] = set()
+        for statkw, var, names in output_clause.get("stats", []):
+            key = str(statkw).lower()
+            canonical = aliases.get(key)
+            if canonical is None:
+                raise CodegenError(
+                    f"PROC PANEL: unsupported OUTPUT statistic {str(statkw).upper()!r}; "
+                    "the focused subset supports P= / PREDICTED="
+                )
+            if var is not None:
+                raise CodegenError(
+                    f"PROC PANEL: OUTPUT {str(statkw).upper()}(...) form is "
+                    "not supported; use P=column-name"
+                )
+            if isinstance(names, str):
+                names = [names]
+            names = list(names or [])
+            if not names:
+                raise CodegenError(
+                    f"PROC PANEL: OUTPUT {str(statkw).upper()}= requires an "
+                    "output variable name"
+                )
+            for raw_name in names:
+                name = str(raw_name).lower()
+                if not re.fullmatch(r"[a-z_]\w*", name):
+                    raise CodegenError(
+                        f"PROC PANEL: invalid OUTPUT column name {raw_name!r}"
+                    )
+                if name in used_names:
+                    raise CodegenError(
+                        f"PROC PANEL: OUTPUT column {name.upper()!r} is specified "
+                        "more than once"
+                    )
+                used_names.add(name)
+                result.setdefault(canonical, []).append(name)
+        if not result:
+            raise CodegenError(
+                "PROC PANEL OUTPUT requires at least one of P= or PREDICTED="
+            )
+        return result
+
+    @classmethod
+    def _parse_glimmix_model(cls, raw: str):
+        """Parse ``MODEL y = x... / DIST=... LINK=...`` for GLIMMIX."""
+        if not isinstance(raw, str) or not raw.strip():
+            raise CodegenError("PROC GLIMMIX requires a MODEL statement")
+        text = re.sub(r"/\*.*?\*/", " ", raw, flags=re.S).strip().rstrip(";").strip()
+        if "=" not in text:
+            raise CodegenError(
+                "PROC GLIMMIX MODEL must have the form 'response = predictors'"
+            )
+        lhs, rhs_and_options = text.split("=", 1)
+        if "/" in rhs_and_options:
+            rhs, option_text = rhs_and_options.split("/", 1)
+        else:
+            rhs, option_text = rhs_and_options, ""
+        lhs = lhs.strip()
+        if not re.fullmatch(r"[A-Za-z_]\w*", lhs):
+            raise CodegenError(
+                "PROC GLIMMIX MODEL requires one plain numeric response variable; "
+                f"got {lhs!r}"
+            )
+        y = lhs.lower()
+        rhs = rhs.strip()
+        if rhs:
+            predictors = [
+                token.lower()
+                for token in re.split(r"[\s,+]+", rhs)
+                if token and token != "+"
+            ]
+            if not all(re.fullmatch(r"[a-z_]\w*", token) for token in predictors):
+                raise CodegenError(
+                    "PROC GLIMMIX MODEL predictors must be plain numeric variable "
+                    f"names; got {rhs!r}"
+                )
+        else:
+            predictors = []
+        if len(predictors) != len(set(predictors)):
+            raise CodegenError("PROC GLIMMIX MODEL predictor names must be unique")
+        if y in predictors:
+            raise CodegenError(
+                "PROC GLIMMIX MODEL response cannot also be a predictor"
+            )
+
+        # Keep this option parser local rather than reusing GEE's diagnostics:
+        # GLIMMIX has a different distribution vocabulary and explicitly
+        # rejects the NORMAL family (which belongs to PROC MIXED here).
+        option_text = re.sub(r"\s+", " ", option_text.strip())
+        options: dict[str, str] = {}
+        if option_text:
+            option_pattern = re.compile(
+                r"([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)", re.I
+            )
+            matches = list(option_pattern.finditer(option_text))
+            residue = option_pattern.sub("", option_text).strip(" ,")
+            if not matches or residue:
+                raise CodegenError(
+                    f"PROC GLIMMIX: unsupported MODEL option syntax {option_text!r}; "
+                    "use DIST=BINARY|POISSON and LINK=LOGIT|LOG"
+                )
+            for match in matches:
+                key, value = match.group(1).lower(), match.group(2).lower()
+                if key in options:
+                    raise CodegenError(
+                        f"PROC GLIMMIX: MODEL option {key.upper()}= was specified "
+                        "more than once"
+                    )
+                options[key] = value
+        unknown = sorted(set(options) - {"dist", "d", "link"})
+        if unknown:
+            raise CodegenError(
+                "PROC GLIMMIX: unsupported MODEL option(s): "
+                + ", ".join(name.upper() for name in unknown)
+            )
+        dist_entries = [options[key] for key in ("dist", "d") if key in options]
+        dist_raw = dist_entries[0] if dist_entries else "binary"
+        dist_aliases = {
+            "binary": "binary", "binomial": "binary", "bin": "binary", "b": "binary",
+            "poisson": "poisson", "pois": "poisson", "p": "poisson",
+        }
+        if dist_raw in {"normal", "gaussian", "nor", "n"}:
+            raise CodegenError(
+                "PROC GLIMMIX: DIST=NORMAL is not supported; use DIST=BINARY "
+                "or DIST=POISSON (the Normal linear mixed model is PROC MIXED)"
+            )
+        if dist_raw not in dist_aliases:
+            raise CodegenError(
+                f"PROC GLIMMIX: unsupported DIST={dist_raw.upper()!r}; supported "
+                "distributions are BINARY and POISSON"
+            )
+        dist = dist_aliases[dist_raw]
+        link_raw = options.get("link")
+        if link_raw is None:
+            link = "logit" if dist == "binary" else "log"
+        else:
+            link_aliases = {
+                "logit": "logit", "log": "log", "identity": "identity",
+                "id": "identity", "cloglog": "cloglog",
+            }
+            if link_raw not in link_aliases:
+                raise CodegenError(
+                    f"PROC GLIMMIX: unsupported LINK={link_raw.upper()!r}; "
+                    "BINARY supports LOGIT and POISSON supports LOG"
+                )
+            link = link_aliases[link_raw]
+        if dist == "binary" and link != "logit":
+            raise CodegenError(
+                "PROC GLIMMIX: the BINARY distribution supports only LINK=LOGIT"
+            )
+        if dist == "poisson" and link != "log":
+            raise CodegenError(
+                "PROC GLIMMIX: the POISSON distribution supports only LINK=LOG"
+            )
+        return y, predictors, dist, link
+
+    @staticmethod
+    def _parse_glimmix_class(raw):
+        if isinstance(raw, list):
+            names = [str(item[0] if isinstance(item, (tuple, list)) else item).lower()
+                     for item in raw]
+        else:
+            names = [str(raw).strip().lower()]
+        if len(names) != 1 or not re.fullmatch(r"[a-z_]\w*", names[0]):
+            raise CodegenError(
+                "PROC GLIMMIX CLASS must contain exactly one bare subject variable"
+            )
+        return names[0]
+
+    @staticmethod
+    def _parse_glimmix_random(raw):
+        if not isinstance(raw, str) or not raw.strip():
+            raise CodegenError(
+                "PROC GLIMMIX requires exactly one RANDOM INTERCEPT / "
+                "SUBJECT= statement"
+            )
+        text = re.sub(r"/\*.*?\*/", " ", raw, flags=re.S).strip().rstrip(";").strip()
+        text = re.sub(r"^random\b", "", text, count=1, flags=re.I).strip()
+        if re.search(r"(?i)\b(?:cov|vcov|type|diag|un|rside|r-side|interaction)\b", text):
+            raise CodegenError(
+                "PROC GLIMMIX: R-side covariance structures are not supported; "
+                "use one RANDOM INTERCEPT / SUBJECT=statement"
+            )
+        match = re.fullmatch(
+            r"intercept\s*/\s*subject\s*=\s*([A-Za-z_]\w*)", text, flags=re.I
+        )
+        if match:
+            return match.group(1).lower()
+        raise CodegenError(
+            "PROC GLIMMIX: RANDOM must be exactly "
+            "'INTERCEPT / SUBJECT=subjectvar'; random slopes and R-side "
+            "covariance structures are not supported"
+        )
+
+    def _gen_proc_glimmix(self, proc: A.ProcStep):
+        """Generate the focused binary/Poisson GLIMMIX subset."""
+        allowed_options = {
+            "data", "obs", "firstobs", "_data_where", "_data_options",
+            "_extra", "_duplicate_options",
+        }
+        for key in proc.options:
+            if key not in allowed_options:
+                raise CodegenError(
+                    f"PROC GLIMMIX: unsupported PROC option {key.upper()}"
+                )
+        if proc.options.get("_extra"):
+            raise CodegenError(
+                "PROC GLIMMIX: unsupported or malformed PROC option token(s): "
+                f"{proc.options['_extra']!r}"
+            )
+        if proc.options.get("_duplicate_options"):
+            duplicates = ", ".join(
+                sorted({str(key).upper() for key in proc.options["_duplicate_options"]})
+            )
+            raise CodegenError(
+                f"PROC GLIMMIX: option(s) may be specified only once: {duplicates}"
+            )
+        if proc.options.get("_data_options"):
+            names = ", ".join(
+                sorted(str(key).upper() for key in proc.options["_data_options"])
+            )
+            raise CodegenError(
+                "PROC GLIMMIX: DATA= options support only WHERE=, OBS=, and "
+                f"FIRSTOBS=; unsupported option(s): {names}"
+            )
+        if "data" not in proc.options:
+            raise CodegenError("PROC GLIMMIX requires DATA=<dataset>")
+        data_value = proc.options.get("data")
+        if data_value is not None and (
+            not isinstance(data_value, str) or not data_value.strip()
+        ):
+            raise CodegenError("PROC GLIMMIX DATA= requires a dataset name")
+
+        allowed_clauses = {"class", "model", "random", "output", "where"}
+        for kind, _payload in proc.clauses:
+            if kind not in allowed_clauses:
+                raise CodegenError(
+                    f"PROC GLIMMIX: {str(kind).upper()} statement is not supported; "
+                    "supported statements are CLASS, MODEL, RANDOM, OUTPUT, and WHERE"
+                )
+        for statement in allowed_clauses:
+            if sum(kind == statement for kind, _payload in proc.clauses) > 1:
+                raise CodegenError(
+                    f"PROC GLIMMIX: specify at most one {statement.upper()} statement"
+                )
+        model_raw = self._clause(proc, "model")
+        if model_raw is None:
+            raise CodegenError("PROC GLIMMIX requires a MODEL statement")
+        class_raw = self._clause(proc, "class")
+        if class_raw is None:
+            raise CodegenError("PROC GLIMMIX requires one CLASS subject variable")
+        random_raw = self._clause(proc, "random")
+        if random_raw is None:
+            raise CodegenError(
+                "PROC GLIMMIX requires exactly one RANDOM INTERCEPT / SUBJECT= statement"
+            )
+        y, xs, dist, link = self._parse_glimmix_model(model_raw)
+        subject_var = self._parse_glimmix_random(random_raw)
+        class_var = self._parse_glimmix_class(class_raw)
+        if class_var != subject_var:
+            raise CodegenError(
+                "PROC GLIMMIX: the CLASS subject variable and RANDOM SUBJECT= "
+                f"variable must match (CLASS={class_var!r}, SUBJECT={subject_var!r})"
+            )
+        if subject_var == y or subject_var in xs:
+            raise CodegenError(
+                "PROC GLIMMIX: CLASS effect beyond the random-intercept subject "
+                "is not supported; the SUBJECT= variable cannot be the response "
+                "or a fixed-effect predictor"
+            )
+
+        output_clause = self._clause(proc, "output")
+        out = None
+        out_raw = None
+        out_stats_lit = "None"
+        if output_clause is not None:
+            if not output_clause.get("out"):
+                raise CodegenError("PROC GLIMMIX OUTPUT requires OUT=<dataset>")
+            out = output_clause["out"]
+            out_raw = output_clause.get("out_raw")
+            if not isinstance(out_raw, str) or not re.fullmatch(
+                r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?", out_raw
+            ):
+                raise CodegenError("PROC GLIMMIX OUTPUT requires OUT=<dataset>")
+            out_stats_lit = repr(self._glimmix_output_stats(output_clause))
+
+        for option_name in ("obs", "firstobs"):
+            if option_name not in proc.options:
+                continue
+            raw = proc.options[option_name]
+            try:
+                numeric = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                raise CodegenError(
+                    f"PROC GLIMMIX: {option_name.upper()}= must be a positive integer"
+                ) from None
+            if not math.isfinite(numeric) or numeric < 1 or numeric != int(numeric):
+                raise CodegenError(
+                    f"PROC GLIMMIX: {option_name.upper()}= must be a positive integer"
+                )
+            proc.options[option_name] = int(numeric)
+        if proc.options.get("_data_where") is True:
+            raise CodegenError("PROC GLIMMIX: DATA= WHERE= requires an expression")
+
+        dsname = self._resolve_ds(proc)
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        data_where = proc.options.get("_data_where")
+        if data_where is not None:
+            self.w(
+                "_df = _r.apply_ds_opts(_df, where=(lambda row: "
+                f"_r.truthy({self.gen_expr(data_where, varmap='row')})))"
+            )
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_scored = _r.proc_glimmix_fit(_df, {y!r}, {xs!r}, {subject_var!r}, "
+            f"dist={dist!r}, link={link!r}, out_stats={out_stats_lit})"
+        )
+        if out is not None:
+            self._store_out(out_raw, out, "_scored")
+
+    @staticmethod
+    def _parse_panel_id(raw):
+        if isinstance(raw, list):
+            names = [str(item[0] if isinstance(item, (tuple, list)) else item).lower()
+                     for item in raw]
+        else:
+            text = re.sub(r"/\*.*?\*/", " ", str(raw or ""), flags=re.S)
+            text = text.strip().rstrip(";").strip()
+            if not re.fullmatch(
+                r"[A-Za-z_]\w*(?:[\s,]+[A-Za-z_]\w*){1}", text
+            ):
+                raise CodegenError(
+                    "PROC PANEL ID must name exactly one entity ID and one time ID"
+                )
+            names = [token.lower() for token in re.split(r"[\s,]+", text) if token]
+        if len(names) != 2 or len(set(names)) != 2:
+            raise CodegenError(
+                "PROC PANEL ID must contain exactly two distinct variables: "
+                "the entity ID followed by the time ID"
+            )
+        return names
+
+    @classmethod
+    def _parse_panel_model(cls, raw: str):
+        if not isinstance(raw, str) or not raw.strip():
+            raise CodegenError("PROC PANEL requires a MODEL statement")
+        text = re.sub(r"/\*.*?\*/", " ", raw, flags=re.S).strip().rstrip(";").strip()
+        if "=" not in text:
+            raise CodegenError(
+                "PROC PANEL MODEL must have the form 'response = predictors'"
+            )
+        lhs, rhs_and_options = text.split("=", 1)
+        if "/" in rhs_and_options:
+            rhs, option_text = rhs_and_options.split("/", 1)
+        else:
+            rhs, option_text = rhs_and_options, ""
+        lhs = lhs.strip()
+        if not re.fullmatch(r"[A-Za-z_]\w*", lhs):
+            raise CodegenError(
+                "PROC PANEL MODEL requires one plain numeric response variable"
+            )
+        y = lhs.lower()
+        rhs = rhs.strip()
+        predictors = [
+            token.lower() for token in re.split(r"[\s,+]+", rhs) if token and token != "+"
+        ]
+        if not all(re.fullmatch(r"[a-z_]\w*", token) for token in predictors):
+            raise CodegenError(
+                "PROC PANEL MODEL predictors must be plain numeric main effects; "
+                f"got {rhs!r}"
+            )
+        if len(predictors) != len(set(predictors)):
+            raise CodegenError("PROC PANEL MODEL predictor names must be unique")
+        if y in predictors:
+            raise CodegenError("PROC PANEL MODEL response cannot also be a predictor")
+
+        option_text = re.sub(r"\s+", " ", option_text.strip())
+        pieces = [piece.lower() for piece in re.split(r"[\s,]+", option_text) if piece]
+        methods: set[str] = set()
+        for piece in pieces:
+            if piece in {"fixonetime", "fixtwo", "fixdonetime", "fixdotwo",
+                         "rantwo", "fdone", "fdonetime", "fdtwo", "btwng", "btwnt"}:
+                raise CodegenError(
+                    f"PROC PANEL: time-effect option {piece.upper()} is not supported; "
+                    "only entity FIXONE and RANONE are available"
+                )
+            if piece in {"parks", "dasilva", "rho", "gmm1", "gmm2", "itgmm",
+                         "dynamic", "lag", "lead", "instruments"}:
+                raise CodegenError(
+                    f"PROC PANEL: {piece.upper()} / dynamic-panel and Parks/GMM "
+                    "options are not supported"
+                )
+            if piece == "fixone":
+                methods.add("fixone")
+            elif piece == "ranone":
+                methods.add("ranone")
+            elif piece == "pooled":
+                methods.add("pooled")
+            elif piece in {"hausman", "hausman.test"}:
+                methods.update({"fixone", "ranone"})
+            elif piece == "noint":
+                raise CodegenError(
+                    "PROC PANEL: NOINT is not supported by the focused pooled/"
+                    "FIXONE/RANONE subset"
+                )
+            else:
+                raise CodegenError(
+                    f"PROC PANEL: unsupported MODEL option {piece.upper()!r}; "
+                    "supported options are POOLED, FIXONE, RANONE, and HAUSMAN"
+                )
+        if not methods:
+            methods = {"pooled"}
+        if "pooled" in methods and len(methods) > 1:
+            raise CodegenError(
+                "PROC PANEL: POOLED cannot be combined with FIXONE or RANONE"
+            )
+        if len(methods) == 1:
+            method = next(iter(methods))
+        else:
+            method = "both"
+        return y, predictors, method
+
+    def _gen_proc_panel(self, proc: A.ProcStep):
+        """Generate PANEL and the TSCSREG alias using one focused path."""
+        label = "PANEL" if proc.name.lower() == "panel" else "TSCSREG"
+        allowed_options = {
+            "data", "obs", "firstobs", "_data_where", "_data_options",
+            "_extra", "_duplicate_options",
+        }
+        for key in proc.options:
+            if key not in allowed_options:
+                raise CodegenError(
+                    f"PROC {label}: unsupported PROC option {key.upper()}"
+                )
+        if proc.options.get("_extra"):
+            raise CodegenError(
+                f"PROC {label}: unsupported or malformed PROC option token(s): "
+                f"{proc.options['_extra']!r}"
+            )
+        if proc.options.get("_duplicate_options"):
+            duplicates = ", ".join(
+                sorted({str(key).upper() for key in proc.options["_duplicate_options"]})
+            )
+            raise CodegenError(
+                f"PROC {label}: option(s) may be specified only once: {duplicates}"
+            )
+        if proc.options.get("_data_options"):
+            names = ", ".join(
+                sorted(str(key).upper() for key in proc.options["_data_options"])
+            )
+            raise CodegenError(
+                f"PROC {label}: DATA= options support only WHERE=, OBS=, and "
+                f"FIRSTOBS=; unsupported option(s): {names}"
+            )
+        if "data" not in proc.options:
+            raise CodegenError(f"PROC {label} requires DATA=<dataset>")
+        data_value = proc.options.get("data")
+        if data_value is not None and (
+            not isinstance(data_value, str) or not data_value.strip()
+        ):
+            raise CodegenError(f"PROC {label} DATA= requires a dataset name")
+
+        allowed_clauses = {"id", "model", "output", "where", "hausman"}
+        for kind, _payload in proc.clauses:
+            if kind not in allowed_clauses:
+                raise CodegenError(
+                    f"PROC {label}: {str(kind).upper()} statement is not supported; "
+                    "supported statements are ID, MODEL, OUTPUT, and WHERE"
+                )
+        for statement in allowed_clauses:
+            if sum(kind == statement for kind, _payload in proc.clauses) > 1:
+                raise CodegenError(
+                    f"PROC {label}: specify at most one {statement.upper()} statement"
+                )
+        id_raw = self._clause(proc, "id")
+        model_raw = self._clause(proc, "model")
+        if id_raw is None:
+            raise CodegenError(f"PROC {label} requires an ID entity time statement")
+        if model_raw is None:
+            raise CodegenError(f"PROC {label} requires a MODEL statement")
+        entity_var, time_var = self._parse_panel_id(id_raw)
+        y, xs, method = self._parse_panel_model(model_raw)
+        hausman_clause = self._clause(proc, "hausman")
+        if hausman_clause is not None:
+            if isinstance(hausman_clause, str):
+                hausman_text = hausman_clause.strip().rstrip(";").strip().lower()
+            else:
+                hausman_text = str(hausman_clause).strip().rstrip(";").strip().lower()
+            if hausman_text not in {"", "hausman"}:
+                raise CodegenError(
+                    f"PROC {label}: HAUSMAN does not take options or arguments"
+                )
+            method = "both"
+        if entity_var == y or entity_var in xs:
+            raise CodegenError(
+                f"PROC {label}: the entity ID cannot be the response or a predictor"
+            )
+        if time_var == y or time_var in xs:
+            raise CodegenError(
+                f"PROC {label}: time effects/dynamic regressors are not supported; "
+                f"time ID {time_var!r} may not be used as a MODEL effect"
+            )
+
+        output_clause = self._clause(proc, "output")
+        out = None
+        out_raw = None
+        out_stats_lit = "None"
+        if output_clause is not None:
+            if not output_clause.get("out"):
+                raise CodegenError(f"PROC {label} OUTPUT requires OUT=<dataset>")
+            out = output_clause["out"]
+            out_raw = output_clause.get("out_raw")
+            if not isinstance(out_raw, str) or not re.fullmatch(
+                r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?", out_raw
+            ):
+                raise CodegenError(f"PROC {label} OUTPUT requires OUT=<dataset>")
+            out_stats_lit = repr(self._panel_output_stats(output_clause, label))
+
+        for option_name in ("obs", "firstobs"):
+            if option_name not in proc.options:
+                continue
+            raw = proc.options[option_name]
+            try:
+                numeric = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                raise CodegenError(
+                    f"PROC {label}: {option_name.upper()}= must be a positive integer"
+                ) from None
+            if not math.isfinite(numeric) or numeric < 1 or numeric != int(numeric):
+                raise CodegenError(
+                    f"PROC {label}: {option_name.upper()}= must be a positive integer"
+                )
+            proc.options[option_name] = int(numeric)
+        if proc.options.get("_data_where") is True:
+            raise CodegenError(f"PROC {label}: DATA= WHERE= requires an expression")
+
+        dsname = self._resolve_ds(proc)
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        data_where = proc.options.get("_data_where")
+        if data_where is not None:
+            self.w(
+                "_df = _r.apply_ds_opts(_df, where=(lambda row: "
+                f"_r.truthy({self.gen_expr(data_where, varmap='row')})))"
+            )
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_scored = _r.proc_panel_fit(_df, {y!r}, {xs!r}, "
+            f"[{entity_var!r}, {time_var!r}], method={method!r}, "
+            f"out_stats={out_stats_lit}, procedure={label!r})"
+        )
+        if out is not None:
             self._store_out(out_raw, out, "_scored")
 
     @staticmethod

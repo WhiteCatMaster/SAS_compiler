@@ -2609,6 +2609,8 @@ class Parser:
         score_seen_options: set[str] = set()
         var_seen_options: set[str] = set()
         hpmixed_seen_options: set[str] = set()
+        glimmix_seen_options: set[str] = set()
+        panel_seen_options: set[str] = set()
         candisc_seen_options: set[str] = set()
         # Focused statistical PROCs have deliberately small option grammars.
         # Keep unexpected option tokens for those procedures so code generation
@@ -2634,6 +2636,16 @@ class Parser:
                         options.setdefault("_duplicate_options", []).append(key)
                     else:
                         hpmixed_seen_options.add(key)
+                if name == "glimmix":
+                    if key in glimmix_seen_options:
+                        options.setdefault("_duplicate_options", []).append(key)
+                    else:
+                        glimmix_seen_options.add(key)
+                if name in {"panel", "tscsreg"}:
+                    if key in panel_seen_options:
+                        options.setdefault("_duplicate_options", []).append(key)
+                    else:
+                        panel_seen_options.add(key)
                 if name == "candisc":
                     if key in candisc_seen_options:
                         options.setdefault("_duplicate_options", []).append(key)
@@ -2696,7 +2708,7 @@ class Parser:
                         options[key] = self.advance().value
                     else:
                         options[key] = ""
-                elif name in {"ftest", "gam", "tobit", "gee", "score", "spectra", "lifereg", "catmod", "hpmixed", "candisc"} and key == "data":
+                elif name in {"ftest", "gam", "tobit", "gee", "score", "spectra", "lifereg", "catmod", "hpmixed", "glimmix", "panel", "tscsreg", "candisc"} and key == "data":
                     # Parse DATA= observation options explicitly for the
                     # focused statistical PROCs so their contents cannot
                     # masquerade as PROC options. Code generation applies
@@ -2704,9 +2716,9 @@ class Parser:
                     # LIFEREG, CATMOD, HPMIXED, and CANDISC also permit
                     # DATA=(WHERE=...): the omitted dataset defaults to the
                     # prior WORK dataset.
-                    if name in {"lifereg", "catmod", "hpmixed", "candisc"} and self.peek().type == TokType.LPAREN:
+                    if name in {"lifereg", "catmod", "hpmixed", "glimmix", "panel", "tscsreg", "candisc"} and self.peek().type == TokType.LPAREN:
                         options[key] = None
-                    elif name in {"lifereg", "catmod", "hpmixed", "candisc"} and self.peek().type != TokType.IDENT:
+                    elif name in {"lifereg", "catmod", "hpmixed", "glimmix", "panel", "tscsreg", "candisc"} and self.peek().type != TokType.IDENT:
                         raise self._err(
                             f"PROC {name.upper()} DATA= requires a dataset name or "
                             "dataset options"
@@ -2882,7 +2894,7 @@ class Parser:
                     options[flag.lower()] = True
             else:
                 extra_tok = self.advance()
-                if name in {"score", "spectra", "catmod", "var", "hpmixed", "candisc", "multtest"} or (
+                if name in {"score", "spectra", "catmod", "var", "hpmixed", "glimmix", "panel", "tscsreg", "candisc", "multtest"} or (
                     name == "ftest" and extra_tok.value not in ("(", ")", ",")
                 ):
                     proc_option_extras.append(str(extra_tok.value))
@@ -3217,6 +3229,27 @@ class Parser:
                 # most PROCs; silently discarding GAM's CLASS(...) options
                 # would make an unsupported model look supported.
                 clauses.append(("class", self._parse_proc_gam_class()))
+            elif ckw == "class" and name == "glimmix":
+                # GLIMMIX's focused subset uses CLASS only for the one random
+                # intercept SUBJECT= identity.  Retain a strict bare-name list
+                # so CLASS options/effect expressions cannot disappear into
+                # the historical generic clause parser.
+                self.advance()
+                names = []
+                while (self.peek().type not in (TokType.SEMI, TokType.EOF)
+                       and not self.is_kw_any({"run", "quit", "data", "proc"})):
+                    if self.peek().type != TokType.IDENT:
+                        raise self._err(
+                            "PROC GLIMMIX CLASS accepts only the bare subject "
+                            "variable; categorical effects and CLASS options are "
+                            "not supported"
+                        )
+                    names.append((self.advance().value.lower(), False))
+                clauses.append(("class", names))
+                if self.peek().type == TokType.SEMI:
+                    self.advance()
+                elif not self.is_kw_any({"run", "quit", "data", "proc"}):
+                    self.skip_to_semi()
             elif ckw == "class" and name == "gee":
                 # PROC GEE's focused subset uses CLASS only to declare the
                 # single SUBJECT= identity variable.  Parse this statement
@@ -3294,6 +3327,19 @@ class Parser:
                 # and PRIORS assignments are visible to code generation and
                 # can be rejected explicitly instead of silently disappearing.
                 clauses.append((ckw, self._parse_candisc_raw_clause(ckw)))
+            elif ckw == "id" and name in {"panel", "tscsreg"}:
+                # PANEL/TSCSREG need exactly one cross-section ID and one
+                # time-series ID.  Preserve the complete statement text so
+                # options, duplicate names, and malformed punctuation are
+                # diagnosed by the focused codegen path rather than discarded
+                # by the generic name-list parser.
+                self.advance()
+                start = self.peek().pos
+                self.skip_to_semi()
+                end = self.peek().pos
+                raw = self.source[start:end].strip().rstrip(";").strip()
+                raw = re.sub(r"/\*.*?\*/", " ", raw, flags=re.S).strip()
+                clauses.append(("id", raw))
             elif ckw in ("var", "by", "class", "id", "freq", "with", "strata", "weight",
                          "modeleffects", "stderr"):
                 self.advance()
@@ -3333,6 +3379,8 @@ class Parser:
                         "p", "pred", "predicted", "prediction",
                         "r", "resid", "residual", "blup",
                     }
+                elif name in {"glimmix", "panel", "tscsreg"}:
+                    bare = {"p", "pred", "predicted", "prediction"}
                 elif name == "varmax":
                     bare = {"p", "pred", "predicted", "r", "resid", "residual"}
                 elif name == "syslin":
