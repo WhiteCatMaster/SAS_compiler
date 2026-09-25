@@ -732,8 +732,21 @@ def nomiss_sum(acc, val):
 
 
 # ---------------- string functions ----------------
+def _char_arg(v) -> str:
+    """Text of a *character-function* argument.
+
+    ``sas_text`` renders a numeric missing as ``'.'``, which is right when a
+    number is being displayed with a format.  A character function instead
+    receives a blank: in SAS ``upcase(missing)`` is blank, and the numeric
+    missing is simply the absence of a value, not a one-character dot.
+    """
+    if is_missing(v):
+        return ""
+    return sas_text(v)
+
+
 def substr(s, start, length=None):
-    s = sas_text(s)
+    s = _char_arg(s)
     start = int(start)
     if start < 1:
         start = 1
@@ -743,31 +756,31 @@ def substr(s, start, length=None):
 
 
 def upcase(s):
-    return sas_text(s).upper()
+    return _char_arg(s).upper()
 
 
 def lowcase(s):
-    return sas_text(s).lower()
+    return _char_arg(s).lower()
 
 
 def propcase(s):
-    return sas_text(s).title()
+    return _char_arg(s).title()
 
 
 def trim(s):
-    return sas_text(s).rstrip()
+    return _char_arg(s).rstrip()
 
 
 def strip(s):
-    return sas_text(s).strip()
+    return _char_arg(s).strip()
 
 
 def left(s):
-    return sas_text(s).lstrip()
+    return _char_arg(s).lstrip()
 
 
 def compress(s, chars=None):
-    s = sas_text(s)
+    s = _char_arg(s)
     if chars is None:
         return re.sub(r"\s+", "", s)
     return "".join(c for c in s if c not in chars)
@@ -775,7 +788,7 @@ def compress(s, chars=None):
 
 def length(s):
     if is_missing(s):
-        return 0
+        return 1  # SAS: LENGTH of a missing value is 1 (the missing renders as '.')
     return len(sas_text(s))
 
 
@@ -784,11 +797,11 @@ def lengthn(s):
 
 
 def index_(s, sub):
-    return sas_text(s).find(sas_text(sub)) + 1
+    return _char_arg(s).find(_char_arg(sub)) + 1
 
 
 def scan(s, n, delims=" ,;.-/"):
-    s = sas_text(s)
+    s = _char_arg(s)
     n = int(n)
     words = [w for w in re.split("[" + re.escape(delims) + "]+", s) if w != ""]
     if n < 0:
@@ -932,7 +945,7 @@ def repeat(s, n):
 
 
 def cat(*args):
-    return "".join(sas_text(a) for a in args)
+    return "".join(_char_arg(a) for a in args)
 
 
 def catx(sep, *args):
@@ -945,7 +958,12 @@ def cats(*args):
 
 
 def tranwrd(s, target, repl):
-    return sas_text(s).replace(sas_text(target), sas_text(repl))
+    # Replacing with an empty needle would insert `repl` between every
+    # character, so a missing/blank target leaves the source unchanged.
+    tgt = _char_arg(target)
+    if not tgt:
+        return _char_arg(s)
+    return _char_arg(s).replace(tgt, _char_arg(repl))
 
 
 def _translation_registry(registry=None) -> dict:
@@ -1145,20 +1163,20 @@ def indexc(s, chars):
 
 def compbl(s):
     """COMPBL: every run of 2+ blanks becomes a single blank."""
-    return re.sub(r" {2,}", " ", sas_text(s))
+    return re.sub(r" {2,}", " ", _char_arg(s))
 
 
 def reverse_(s):
-    return sas_text(s)[::-1]
+    return _char_arg(s)[::-1]
 
 
 def quote_(s, q='"'):
-    s, q = sas_text(s), sas_text(q)[:1] or '"'
+    s, q = _char_arg(s), _char_arg(q)[:1] or '"'
     return q + s.replace(q, q + q) + q
 
 
 def dequote(s):
-    s = sas_text(s)
+    s = _char_arg(s)
     if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
         return s[1:-1].replace(s[0] * 2, s[0])
     return s

@@ -104,6 +104,19 @@ A few small but load-bearing fixes are worth calling out for contributors:
   See "Comparison semantics" below and
   `tests/test_comparison_semantics.py`.
 
+* **Character functions returned `'.'` for a missing argument**
+  (`sas_compiler/runtime.py`): `sas_text` renders a numeric missing as `'.'`,
+  which is correct when a number is being *formatted* (`PUT`), but wrong
+  inside a character function. In SAS a missing is the absence of a value, so
+  `upcase(missing)` is blank, not a one-character dot. The affected functions
+  now use a dedicated character-argument helper: `SUBSTR`, `UPCASE`,
+  `LOWCASE`, `PROPCASE`, `TRIM`, `STRIP`, `LEFT`, `COMPRESS`, `COMPBL`,
+  `INDEX`, `SCAN`, `CAT`, `TRANWRD`, `REVERSE`, `QUOTE`, and `DEQUOTE`.
+  `LENGTH`/`LENGTHN` of a missing is now `1`, matching SAS, where the missing
+  renders as a single `.`. The formatting path still uses `sas_text` and is
+  unchanged. `TRANWRD` with a missing target now returns the source unchanged
+  rather than splicing the replacement between every character.
+
 * **DATA-step variables were carried forward between rows**
   (`sas_compiler/codegen.py`): the PDV dictionary persisted across loop
   iterations, so a value assigned on one row leaked into every row after it.
@@ -152,7 +165,7 @@ Verify locally:
 ```
 .venv/bin/python -m sas_compiler.cli examples/basics.sas --run
 .venv/bin/python -m sas_compiler.cli no_such_file.sas --run; echo $?
-.venv/bin/python -m pytest tests/test_string_count_find.py tests/test_comparison_semantics.py tests/test_date_intervals.py tests/test_row_initialization.py -q
+.venv/bin/python -m pytest tests/test_string_count_find.py tests/test_comparison_semantics.py tests/test_date_intervals.py tests/test_row_initialization.py tests/test_char_missing.py -q
 ```
 
 ## What's supported
@@ -331,6 +344,14 @@ and `IN` all share one comparison core, so they share one set of SAS rules:
   `IN` renders the number as SAS text (`1.0` becomes `'1'`, so `1.0 IN ('1')`
   is true), while the ordinary comparison operators use Python's `str`
   (`1.0` becomes `'1.0'`). Prefer comparing like types.
+- **A missing argument to a character function is blank, not `'.'`.** This is
+  a different rule from formatting: `PUT(missing, ...)` renders a dot, but
+  `upcase(missing)`, `substr(missing, 1, 3)`, and `cat('v=', missing)` all
+  yield blanks, and `length(missing)` is `1` (the single `.` character SAS
+  would show). A blank string is also treated as missing throughout this
+  runtime, a documented simplification of SAS's distinction between a blank
+  character value and a true missing; a real numeric `0` is never mistaken
+  for either. See `tests/test_char_missing.py`.
 
 ### Row initialization and BY groups
 
