@@ -2421,6 +2421,64 @@ class Parser:
             raise self._err("unterminated parenthesized PROC EXPAND option value", tok.pos)
         return "(" + "".join(parts) + ")"
 
+    def _read_proc_option_value(self, proc_name: str, key: str):
+        """Read the value of a generic PROC option.
+
+        Most options are a single token, but several name a file and so are
+        written unquoted: ``OUTFILE=/tmp/out.csv`` or ``URL=http://x/y``. The
+        lexer splits those on the separators, so a single-token read truncated
+        the path at the first '/' and produced nonsense like '/' as the
+        filename. Reassemble the span up to whitespace or the statement
+        terminator for those options.
+        """
+        path_keys = {
+            "outfile", "datafile", "file", "url", "log", "print",
+            "htmlfile", "html", "path", "filename", "dest", "location",
+            "directory", "source", "out",
+        }
+        if key.lower() not in path_keys:
+            if self.peek().type == TokType.IDENT:
+                return self._read_dotted_name()
+            return self.advance().value
+
+        # A quoted value is already a single STRING token and must be taken
+        # whole -- consuming it and then continuing would glue the next
+        # option onto it.
+        if self.peek().type == TokType.STRING:
+            return self.advance().value
+
+        # Unquoted paths and URLs contain characters the lexer splits on, and
+        # the lexer drops the whitespace that separates one option from the
+        # next, so there is no reliable token-level way to find the value's
+        # end. Read the raw source instead: the value runs from just after
+        # the '=' to the next whitespace, which is exactly SAS's rule for an
+        # unquoted option value.
+        tok = self.peek()
+        if tok.type in (TokType.SEMI, TokType.EOF):
+            return ""
+        # The '=' is the token before this one.
+        eq_pos = self.toks[self.i - 1].pos if self.i > 0 else tok.pos
+        if self.toks[self.i - 1].value != "=":
+            if tok.type == TokType.IDENT:
+                return self._read_dotted_name()
+            return self.advance().value
+        start = eq_pos + 1
+        m = re.compile(r"\S+").search(self.source, start)
+        if not m:
+            return ""
+        raw = m.group(0)
+        # An unquoted value may abut the statement terminator (`out=r;`), so
+        # drop it here rather than reading a dataset name as "r;".
+        raw = raw.rstrip(";").rstrip()
+        if not raw:
+            return ""
+        # Resync past the consumed value, but never past the terminator: the
+        # caller's loop relies on still seeing the ';'.
+        target = m.start() + len(raw)
+        while not self.at_eof() and self.peek().pos < target:
+            self.advance()
+        return raw
+
     def _read_expand_option_value(self, key: str):
         """Read the value token(s) for one PROC EXPAND PROC-statement option."""
         if self.peek().type == TokType.LPAREN:
@@ -2914,7 +2972,7 @@ class Parser:
                     # focused required-value diagnostic below.
                     options[key] = ""
                 else:
-                    val = self._read_dotted_name() if self.peek().type == TokType.IDENT else self.advance().value
+                    val = self._read_proc_option_value(name, key)
                     options[key] = val
             elif self.peek().type == TokType.IDENT:
                 flag = self.advance().value

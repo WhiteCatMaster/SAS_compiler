@@ -104,6 +104,19 @@ A few small but load-bearing fixes are worth calling out for contributors:
   See "Comparison semantics" below and
   `tests/test_comparison_semantics.py`.
 
+* **Unquoted file paths and URLs in PROC options were truncated**
+  (`sas_compiler/parser.py`): a file-valued option may be written unquoted
+  (`OUTFILE=/tmp/out.csv`, `URL=http://host/api`), but the lexer splits those
+  on `/`, `:`, and `.` and discards the whitespace separating one option from
+  the next, so a single-token read kept only the first fragment —
+  `outfile=/tmp/x.csv` became the filename `/` and raised
+  `IsADirectoryError`, and `url=http://host/p` became just `http`. The value
+  is now read from the raw source between the `=` and the next whitespace,
+  which is SAS's own rule for an unquoted option value. Quoted values are
+  still taken as one STRING token, and non-path options are unaffected.
+  This only affected the unquoted spelling; every test and example in the
+  repo quoted its paths, which is why the suite did not catch it.
+
 * **Complex and infinite values leaked into numeric columns**
   (`sas_compiler/runtime.py`, `sas_compiler/codegen.py`): SAS numerics are
   64-bit doubles with no complex type, but `**` returned Python's complex
@@ -179,7 +192,7 @@ Verify locally:
 ```
 .venv/bin/python -m sas_compiler.cli examples/basics.sas --run
 .venv/bin/python -m sas_compiler.cli no_such_file.sas --run; echo $?
-.venv/bin/python -m pytest tests/test_string_count_find.py tests/test_comparison_semantics.py tests/test_date_intervals.py tests/test_row_initialization.py tests/test_char_missing.py tests/test_numeric_overflow.py -q
+.venv/bin/python -m pytest tests/test_string_count_find.py tests/test_comparison_semantics.py tests/test_date_intervals.py tests/test_row_initialization.py tests/test_char_missing.py tests/test_numeric_overflow.py tests/test_unquoted_path_options.py -q
 ```
 
 ## What's supported
@@ -549,7 +562,9 @@ copy and `EXCLUDE` names members to skip — mutually exclusive, missing
 via the compiler's log machinery, `NEW` truncates and `MOD` appends, and
 a bare `PROC PRINTTO;` resets both),
 `TRANSPOSE` (`BY`/`VAR`, with or without `ID`, `PREFIX=`/`SUFFIX=`/`DELIMITER=`), `IMPORT`/`EXPORT`
-(CSV, via `DATAFILE=`/`OUTFILE=`), `JSON` (`OUT="file.json"` required;
+(CSV, via `DATAFILE=`/`OUTFILE=`; both the quoted and the unquoted
+spelling work — `OUTFILE="a b.csv"` for a path containing spaces, or
+`OUTFILE=/tmp/out.csv` as in SAS), `JSON` (`OUT="file.json"` required;
 `EXPORT ds1 ds2 ...;` writes one object mapping each dataset name to its
 row list, missing values as `null`, `PRETTY` indents), `HTTP`
 (`URL=` required, `OUT=` takes the response body, `METHOD=` is
