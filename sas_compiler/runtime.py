@@ -758,8 +758,10 @@ def _char_arg(v) -> str:
 def substr(s, start, length=None):
     s = _char_arg(s)
     start = int(start)
+    # SAS requires a 1-based start; a non-positive start returns blank rather
+    # than being clamped to 1, which would silently return the wrong substring.
     if start < 1:
-        start = 1
+        return ""
     if length is None:
         return s[start - 1:]
     return s[start - 1:start - 1 + int(length)]
@@ -797,13 +799,33 @@ def compress(s, chars=None):
 
 
 def length(s):
+    """LENGTH: length of the value ignoring trailing blanks.
+
+    SAS's LENGTH and LENGTHN both exclude trailing blanks, so LENGTH('abc  ')
+    is 3. LENGTHC (see ``lengthc``) is the variant that counts them. A missing
+    value renders as the single '.' character, so its length is 1.
+    """
     if is_missing(s):
-        return 1  # SAS: LENGTH of a missing value is 1 (the missing renders as '.')
-    return len(sas_text(s))
+        return 1
+    return len(_char_arg(s).rstrip(" "))
 
 
 def lengthn(s):
     return length(s)
+
+
+def lengthc(s):
+    """LENGTHC: length of the value *including* trailing blanks.
+
+    A blank string is a real value of that length rather than an absence, so
+    LENGTHC('   ') is 3. Only a numeric missing (or an empty string) gives 1,
+    because the missing renders as the single '.' character.
+    """
+    if isinstance(s, str):
+        return len(s)
+    if is_missing(s):
+        return 1
+    return len(sas_text(s))
 
 
 def index_(s, sub):
@@ -1172,8 +1194,16 @@ def indexc(s, chars):
 
 
 def compbl(s):
-    """COMPBL: every run of 2+ blanks becomes a single blank."""
-    return re.sub(r" {2,}", " ", _char_arg(s))
+    """COMPBL: every run of 2+ blanks becomes a single blank.
+
+    A value that is one or more blanks is a real (if visually empty) value
+    here, not missing: COMPBL(' ') is ' ' and COMPBL('  ') is ' '. Only a
+    genuinely absent value -- a numeric missing, or an empty string -- is
+    blank on the way out.
+    """
+    if is_missing(s) and not (isinstance(s, str) and s != ""):
+        return ""
+    return re.sub(r" {2,}", " ", sas_text(s))
 
 
 def reverse_(s):

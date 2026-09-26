@@ -59,7 +59,7 @@ _FUNC_MAP = {
 
 _DIRECT_FUNCS = {
     "substr", "upcase", "lowcase", "propcase", "trim", "strip", "left",
-    "compress", "length", "lengthn", "scan", "countw", "countc", "cat", "catx",
+    "compress", "length", "lengthn", "lengthc", "scan", "countw", "countc", "cat", "catx",
     "cats", "tranwrd", "translate", "translate_table", "tran_table", "verify", "prxmatch",
     "compbl", "findc", "findw", "dequote",
     "indexc", "indexw", "lpad", "rpad", "strtok", "today", "intck",

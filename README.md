@@ -104,6 +104,24 @@ A few small but load-bearing fixes are worth calling out for contributors:
   See "Comparison semantics" below and
   `tests/test_comparison_semantics.py`.
 
+* **`LENGTH`, `SUBSTR`, and `COMPBL` did not follow their SAS rules**
+  (`sas_compiler/runtime.py`), all three found by differential testing
+  against a directly-written oracle rather than by reading the code:
+  - `LENGTH` counted trailing blanks, so `length('abc  ')` was `5` where SAS
+    gives `3`. SAS's `LENGTH` and `LENGTHN` both ignore trailing blanks;
+    `LENGTHC` is the variant that counts them, and it is now implemented and
+    registered as a function name.
+  - `SUBSTR` clamped a start below 1 to position 1, so `substr('abc', 0, 2)`
+    returned `'ab'` where SAS returns blank. A non-positive start is now blank.
+  - `COMPBL` returned blank for an all-blank input, because this runtime
+    treats a blank string as missing. A blank string is a real value, so
+    `compbl(' ')` is `' '` and `compbl('  ')` is `' '`; only a genuinely
+    absent value (a numeric missing, or an empty string) yields blank.
+  `tests/test_semantic_oracles.py` recomputes each answer independently
+  (blank-padded comparison, neighbour scans, a day-by-day Sunday count)
+  rather than asserting recorded values, so a helper cannot be wrong and
+  self-consistent at the same time.
+
 * **An unsupported PROC was deferred to a runtime error**
   (`sas_compiler/codegen.py`): an unrecognized procedure compiled into a
   generated function whose body was `raise NotImplementedError(...)`, so
@@ -203,7 +221,7 @@ Verify locally:
 ```
 .venv/bin/python -m sas_compiler.cli examples/basics.sas --run
 .venv/bin/python -m sas_compiler.cli no_such_file.sas --run; echo $?
-.venv/bin/python -m pytest tests/test_string_count_find.py tests/test_comparison_semantics.py tests/test_date_intervals.py tests/test_row_initialization.py tests/test_char_missing.py tests/test_numeric_overflow.py tests/test_unquoted_path_options.py tests/test_unsupported_proc.py -q
+.venv/bin/python -m pytest tests/test_semantic_oracles.py -q
 ```
 
 ## What's supported
@@ -333,6 +351,15 @@ code:
   is repeated and truncated to the needed width. The runtime supports dynamic
   lengths up to 32,767 characters, but does not model SAS character-column
   descriptor lengths.
+- `LENGTH(value)` and `LENGTHN(value)` return the length ignoring trailing
+  blanks, so `length('abc  ')` is `3`; `LENGTHC(value)` is the variant that
+  counts them (`5`). A missing value renders as the single `.` character, so
+  its length is `1` under all three, while an empty string is `0` under
+  `LENGTHC`.
+- `COMPBL(value)` reduces every run of two or more blanks to one. A blank
+  string is a real value rather than an absence, so `compbl(' ')` is `' '`.
+- `SUBSTR(source, start [, length])` requires a 1-based start; a start below
+  `1` returns blank rather than clamping to the first character.
 - `INDEXW(source, word [, delimiters])` returns the 1-based position of a
   delimiter-bounded word, or `0` when it is absent. The default delimiter is
   one blank, leading/trailing delimiters are removed from `word`, and matching
