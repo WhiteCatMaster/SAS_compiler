@@ -111,13 +111,23 @@ def test_sysfunc_math_helpers():
     assert mp.expand("%sysfunc(sum(1,2,3))").strip() == "6"
     assert mp.expand("%sysfunc(mean(2,4))").strip() == "3"
     assert mp.expand("%sysfunc(verify(abc,ab))").strip() == "3"
-    assert mp.expand("%sysfunc(repeat(ab,2))").strip() == "abab"
+    # REPEAT(string, n) is the string repeated n+1 times: "the first argument
+    # appears n + 1 times in the result".
+    assert mp.expand("%sysfunc(repeat(ab,2))").strip() == "ababab"
+    assert mp.expand("%sysfunc(repeat(ab,0))").strip() == "ab"
 
 
 def test_sysfunc_round_and_log():
     assert MacroProcessor().expand("%sysfunc(round(2.6))").strip() == "3"
     # SAS ROUND(value, unit) – round to nearest multiple of unit
     assert MacroProcessor().expand("%sysfunc(round(123.456,0.1))").strip().startswith("123.5")
+    # A tie goes to the multiple with the larger absolute value, and the
+    # rounding is done in decimal arithmetic, not on the binary value.
+    assert MacroProcessor().expand("%sysfunc(round(2.5))").strip() == "3"
+    assert MacroProcessor().expand("%sysfunc(round(-0.5))").strip() == "-1"
+    assert MacroProcessor().expand("%sysfunc(round(0.5))").strip() == "1"
+    assert MacroProcessor().expand("%sysfunc(round(0.33,0.1))").strip() == "0.3"
+    assert MacroProcessor().expand("%sysfunc(round(2.675,0.01))").strip() == "2.68"
     assert MacroProcessor().expand("%sysfunc(log(1))").strip() == "0"
     assert MacroProcessor().expand("%sysfunc(log10(100))").strip() == "2"
     assert MacroProcessor().expand("%sysfunc(exp(0))").strip() == "1"

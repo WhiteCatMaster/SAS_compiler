@@ -62,6 +62,11 @@ class UnaryOp(Expr):
 class Call(Expr):
     name: str
     args: list
+    # Source offset of the function name when parsed from source, so that a
+    # call rejected during code generation can report its line the way
+    # CallStmt.pos does.  Optional, and excluded from equality, so hand-built
+    # ASTs and AST comparisons keep working.
+    pos: int | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass

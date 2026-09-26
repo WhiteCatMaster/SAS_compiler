@@ -2159,7 +2159,7 @@ class Parser:
             return A.BinOp("**", left, right)
         return left
 
-    def _parse_strict_expression_call(self, name: str) -> A.Call:
+    def _parse_strict_expression_call(self, name: str, pos: int | None = None) -> A.Call:
         """Parse a comma-separated call while preserving malformed syntax.
 
         The focused expression functions have fixed signatures, so silently
@@ -2177,7 +2177,7 @@ class Parser:
                 if args:
                     raise self._err(f"trailing comma in call to {name.upper()}()")
                 self.advance()
-                return A.Call(name=name, args=args)
+                return A.Call(name=name, args=args, pos=pos)
             args.append(self.parse_expr())
             if self.peek().type == TokType.COMMA:
                 self.advance()
@@ -2186,7 +2186,7 @@ class Parser:
                 continue
             if self.peek().type == TokType.RPAREN:
                 self.advance()
-                return A.Call(name=name, args=args)
+                return A.Call(name=name, args=args, pos=pos)
             raise self._err(
                 f"expected ',' or ')' in call to {name.upper()}(), "
                 f"found {self.peek().value!r}"
@@ -2239,16 +2239,32 @@ class Parser:
                 return self._parse_hash_call_tail(name_l)
             if self.peek().type == TokType.LPAREN:
                 if name_l in ("lpad", "rpad", "indexw", "strtok", "inputn", "putn"):
-                    return self._parse_strict_expression_call(name_l)
+                    return self._parse_strict_expression_call(name_l, t.pos)
                 self.advance()
                 if name_l in ("put", "input"):
-                    args = [self.parse_expr()]
-                    if self.peek().type == TokType.COMMA:
-                        self.advance()
-                        args.append(A.Str(self._parse_format_spec()))
                     if self.peek().type == TokType.RPAREN:
-                        self.advance()
-                    return A.Call(name=name_l, args=args)
+                        # No value at all: keep the call empty so the argument
+                        # count is reported during code generation.
+                        args = []
+                    else:
+                        args = [self.parse_expr()]
+                        if self.peek().type == TokType.COMMA:
+                            self.advance()
+                            args.append(A.Str(self._parse_format_spec()))
+                        # PUT and INPUT take at most two arguments.  Anything
+                        # beyond that is collected (so code generation can name
+                        # it) instead of being dropped, which would silently
+                        # answer a different question than the one asked.
+                        while self.peek().type == TokType.COMMA:
+                            self.advance()
+                            args.append(self.parse_expr())
+                    if self.peek().type != TokType.RPAREN:
+                        raise self._err(
+                            f"unexpected {self.peek().value!r} in call to "
+                            f"{name.upper()}(); expected ')'"
+                        )
+                    self.advance()
+                    return A.Call(name=name_l, args=args, pos=t.pos)
                 args = []
                 while self.peek().type != TokType.RPAREN and self.peek().type != TokType.EOF:
                     args.append(self.parse_expr())
@@ -2256,7 +2272,7 @@ class Parser:
                         self.advance()
                 if self.peek().type == TokType.RPAREN:
                     self.advance()
-                return A.Call(name=name_l, args=args)
+                return A.Call(name=name_l, args=args, pos=t.pos)
             if self.peek().type == TokType.OP and self.peek().value in ("{", "["):
                 self.advance()
                 indices = [self.parse_expr()]
@@ -2281,6 +2297,11 @@ class Parser:
             parts.append("$")
             self.advance()
         if self.peek().type == TokType.IDENT:
+            parts.append(self.advance().value)
+        elif self.peek().type == TokType.NUMBER:
+            # A width-only format written without quotes, as in PUT(x, 8.1).
+            # Accepting it keeps the unquoted spelling working; the format
+            # itself is still checked by the format layer.
             parts.append(self.advance().value)
         return self._consume_format_suffix("".join(parts))
 

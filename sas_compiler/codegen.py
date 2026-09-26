@@ -67,6 +67,43 @@ _DIRECT_FUNCS = {
     "sas_time", "sas_datetime", "datepart", "timepart", "dhms", "hms",
 }
 
+# Argument counts the supported function surface accepts, as (min, max) with
+# ``None`` for an open upper bound.  These are checked while generating code so
+# a call the runtime cannot accept is a compile-time error with the offending
+# expression, rather than a ``TypeError`` raised later, once per row, while the
+# generated program is already running.  The bounds follow the documented SAS
+# signature of each function, narrowed to the forms the runtime implements: the
+# functions whose SAS signature is wider than what is implemented here (SCAN's
+# modifier argument, COMPRESS's character-class modifiers, INDEXW's modifiers)
+# stop at the implemented arity on purpose.
+_FUNC_ARITY = {
+    # character
+    "substr": (2, 3), "upcase": (1, 1), "lowcase": (1, 1),
+    "propcase": (1, 1), "trim": (1, 1), "strip": (1, 1), "left": (1, 1),
+    "compress": (1, 2), "length": (1, 1), "lengthn": (1, 1), "lengthc": (1, 1),
+    "scan": (2, 3), "countw": (1, 3), "countc": (2, 3), "count": (2, 3),
+    "cat": (1, None), "cats": (1, None), "catx": (2, None), "dequote": (1, 1),
+    "tranwrd": (3, 3), "translate": (2, 3), "translate_table": (2, 2),
+    "tran_table": (2, 2), "verify": (2, None), "index": (2, None),
+    "indexc": (2, None), "indexw": (2, 3), "quote": (1, 2),
+    "lpad": (2, 3), "rpad": (2, 3), "strtok": (1, 3), "compbl": (1, 1),
+    "coalescec": (1, None), "ifc": (3, 4), "prxmatch": (2, 2),
+    "find": (2, 4), "findc": (2, 4), "findw": (2, 5), "reverse": (1, 1),
+    # numeric
+    "int": (1, 1), "floor": (1, 1), "ceil": (1, 1), "mod": (2, 2),
+    "abs": (1, 1), "sqrt": (1, 1), "exp": (1, 1), "log": (1, 1),
+    "log10": (1, 1), "sign": (1, 1), "sum": (1, None), "mean": (1, None),
+    "min": (1, None), "max": (1, None), "n": (1, None), "nmiss": (1, None),
+    "std": (1, None), "missing": (1, 1), "round": (1, 2), "coalesce": (1, None),
+    "ifn": (3, 4), "input": (1, 2), "put": (1, 2),
+    # date and time
+    "year": (1, 1), "month": (1, 1), "day": (1, 1), "weekday": (1, 1),
+    "today": (0, 0), "time": (0, 0), "datetime": (0, 0), "hour": (1, 1),
+    "minute": (1, 1), "second": (1, 1), "datepart": (1, 1), "timepart": (1, 1),
+    "dhms": (4, 4), "hms": (3, 3), "sas_date": (3, 3), "sas_time": (2, 3),
+    "sas_datetime": (3, 6), "intck": (3, 3), "intnx": (3, 4),
+}
+
 # PROC MEANS/SUMMARY statistic keyword -> Python expression computing it
 # from `_s` (the analysis variable's non-missing values as a pandas Series),
 # for "nmiss" only the ungrouped `_grp[_v]`, and for "lclm"/"uclm" the
@@ -621,40 +658,21 @@ class CodeGen:
             if keyword.op == "=" and isinstance(keyword.left, A.Var) and keyword.left.name.lower() == "table":
                 source_code = self.gen_expr(e.args[0], varmap)
                 return f"_r.translate({source_code}, table={self.gen_expr(keyword.right, varmap)})"
-        if name in ("lpad", "rpad"):
-            if len(e.args) not in (2, 3):
-                raise CodegenError(
-                    f"{name.upper()}() requires source and length, with an optional pad argument"
+        if name in _FUNC_ARITY:
+            # Every supported function is bounded by the same table, so a call
+            # the runtime cannot accept is reported here, with the line and the
+            # offending statement, instead of raising a TypeError from
+            # generated code once per row of a running program.
+            lo, hi = _FUNC_ARITY[name]
+            given = len(e.args)
+            if given < lo or (hi is not None and given > hi):
+                wanted = f"at least {lo}" if hi is None else (
+                    f"{lo}" if lo == hi else f"{lo} to {hi}"
                 )
-        elif name == "indexw":
-            if len(e.args) not in (2, 3):
-                raise CodegenError(
-                    "INDEXW() requires source and word, with an optional delimiter argument"
-                )
-        elif name == "strtok":
-            if len(e.args) not in (1, 2, 3):
-                raise CodegenError(
-                    "STRTOK() requires source, with optional delimiter and part-number arguments"
-                )
-        elif name in ("countc", "count"):
-            if len(e.args) not in (2, 3):
-                raise CodegenError(
-                    f"{name.upper()}() requires string and substring/chars, with an optional modifiers argument"
-                )
-        elif name in ("find", "findc"):
-            if len(e.args) not in (2, 3, 4):
-                raise CodegenError(
-                    f"{name.upper()}() requires string and substring/chars, with optional modifiers and startpos arguments"
-                )
-        elif name == "findw":
-            if len(e.args) not in (2, 3, 4, 5):
-                raise CodegenError(
-                    "FINDW() requires string and word, with optional delimiters, modifiers and startpos arguments"
-                )
-        elif name == "countw":
-            if len(e.args) not in (1, 2, 3):
-                raise CodegenError(
-                    "COUNTW() requires string, with optional delimiters and modifiers arguments"
+                raise self._source_error(
+                    f"{name.upper()}() takes {wanted} argument"
+                    f"{'' if wanted == '1' else 's'}; got {given}",
+                    getattr(e, "pos", None),
                 )
 
         args_code = ", ".join(self.gen_expr(a, varmap) for a in e.args)

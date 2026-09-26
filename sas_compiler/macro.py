@@ -18,8 +18,10 @@ how the real macro processor only executes the taken branch.
 from __future__ import annotations
 
 import datetime
+import math
 import re
 from dataclasses import dataclass, field
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 
 
 class MacroError(Exception):
@@ -33,6 +35,12 @@ def _line_col(text: str, pos: int) -> tuple[int, int]:
 
 
 _WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+# SAS's documented default word delimiters for an ASCII environment, used by
+# %SYSFUNC(SCAN(...)) here.  This mirrors runtime.DEFAULT_DELIMITERS; the macro
+# processor is a standalone first pass and deliberately does not import the
+# runtime, so the value is repeated rather than shared.
+DEFAULT_DELIMITERS = " !$%&()*+,-./;<^|"
 
 # macro statement keywords that introduce a construct we special-case
 _KEYWORDS = {
@@ -96,6 +104,38 @@ def _macro_days_in_month(d: datetime.date) -> int:
     if d.month == 12:
         return 31
     return (datetime.date(d.year, d.month + 1, 1) - datetime.timedelta(days=1)).day
+
+
+def _macro_sas_round(value: float, unit: float = 1.0) -> float:
+    """SAS ROUND(value <, unit>) for %SYSFUNC(ROUND(...)).
+
+    Mirrors ``runtime.round_``; see the note on the INTCK branch in
+    ``_do_sysfunc`` for why the two are duplicated rather than shared.  Two
+    properties matter and neither is what Python's ``round`` does:
+
+    * a tie goes to the multiple with the larger absolute value (ROUND(2.5) is
+      3, ROUND(-0.5) is -1), where ``round`` would give 2 and 0, and
+    * the rounding is done on the decimal value, so ROUND(0.33, 0.1) is 0.3
+      rather than 3*0.1.
+
+    A unit below one that is the reciprocal of an integer -- which covers every
+    power of ten -- is applied as a division, as SAS does, so the result is the
+    multiple divided by that integer.
+    """
+    value = float(value)
+    unit = float(unit)
+    if not math.isfinite(value) or not math.isfinite(unit) or unit <= 0:
+        return float("nan")
+    with localcontext() as ctx:
+        ctx.prec = 40
+        d_value = Decimal(repr(value))
+        d_unit = Decimal(repr(unit))
+        whole = (d_value / d_unit).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+        if unit < 1:
+            inverse = (Decimal(1) / d_unit).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+            if abs(inverse * d_unit - 1) <= abs(d_unit) * Decimal(1e-9):
+                return float(whole / inverse)
+        return float(whole * d_unit)
 
 
 @dataclass
@@ -1299,6 +1339,24 @@ class MacroProcessor:
             return strip(fargs[0]).upper() if fargs else ""
         if fname == "lowcase":
             return strip(fargs[0]).lower() if fargs else ""
+        if fname == "propcase":
+            return strip(fargs[0]).title() if fargs else ""
+        if fname == "reverse":
+            return strip(fargs[0])[::-1] if fargs else ""
+        if fname == "compbl":
+            return re.sub(r" {2,}", " ", strip(fargs[0])) if fargs else ""
+        if fname == "countw":
+            if not fargs:
+                return "0"
+            text = strip(fargs[0])
+            delims = strip(fargs[1]) if len(fargs) >= 2 else DEFAULT_DELIMITERS
+            if len(fargs) >= 3 and "t" in strip(fargs[2]).lower():
+                text = text.strip()
+            if not text:
+                return "0"
+            if not delims:
+                return "1"
+            return str(len([w for w in re.split("[" + re.escape(delims) + "]+", text) if w]))
         if fname == "compress":
             # SAS COMPRESS without second arg removes blanks; with chars removes those
             src = strip(fargs[0]) if fargs else ""
@@ -1307,35 +1365,58 @@ class MacroProcessor:
                 return src.translate(str.maketrans("", "", chars)) if chars else src
             return re.sub(r"\s+", "", src)
         if fname == "dequote":
-            return strip(fargs[0]) if fargs else ""
+            if not fargs:
+                return ""
+            value = strip(fargs[0])
+            # DEQUOTE removes one layer of matching single or double quotes.
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                quote_char = value[0]
+                return value[1:-1].replace(quote_char * 2, quote_char)
+            return value
         if fname == "quote":
             if not fargs:
                 return '""'
             val = strip(fargs[0])
             escaped = val.replace('"', '""')
             return f'"{escaped}"'
-        if fname == "length" or fname == "len":
-            return str(len(strip(fargs[0]))) if fargs else "0"
+        if fname in ("length", "len", "lengthn", "lengthc"):
+            if not fargs:
+                return "0"
+            text = strip(fargs[0])
+            if fname == "lengthc":
+                return str(len(text))
+            trimmed = text.rstrip(" ")
+            if not trimmed:
+                # LENGTH reports a blank value as 1 and LENGTHN as 0; a
+                # zero-length value is 0 either way.
+                return "0" if (fname == "lengthn" or text == "") else "1"
+            return str(len(trimmed))
         if fname == "substr" or fname == "substrn":
             if not fargs:
                 return ""
             s = strip(fargs[0])
             pos = int(self._to_num(strip(fargs[1]))) if len(fargs) >= 2 else 1
-            start = max(pos - 1, 0)
-            if len(fargs) >= 3:
-                length = int(self._to_num(strip(fargs[2])))
-                result = s[start:start + length]
+            if pos < 1:
+                # SAS requires a 1-based start; it does not clamp to 1.
+                result = ""
             else:
-                result = s[start:]
+                start = pos - 1
+                if len(fargs) >= 3:
+                    length = int(self._to_num(strip(fargs[2])))
+                    result = s[start:start + length] if length > 0 else ""
+                else:
+                    result = s[start:]
             return self._format_number_light(self._to_num(result), strip(outer_fmt)) if outer_fmt else result
         if fname in ("scan", "qscan"):
             if not fargs:
                 return ""
             s = strip(fargs[0])
             n = int(self._to_num(strip(fargs[1]))) if len(fargs) >= 2 else 1
-            delims = strip(fargs[2]) if len(fargs) >= 3 else " ,;."
+            delims = strip(fargs[2]) if len(fargs) >= 3 else DEFAULT_DELIMITERS
             words = re.split("[" + re.escape(delims) + "]+", s)
             words = [w for w in words if w != ""]
+            if n < 0:
+                n = len(words) + n + 1
             result = words[n - 1] if 1 <= n <= len(words) else ""
             return self._format_number_light(self._to_num(result), strip(outer_fmt)) if outer_fmt else result
         if fname == "index" or fname == "find":
@@ -1458,15 +1539,8 @@ class MacroProcessor:
             if not fargs:
                 return "0"
             val = self._to_num(strip(fargs[0]))
-            # second arg is fuzz/decimal handling like SAS ROUND(x, unit) – support integer dec form
-            if len(fargs) >= 2:
-                unit = self._to_num(strip(fargs[1]))
-                if unit == 0:
-                    return self._fmt_num(val)
-                # SAS ROUND(value, unit) rounds to nearest multiple of unit
-                import math
-                return self._fmt_num(round(val / unit) * unit)
-            return self._fmt_num(round(val))
+            unit = self._to_num(strip(fargs[1])) if len(fargs) >= 2 else 1.0
+            return self._fmt_num(_macro_sas_round(val, unit))
         if fname == "mod":
             if len(fargs) < 2:
                 return "0"
@@ -1533,11 +1607,18 @@ class MacroProcessor:
                 if ch not in cs:
                     return str(idx + 1)
             return "0"
-        if fname == "countc" or fname == "count":
+        if fname in ("countc", "count"):
             if len(fargs) < 2:
                 return "0"
             s = strip(fargs[0])
+            if fname == "countc":
+                # COUNTC counts *characters* of s that appear in the list,
+                # COUNT counts non-overlapping occurrences of the substring.
+                chars = strip(fargs[1])
+                return str(sum(1 for ch in s if ch in chars))
             sub = strip(fargs[1])
+            if not sub:
+                return "0"
             return str(s.count(sub))
         if fname == "symget":
             if not fargs:
@@ -1560,9 +1641,11 @@ class MacroProcessor:
             if not fargs:
                 return ""
             s = strip(fargs[0])
-            n = int(self._to_num(strip(fargs[1]))) if len(fargs) >= 2 else 1
+            n = int(self._to_num(strip(fargs[1]))) if len(fargs) >= 2 else 0
+            # REPEAT(string, n) is the string repeated n+1 times: "the first
+            # argument appears n + 1 times in the result".
             n = max(0, min(n, 10000))
-            return s * n
+            return s * (n + 1)
         # unrecognized: best-effort passthrough of the raw call text
         return resolved
 

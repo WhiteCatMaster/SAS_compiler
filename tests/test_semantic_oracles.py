@@ -224,8 +224,11 @@ def test_missing_argument_yields_blank_not_dot():
 
 
 def test_length_of_missing_is_one():
+    """A numeric missing renders as '.', so it is a non-blank one-character
+    value under LENGTH, LENGTHN, and LENGTHC alike."""
     assert r.length(NAN) == 1
     assert r.lengthn(NAN) == 1
+    assert r.lengthc(NAN) == 1
 
 
 def test_cat_ignores_missing_operands():
@@ -242,13 +245,18 @@ def test_tranwrd_with_missing_target_is_identity():
 # ---------------- functions whose rule is easy to get wrong ----------------
 
 def test_length_excludes_trailing_blanks():
-    """LENGTH ignores trailing blanks; LENGTHC is the variant that counts them."""
-    for s, want, want_c in [
-        ("abc  ", 3, 5), ("  abc  ", 5, 7), ("abc", 3, 3),
-        ("", 1, 0), ("   ", 1, 3), ("  ", 1, 2), ("a b ", 3, 4),
+    """LENGTH ignores trailing blanks; LENGTHC is the variant that counts them.
+
+    LENGTH reports a blank value as 1 and LENGTHN as 0 ("LENGTH returns a value
+    of 1 for blank character strings, whereas LENGTHN returns a value of 0"),
+    so the three functions have to be checked separately on a blank.
+    """
+    for s, want, want_n, want_c in [
+        ("abc  ", 3, 3, 5), ("  abc  ", 5, 5, 7), ("abc", 3, 3, 3),
+        ("", 1, 0, 0), ("   ", 1, 0, 3), ("  ", 1, 0, 2), ("a b ", 3, 3, 4),
     ]:
         assert r.length(s) == want, s
-        assert r.lengthn(s) == want, s
+        assert r.lengthn(s) == want_n, s
         assert r.lengthc(s) == want_c, s
 
 

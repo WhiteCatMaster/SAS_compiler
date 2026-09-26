@@ -61,6 +61,93 @@ metadata report in `examples/proc_var.sas`.
 
 A few small but load-bearing fixes are worth calling out for contributors:
 
+* **`ROUND` rounded ties to even, in binary**
+  (`sas_compiler/runtime.py`, `sas_compiler/macro.py`): the implementation was
+  Python's `round(value / unit) * unit`, which answers two different questions
+  from SAS's. A tie goes to the multiple with the larger absolute value — the
+  Language Reference is explicit that `ROUND` "returns the multiple with the
+  larger absolute value" and that `ROUNDE` is the even-multiple variant — so
+  `round(2.5)` was `2` and `round(-0.5)` was `0` where SAS gives `3` and `-1`.
+  And the rounding is done on the decimal value, not on the binary one: SAS
+  "returns the value that is based on decimal arithmetic", so `round(0.33,0.1)`
+  is `0.3` and not `3*0.1` (`0.30000000000000004`), and `round(2.675,0.01)` is
+  `2.68`. Both paths now round in a `decimal` context built from the shortest
+  decimal representation of the value, and a unit below one that is the
+  reciprocal of an integer — which covers every power of ten — is applied as a
+  division, so `round(pi, 1/7)` is exactly `22/7` as the entry's own example
+  requires. A missing, zero, or negative unit now yields missing instead of
+  raising `ValueError` from `round(nan)`. The one documented SAS behavior that
+  is deliberately not reproduced is its "fuzzing": a value within roughly
+  `value * 1e-12` of the halfway point counts as exactly halfway, so SAS rounds
+  `0.5 - 10**-13` up to `1`. The environment-dependent table in the ROUND entry
+  notes that even its own reproduction is approximate, so only an exact tie is
+  treated as a tie here.
+
+* **The default word delimiters were a guess**
+  (`sas_compiler/runtime.py`, `sas_compiler/macro.py`): `SCAN`, `COUNTW`, and
+  `FINDW` split words on blank, comma, semicolon, period, hyphen, and slash.
+  SAS documents one fixed set for an ASCII machine — "the default delimiters
+  are as follows: blank `!` `$` `%` `&` `(` `)` `*` `+` `,` `-` `.` `/` `;` `<`
+  `^` `|`" — so `scan('2+2=4', 2)` was `'2+2=4'` where SAS splits it into `2`
+  and `2=4`, and `scan('a!b', 2)` was the whole string. The set is now the
+  shared constant `runtime.DEFAULT_DELIMITERS`, which the Language Reference's
+  own `COUNTW` example table confirms: `2+2=4` is 2 words, `/unix/path/...` is
+  5, and `\Windows\Path` stays 1 because a backslash is not a delimiter.
+
+* **Three character functions did not follow their documented rule**
+  (`sas_compiler/runtime.py`), all found by re-deriving the answer rather than
+  by reading the code:
+  - `CATX` neither trimmed its items nor suppressed the delimiter for a blank
+    one, so `catx('-', '  a  ', '  ', '  b  ')` was `'  a  -  b  '`. The entry
+    says an item is appended "omitting leading and trailing blanks", and that
+    "blank items do not produce delimiters ... nor do blank items produce
+    multiple consecutive delimiters", so it is now `'a-b'`.
+  - `LENGTHN` was an alias for `LENGTH`. They differ on a blank value:
+    "LENGTH returns a value of 1 for blank character strings, whereas LENGTHN
+    returns a value of 0". `LENGTHN('  ')` is now `0`.
+  - `COUNTC` ignored the `T` modifier, so the entry's own example
+    (`countc('Baboons Eat Bananas ', 'abc', 'ivt')`) counted the trailing blank.
+  `INDEX`, `INDEXC`, and `VERIFY` also gained the excerpt *list* their SAS
+  signature has, so `indexc('ABC.DEP (X2=Y1)', '0123', ';()=.')` is now the
+  documented `4` (it searched only the first excerpt and answered `11`), and a
+  list is no longer a `TypeError` from the running program.
+
+* **The macro `%SYSFUNC` copies of the function library had drifted**
+  (`sas_compiler/macro.py`): the macro processor is a standalone first pass and
+  deliberately does not import the runtime, so the two implementations are
+  mirrored by hand — and had drifted. `%SYSFUNC(ROUND(2.5))` answered `2`,
+  `%SYSFUNC(LENGTH('abc  '))` counted trailing blanks, `%SYSFUNC(REPEAT('x',2))`
+  repeated twice where SAS repeats `n+1` times, `%SYSFUNC(COUNTC('abc','abc'))`
+  counted substrings, `%SYSFUNC(SCAN(...))` used a narrower delimiter set and
+  ignored a negative word index, `%SYSFUNC(SUBSTR('abc',0,2))` clamped the start
+  to `1`, and `%SYSFUNC(DEQUOTE('"abc"'))` returned the quotes. All of them now
+  match the runtime, and `PROPCASE`, `REVERSE`, `COMPBL`, and `COUNTW` are
+  implemented there instead of being passed through as raw text. Two differences
+  are properties of the macro language and stay: a macro value has no trailing
+  blanks, and there is no missing value, so `LENGTH('')` is `0` under `%SYSFUNC`
+  while the DATA step reports `1` for a blank.
+
+* **A wrong argument count reached the runtime**
+  (`sas_compiler/codegen.py`, `sas_compiler/parser.py`): the supported function
+  surface had ad-hoc arity checks for seven functions, so everything else fell
+  through to generated Python. `indexc('a', 'b', 'c')` raised `TypeError: ...
+  takes 2 positional arguments but 3 were given` once per row, long after
+  `sasc --check` had reported `OK`; `intck('day', 1, 2, 'same')` and
+  `today(1)` did the same. There is now one `_FUNC_ARITY` table of the
+  documented bounds, checked while generating code and reported with the line
+  and the offending statement, in the same shape as the other compile-time
+  errors. A wider SAS signature that this compiler does not implement (`SCAN`'s
+  modifier argument, `COMPRESS`'s character-class modifiers, `INDEXW`'s
+  modifiers) stops at the implemented arity rather than being mis-called.
+  `PUT`/`INPUT` had the opposite failure: a third argument was silently
+  dropped, so `put(1,'comma5.','extra')` compiled to a *different* question and
+  answered it. The parser now collects the extra arguments, and both the count
+  and a non-format second argument are rejected. `EXP(1000)` likewise returns
+  missing instead of raising `OverflowError`, since SAS has no infinity.
+  See `tests/test_function_oracles.py`, which sweeps every supported function
+  from 0 to 5 arguments and requires an error rather than a run-time
+  `TypeError`, and cross-checks the two implementations function by function.
+
 * **PROC PRINT case-insensitivity** (`sas_compiler/codegen.py`):
   SAS variable names are case-insensitive; `proc print var=MyVar` must match
   a dataset column `MYVAR` or `myvar`. The codegen now builds a
@@ -232,7 +319,7 @@ Verify locally:
 ```
 .venv/bin/python -m sas_compiler.cli examples/basics.sas --run
 .venv/bin/python -m sas_compiler.cli no_such_file.sas --run; echo $?
-.venv/bin/python -m pytest tests/test_semantic_oracles.py tests/test_statistics_oracles.py -q
+.venv/bin/python -m pytest tests/test_semantic_oracles.py tests/test_statistics_oracles.py tests/test_function_oracles.py -q
 ```
 
 ## What's supported
@@ -256,7 +343,8 @@ position of the first character that is not; case-sensitive, and the
 argument is a literal value rather than a symbol reference, matching SAS),
 `%TRANWRD(source, from, to)` (literal, case-sensitive replacement of every
 occurrence of `from` with `to`; an empty `from` returns `source` unchanged),
-`%REPEAT(string, n)` (a non-numeric `n` evaluates to 0 repeats, and `n` is
+`%REPEAT(string, n)` (the string repeated `n + 1` times, so `%REPEAT('ab',2)`
+is `ababab`; a non-numeric `n` evaluates to 0, and `n` is
 clamped to 0..10000 so a runaway value cannot exhaust memory),
 `%SYMEXIST`/`%SYMGLOBL`/`%SYMLOCAL` (1/0 for defined-in-any-scope /
 defined-globally / defined-in-a-non-global-scope), `%SYMGET(name)`
@@ -265,13 +353,16 @@ defined-globally / defined-in-a-non-global-scope), `%SYMGET(name)`
 and `%INCLUDE "file.sas"` to splice in another source file. `%SYSFUNC`
 supports `TODAY`/`DATE`/`TIME`/`DATETIME` (each accepting a trailing outer
 format argument, e.g. `%SYSFUNC(TODAY(), DATE9.)`), `TRIM`/`BTRIM`/`STRIP`/
-`LEFT`/`RIGHT`/`UPCASE`/`LOWCASE`/`DEQUOTE`/`QUOTE`, `LENGTH`/`LEN`,
-`SUBSTR`/`SUBSTRN`, `SCAN`/`QSCAN`, `INDEX`/`FIND`, `TRANWRD`, the
-concatenation family `CAT`/`CATS`/`CATT`/`CATX` (`CATX` skips empty
+`LEFT`/`RIGHT`/`UPCASE`/`LOWCASE`/`PROPCASE`/`REVERSE`/`COMPBL`/`DEQUOTE`/
+`QUOTE`, `LENGTH`/`LEN`/`LENGTHN`/`LENGTHC`, `SUBSTR`/`SUBSTRN`,
+`SCAN`/`QSCAN`, `INDEX`/`FIND`, `TRANWRD`, the
+concatenation family `CAT`/`CATS`/`CATT`/`CATX` (`CATX` skips blank
 arguments), `COMPRESS` (with an optional character list to remove),
-`MATCH`-free text helpers `VERIFY`, `COUNT`/`COUNTC`, and `REPEAT`;
+`VERIFY`, `COUNT`/`COUNTC`/`COUNTW`, and `REPEAT` (SAS's `n + 1` copies);
 the numeric helpers `ABS`, `CEIL`, `FLOOR`, `INT`, `SQRT`, `ROUND`
-(including SAS's round-to-a-unit form `ROUND(value, unit)`), `MOD` (SAS
+(including SAS's round-to-a-unit form `ROUND(value, unit)`, with the tie going
+to the larger absolute value and the rounding done in decimal arithmetic, as in
+the DATA step), `MOD` (SAS
 remainder semantics, so `MOD(-10,3)` is `-1`), `SIGN`, `LOG`/`LOG10`/`EXP`,
 `MIN`/`MAX`/`SUM`/`MEAN`; the date helpers `MDY`, `YEAR`/`MONTH`/`DAY`,
 `INTCK`/`INTNX` (day/week/month/year units); the symbol helpers `SYMGET`/
@@ -344,9 +435,14 @@ numeric, date, `LAG`, `DIF`, `IFN`/`IFC`, `COALESCE`,
 **Fail-closed validation:** unknown top-level statements such as
 `ATTACH` are compile-time errors, as are unknown options on DATA outputs and
 DATA-step `SET`/`MERGE`/`UPDATE`/`INFILE` statements, unknown `CALL`
-routines, and **unsupported `PROC` steps** (rather than becoming a silent
-`pass` or a runtime `NotImplementedError`); `--check` runs that validation
-too and reports the source line and statement context. The standalone
+routines, unsupported `PROC` steps (rather than becoming a silent
+`pass` or a runtime `NotImplementedError`), and a call to a supported
+function with the wrong number of arguments (`codegen._FUNC_ARITY` holds the
+documented bounds, so `indexc('a','b','c')` is an error naming the line rather
+than a `TypeError` once the program is already running, while a *wider* SAS
+signature that is not implemented stops at the implemented arity);
+`--check` runs that validation too and reports the source line and statement
+context. The standalone
 `RUN`/`QUIT` terminators and the documented no-op `OPTIONS CMPLIB=` global
 remain accepted, and the unsupported ODS destinations/options listed below
 remain safely ignored as documented.
@@ -364,18 +460,38 @@ code:
   descriptor lengths.
 - `LENGTH(value)` and `LENGTHN(value)` return the length ignoring trailing
   blanks, so `length('abc  ')` is `3`; `LENGTHC(value)` is the variant that
-  counts them (`5`). A missing value renders as the single `.` character, so
-  its length is `1` under all three, while an empty string is `0` under
-  `LENGTHC`.
+  counts them (`5`). A blank value is `1` under `LENGTH` and `0` under
+  `LENGTHN`, as the Language Reference specifies. A missing value renders as
+  the single `.` character, so its length is `1` under all three, while an
+  empty string is `0` under `LENGTHN` and `LENGTHC`.
 - `COMPBL(value)` reduces every run of two or more blanks to one. A blank
   string is a real value rather than an absence, so `compbl(' ')` is `' '`.
+- `SCAN(string, count [, chars])` returns the `count`-th word, counting from
+  the right when `count` is negative; a `count` beyond the last word returns
+  blank. `COUNTW` counts those words and `FINDW` searches for one of them, and
+  all three default to SAS's documented ASCII delimiter set
+  (`runtime.DEFAULT_DELIMITERS`: blank, `!`, `$`, `%`, `&`, `(`, `)`, `*`, `+`,
+  `,`, `-`, `.`, `/`, `;`, `<`, `^`, `|`), so `scan('2+2=4', 2)` is `'2=4'`
+  and a backslash is an ordinary word character. The modifier arguments of
+  these three functions (the `M`/`Q`/`K`/character-class modifiers) are not
+  implemented and are rejected at compile time.
+- `CATX(delimiter, item-1, ...)` joins its items, trimming leading and
+  trailing blanks from each and dropping a blank or missing item entirely —
+  a blank item contributes no delimiter, so `catx('-', 'a', '  ', 'b')` is
+  `'a-b'`. `CATS` trims each item and concatenates without a delimiter, while
+  `CAT` keeps the blanks.
+- `INDEX(source, excerpt-1, ...)` returns the 1-based position of the first
+  excerpt found, `INDEXC(source, excerpt-1, ...)` the position of the first
+  character appearing in any of them, and `VERIFY(source, excerpt-1, ...)` the
+  position of the first character appearing in *none* of them. The excerpts are
+  a list, as in SAS, so `indexc('ABC.DEP (X2=Y1)', '0123', ';()=.')` is `4`.
 - `SUBSTR(source, start [, length])` requires a 1-based start; a start below
   `1` returns blank rather than clamping to the first character.
 - `INDEXW(source, word [, delimiters])` returns the 1-based position of a
-  delimiter-bounded word, or `0` when it is absent. The default delimiter is
-  one blank, leading/trailing delimiters are removed from `word`, and matching
-  is case-sensitive. It is not the broader `FINDW` modifier/start-position
-  interface.
+  delimiter-bounded word, or `0` when it is absent. The delimiters default to
+  the same ASCII set as `SCAN`/`COUNTW`, leading/trailing delimiters are
+  removed from `word`, and matching is case-sensitive. It is not the broader
+  `FINDW` modifier/start-position interface.
 - `STRTOK(source [, delimiters [, part]])` returns a 1-based token. Every
   character in `delimiters` is a separator (the default is one blank),
   repeated separators are skipped, and an out-of-range part returns a blank
@@ -531,7 +647,7 @@ The search functions support the common SAS optional `modifiers` and
 - `FINDW(string, word [, chars [, modifiers [, start]]])` returns the
   1-based position of a delimiter-bounded word, or `0`. Every character in
   `chars` is a separator; when `chars` is omitted the SAS default delimiter
-  set is used.
+  set (`DEFAULT_DELIMITERS`) is used.
 - `COUNT(string, substring [, modifiers])` counts non-overlapping
   occurrences of `substring`, `COUNTC(string, chars [, modifiers])` counts
   characters that appear in `chars`, and `COUNTW(string [, chars [,
@@ -547,7 +663,13 @@ The search functions support the common SAS optional `modifiers` and
   convention elsewhere in this runtime.
 - Calls with the wrong number of arguments (for example `COUNT(s)`, or a
   5-argument `FINDW`) are rejected during code generation rather than
-  silently dropping the extra values.
+  silently dropping the extra values. This is no longer special-cased per
+  function: `codegen._FUNC_ARITY` records the bounds of the whole supported
+  surface, so an unsupported count anywhere is a compile-time error carrying
+  the line and the offending statement. `MOD` is worth singling out because it
+  looks wrong to a Python reader and is not: "the result has the same sign as
+  the first argument", so `mod(-10, 3)` is `-1` and `mod(10, -3)` is `1` — the C
+  `fmod` convention, not Python's `%`.
 
 `INPUTN()` and `PUTN()` are intentionally **not** supported as DATA-step
 expression functions in this focused change. They require a persistent
@@ -2297,7 +2419,10 @@ CLEAR;` unassigns it.
 
 **Formats:** a `FORMAT` statement's assignments are tracked per dataset
 (and propagate through `PROC SORT`), and `PROC PRINT` renders formatted
-columns accordingly; `PUT(value, format.)` applies a format inline. The
+columns accordingly; `PUT(value, format.)` applies a format inline, with the
+format written either quoted (`'comma9.2'`) or bare (`comma9.2`, or `9.2` for
+a width-only format). A third argument is an error rather than being dropped.
+The
 built-in format families are `COMMAw.d`, `DOLLARw.d`, `PERCENTw.d`,
 `Zw.d`, `BESTw.d`, `$w.`/`$CHARw.`, and the date formats `DATE9.`,
 `MMDDYYw.`, `YYMMDDw.`, `DDMMYYw.`, `WORDDATE.`. On top of those,
@@ -2564,3 +2689,24 @@ These are deliberate scope cuts, not oversights — real SAS is enormous:
 pip install -e ".[dev]"
 pytest tests/
 ```
+
+The suite is mostly written as differential "oracle" tests: rather than
+asserting recorded output, a second implementation of the same rule is written
+in the test and the two answers are compared, so a helper cannot be wrong and
+self-consistent at the same time.
+
+- `tests/test_semantic_oracles.py` — shared runtime semantics: blank-padded
+  character comparison, missing-value ordering, `BY` first/last, the date
+  interval functions, and the character functions' contract for a missing.
+- `tests/test_statistics_oracles.py` — the statistics layer, against
+  numpy/scipy and the textbook formulas, concentrating on where SAS departs
+  from numpy's defaults (the sample `STD`/`VAR` denominator, the percentile
+  interpolation, `NMISS`, and the `PROC SORT` ordering with missing last).
+- `tests/test_function_oracles.py` — the DATA-step function library: `ROUND`
+  against a `decimal` re-derivation plus the Language Reference's own example
+  tables, the default word delimiters against a hand-written word splitter,
+  `CATX`/`CATS` against an accumulating re-derivation, the `LENGTH` family, the
+  `INDEX`/`INDEXC`/`VERIFY` excerpt lists, and a cross-check that the DATA-step
+  and `%SYSFUNC` copies of every shared function agree. It ends with a
+  fail-closed sweep: every supported function is called with 0 to 5 arguments
+  and must either work or be rejected while generating code.

@@ -17,12 +17,27 @@ import re
 import sys
 from collections import defaultdict
 from datetime import date, timedelta
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 
 import numpy as np
 import pandas as pd
 
 MISSING = float("nan")
 SAS_EPOCH = date(1960, 1, 1)
+
+# Default word delimiters for the functions that split a string into words
+# (SCAN, COUNTW, FINDW).  SAS documents one fixed set for an ASCII
+# environment -- "Using Default Delimiters in an ASCII Environment" in the
+# SCAN and COUNTW entries of the Language Reference:
+#
+#     blank  !  $  %  &  (  )  *  +  ,  -  .  /  ;  <  ^  |
+#
+# So SCAN('2+2=4', 2) is '2=4' and SCAN('a!b', 2) is 'b', while a backslash or
+# an underscore are ordinary word characters.  Guessing a narrower set (the
+# classic "blank, comma, semicolon, period") silently merges words that SAS
+# splits, which is exactly the kind of wrong-but-plausible answer a test
+# written against the compiler's own output cannot catch.
+DEFAULT_DELIMITERS = " !$%&()*+,-./;<^|"
 
 # PROC MULTTEST keeps the compiler-facing method name first and the exact
 # statsmodels method spelling second.  This insertion order is also the stable
@@ -795,22 +810,38 @@ def compress(s, chars=None):
     s = _char_arg(s)
     if chars is None:
         return re.sub(r"\s+", "", s)
-    return "".join(c for c in s if c not in chars)
+    # A missing *chars* is a blank list, so nothing is removed; a numeric list is
+    # read as its text rather than crashing on a non-container.
+    return "".join(c for c in s if c not in _char_arg(chars))
 
 
 def length(s):
     """LENGTH: length of the value ignoring trailing blanks.
 
-    SAS's LENGTH and LENGTHN both exclude trailing blanks, so LENGTH('abc  ')
-    is 3. LENGTHC (see ``lengthc``) is the variant that counts them. A missing
-    value renders as the single '.' character, so its length is 1.
+    SAS's LENGTH excludes trailing blanks, so LENGTH('abc  ') is 3, and it
+    returns 1 for a blank character string (LENGTH(' ') is 1 in the Language
+    Reference, not 0). LENGTHC (see ``lengthc``) is the variant that counts
+    trailing blanks, and LENGTHN (see ``lengthn``) is the variant that reports
+    a blank string as 0. A numeric missing renders as the single '.' character,
+    so its length is 1 under all three.
     """
     if is_missing(s):
         return 1
-    return len(_char_arg(s).rstrip(" "))
+    text = _char_arg(s).rstrip(" ")
+    return len(text) if text else 1
 
 
 def lengthn(s):
+    """LENGTHN: LENGTH, except that a blank value is 0.
+
+    The Language Reference states the difference directly: "LENGTH returns a
+    value of 1 for blank character strings, whereas LENGTHN returns a value of
+    0." Only a numeric missing stays 1, because it renders as the '.' that
+    makes a value non-blank.
+    """
+    if isinstance(s, str):
+        text = s.rstrip(" ")
+        return len(text) if text else 0
     return length(s)
 
 
@@ -828,13 +859,30 @@ def lengthc(s):
     return len(sas_text(s))
 
 
-def index_(s, sub):
-    return _char_arg(s).find(_char_arg(sub)) + 1
+def index_(s, *excerpts):
+    """INDEX: 1-based position of the first of *excerpts* found in ``s``.
+
+    SAS takes a *list* of excerpt arguments, so INDEX(a, b, c) searches for
+    the concatenation of b and c -- not for b and then for c.
+    """
+    sub = _char_arg("".join(_char_arg(e) for e in excerpts))
+    return _char_arg(s).find(sub) + 1
 
 
-def scan(s, n, delims=" ,;.-/"):
+def scan(s, n, delims=DEFAULT_DELIMITERS):
+    """SAS SCAN: the n-th word of ``s``, counting from the left (or from the
+    right when ``n`` is negative).
+
+    A word contains no delimiter, and zero-length words (leading, trailing, or
+    repeated delimiters) are ignored unless the M modifier is used -- this
+    focused implementation has no modifier argument.  ``delims`` defaults to
+    SAS's documented ASCII delimiter set (see ``DEFAULT_DELIMITERS``).
+    """
     s = _char_arg(s)
     n = int(n)
+    # The delimiter list is a character argument; a numeric one is read as its
+    # text rather than reaching re.split() as a float.
+    delims = sas_text(delims)
     words = [w for w in re.split("[" + re.escape(delims) + "]+", s) if w != ""]
     if n < 0:
         n = len(words) + n + 1
@@ -852,9 +900,8 @@ def countw(s, delimiters=None, modifiers=None):
     missing *string* is treated as blank (0 words); a missing *modifiers*
     propagates as a numeric missing, matching the project's existing
     ``LPAD``/``STRTOK`` convention.  When *delimiters* is omitted the SAS
-    default delimiter set (blank and common punctuation) is used; an
-    explicitly empty delimiter list means the whole non-blank string is one
-    word.
+    default delimiter set is used (``DEFAULT_DELIMITERS``); an explicitly
+    empty delimiter list means the whole non-blank string is one word.
     """
     s_text = _char_argument(s)
     if s_text is MISSING:
@@ -864,7 +911,7 @@ def countw(s, delimiters=None, modifiers=None):
     # modifiers.  Callers that need modifiers must pass the delimiter
     # explicitly (use "" for default delimiters).  Hence no auto-detection.
     if delimiters is None:
-        delim_text = " ,;.-/"
+        delim_text = DEFAULT_DELIMITERS
     else:
         d = _char_argument(delimiters)
         if d is MISSING:
@@ -892,9 +939,9 @@ def countc(string, chars, modifiers=None):
     """SAS COUNTC: count characters in *string* that appear in *chars*.
 
     Modifiers: ``I`` case-insensitive, ``V`` count the complement (chars NOT
-    in the list).  Both may be combined (``VI``).  A numeric missing
-    *string* or *chars* is treated as blank (0).  A missing *modifiers*
-    propagates as numeric missing.
+    in the list), ``T`` trim trailing blanks from *string* first.  All can be
+    combined (``VI``, ``IVT``).  A numeric missing *string* or *chars* is
+    treated as blank (0).  A missing *modifiers* propagates as numeric missing.
     """
     s_text = _char_argument(string)
     if s_text is MISSING:
@@ -908,6 +955,8 @@ def countc(string, chars, modifiers=None):
         if m is MISSING:
             return MISSING
         mods = sas_text(m).lower()
+    if "t" in mods:
+        s_text = s_text.strip(" ")
     if "i" in mods:
         s_low = s_text.lower()
         c_low = c_text.lower()
@@ -981,8 +1030,18 @@ def cat(*args):
 
 
 def catx(sep, *args):
-    parts = [sas_text(a) for a in args if not is_missing(a) and sas_text(a) != ""]
-    return sas_text(sep).join(parts)
+    """CATX: join the items with *sep*, ignoring missings and blanks.
+
+    The Language Reference is explicit: for each item, "if item-i contains at
+    least one non-blank character, CATX appends delimiter and item-i to the
+    result, omitting leading and trailing blanks from item-i", and "blank items
+    do not produce delimiters at the beginning or end of the result, nor do
+    blank items produce multiple consecutive delimiters". So each item is
+    trimmed, and a blank or missing item contributes nothing at all -- not even
+    its delimiter.
+    """
+    parts = [sas_text(a).strip(" ") for a in args if not is_missing(a)]
+    return sas_text(sep).join(p for p in parts if p != "")
 
 
 def cats(*args):
@@ -1157,11 +1216,14 @@ def apply_translation_table(df: pd.DataFrame, columns, table_name,
     return work.drop(columns=[c for c in work.columns if str(c).startswith("__trantab_")])
 
 
-def verify(s, chars):
-    """VERIFY(s, chars): 1-based position of the first char of s not in
-    chars; 0 when every char is in chars (or s is empty)."""
-    s = sas_text(s)
-    for i, c in enumerate(s):
+def verify(s, *excerpts):
+    """VERIFY(s, excerpt-1, ..., excerpt-n): 1-based position of the first
+    character of s that is not present in any excerpt; 0 when every character
+    is in one of them (or s is empty). The excerpts are a *list*: SAS searches
+    their concatenation, so VERIFY(a, b, c) tests against b||c."""
+    chars = "".join(sas_text(e) for e in excerpts)
+    s_text = sas_text(s)
+    for i, c in enumerate(s_text):
         if c not in chars:
             return i + 1
     return 0
@@ -1185,10 +1247,15 @@ def prxmatch(pattern, source):
     return float(hit.start() + 1) if hit else 0.0
 
 
-def indexc(s, chars):
-    s = sas_text(s)
-    for i, c in enumerate(s):
-        if c in chars:
+def indexc(s, *chars):
+    """INDEXC(s, excerpt-1, ..., excerpt-n): 1-based position of the first
+    character of s that appears in any excerpt, or 0 when none does. The
+    excerpts are a *list* that SAS concatenates, so
+    INDEXC(a, '0123', ';()=.') searches for the characters '0123;()=.'."""
+    charlist = "".join(sas_text(c) for c in chars)
+    s_text = sas_text(s)
+    for i, c in enumerate(s_text):
+        if c in charlist:
             return i + 1
     return 0
 
@@ -1386,10 +1453,10 @@ def findw(s, word, delims=None, modifiers=None, start=None):
 
     Signature ``FINDW(string, word <,chars> <,modifiers> <,startpos>)``.
     ``chars`` is the delimiter list (each char is a separator); when
-    omitted the SAS default delimiter set is used.  Modifiers: ``I``
-    case-insensitive, ``T`` trim blanks from string and word.  A negative
-    *startpos* searches right-to-left and reports a negative position.
-    Numeric missing string/word are treated as blank (0); missing
+    omitted the SAS default delimiter set is used (``DEFAULT_DELIMITERS``).
+    Modifiers: ``I`` case-insensitive, ``T`` trim blanks from string and word.
+    A negative *startpos* searches right-to-left and reports a negative
+    position. Numeric missing string/word are treated as blank (0); missing
     modifiers/start propagates as missing.
     """
     s_text = _char_argument(s)
@@ -1410,7 +1477,7 @@ def findw(s, word, delims=None, modifiers=None, start=None):
             return MISSING
         d_text = sas_text(d)
     else:
-        d_text = " .,;:-/()[]{}'\"_=+*^~!?|\\\t"
+        d_text = DEFAULT_DELIMITERS
     mods = ""
     if modifiers is not None:
         # FINDW 4-arg case may pass numeric start as modifiers when called
@@ -1655,10 +1722,49 @@ def strtok(source, delimiters=None, part=1):
 
 # ---------------- numeric functions ----------------
 def round_(x, unit=1.0):
+    """SAS ROUND(value <, unit>): nearest multiple of *unit*, ties away from
+    zero, computed as if in decimal arithmetic.
+
+    Two details are what make this different from Python's ``round``:
+
+    * A tie goes to the multiple with the larger absolute value. The Language
+      Reference is explicit -- "ROUND returns the multiple with the larger
+      absolute value" (and ROUNDE is the variant that returns the even one) --
+      so ROUND(2.5) is 3 and ROUND(-0.5) is -1. Banker's rounding, which is what
+      ``round()`` does, would answer 2 and 0.
+    * The rounding is done on the decimal value, not on the binary one. SAS
+      "returns the value that is based on decimal arithmetic", so ROUND(0.33,
+      0.1) is 0.3 rather than 3*0.1, and ROUND(2.675, 0.01) is 2.68 rather than
+      2.67.
+
+    The value is rounded in a decimal context built from the shortest decimal
+    representation of the float, which is the decimal number the source text
+    (or a standard informat) would have produced. A unit that is the reciprocal
+    of an integer -- which covers every power of ten below one -- is applied as
+    a division, so the result is that multiple divided by the integer rather
+    than a multiple of the unit, matching SAS.
+    """
     if is_missing(x):
         return MISSING
-    unit = float(unit) if unit else 1.0
-    return round(float(x) / unit) * unit
+    if is_missing(unit):
+        return MISSING
+    value = float(x)
+    unit = float(unit)
+    if not math.isfinite(value) or not math.isfinite(unit) or unit <= 0:
+        return MISSING
+    with localcontext() as ctx:
+        ctx.prec = 40
+        d_value = Decimal(repr(value))
+        d_unit = Decimal(repr(unit))
+        quotient = d_value / d_unit
+        whole = quotient.quantize(Decimal(1), rounding=ROUND_HALF_UP)
+        if unit < 1:
+            # ROUND applies a unit below one by dividing when the unit is the
+            # reciprocal of an integer (every power of ten qualifies).
+            inverse = (Decimal(1) / d_unit).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+            if abs(inverse * d_unit - 1) <= abs(d_unit) * Decimal(1e-9):
+                return float(whole / inverse)
+        return float(whole * d_unit)
 
 
 def int_(x):
@@ -1703,7 +1809,11 @@ def sqrt_(x):
 def exp_(x):
     if is_missing(x):
         return MISSING
-    return math.exp(float(x))
+    try:
+        return math.exp(float(x))
+    except (OverflowError, ValueError):
+        # SAS has no infinity: EXP(1000) is a missing value, not a crash.
+        return MISSING
 
 
 def log_(x):
@@ -2109,7 +2219,7 @@ def intck(interval, start, end):
     d1, d2 = _to_date(start), _to_date(end)
     if not d1 or not d2:
         return MISSING
-    interval = interval.strip().lower()
+    interval = sas_text(interval).strip().lower()
     if interval == "day":
         return float((d2 - d1).days)
     if interval == "week":
@@ -2134,7 +2244,7 @@ def intnx(interval, start, n, alignment=None):
     d = _to_date(start)
     if not d:
         return MISSING
-    interval = interval.strip().lower()
+    interval = sas_text(interval).strip().lower()
     d2 = _intnx_date(interval, d, int(n))
     if d2 is None:
         return MISSING
