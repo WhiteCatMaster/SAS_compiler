@@ -106,6 +106,34 @@ def _macro_days_in_month(d: datetime.date) -> int:
     return (datetime.date(d.year, d.month + 1, 1) - datetime.timedelta(days=1)).day
 
 
+# One item of a %GLOBAL/%LOCAL list: a name, optionally followed by '=' and an
+# initial value.  Blanks and commas both separate items.  A value ends at the
+# next item -- a comma followed by a name, or a name followed by '=' -- or at
+# the end of the statement, so `%LOCAL msg = hello world;` keeps its blanks.
+_SCOPE_ITEM_RE = re.compile(r"\s*,?\s*([A-Za-z_&][A-Za-z0-9_&.]*)\s*(=)?")
+_SCOPE_NEXT_ITEM_RE = re.compile(r",\s*[A-Za-z_&][A-Za-z0-9_&.]*|[A-Za-z_&][A-Za-z0-9_&.]*\s*=")
+
+
+def _parse_scope_list(raw: str) -> list:
+    """Split a ``%GLOBAL``/``%LOCAL`` list into ``(name, value)`` pairs."""
+    items = []
+    pos = 0
+    while pos < len(raw):
+        match = _SCOPE_ITEM_RE.match(raw, pos)
+        if not match:
+            break
+        name, equals = match.group(1), match.group(2)
+        pos = match.end()
+        if not equals:
+            items.append((name, ""))
+            continue
+        following = _SCOPE_NEXT_ITEM_RE.search(raw, pos)
+        end = following.start() if following else len(raw)
+        items.append((name, raw[pos:end].strip()))
+        pos = end
+    return items
+
+
 def _macro_sas_round(value: float, unit: float = 1.0) -> float:
     """SAS ROUND(value <, unit>) for %SYSFUNC(ROUND(...)).
 
@@ -910,21 +938,32 @@ class MacroProcessor:
             self._include_depth -= 1
 
     def _do_scope_decl(self, sc: Scanner, kind: str):
+        """``%GLOBAL``/``%LOCAL name <initial-value> <...>;``
+
+        The list is separated by blanks or commas and each item may carry an
+        initial value: ``%LOCAL a b c;`` declares three blank variables and
+        ``%LOCAL a, b = 1, c;`` sets one of them.  A value ends at the next
+        item, so ``%LOCAL msg = hello world;`` is one variable whose value has
+        blanks in it, while ``%LOCAL a, b = 1 c;`` is ambiguous by construction:
+        without a comma there is no way to tell where the value ends, and the
+        value is read greedily as ``1 c``.  The documented spelling for a list
+        with initial values is comma-separated, which is what the oracle checks.
+        """
         raw, _ = self._find_top_level(sc, [";"])
-        for part in raw.split():
-            for name in part.split(","):
-                name = name.strip()
-                if not name:
-                    continue
-                if "=" in name:
-                    n, v = name.split("=", 1)
-                else:
-                    n, v = name, ""
-                if kind == "global":
-                    if not self.has_var(n):
-                        self.set_global(n, v)
-                else:
-                    self.scopes[-1].setdefault(n.lower(), v)
+        # A name may be produced by a text expression (%LOCAL &prefix._n), so
+        # the list is resolved before it is read.
+        raw = self._parse_program(Scanner(raw), stop_at_mend=False, fragment=True)
+        for name, value in _parse_scope_list(raw):
+            if kind == "global":
+                # "If a global macro variable already exists and you specify
+                # that variable in a %GLOBAL statement, the existing value
+                # remains unchanged."
+                if not self.has_var(name):
+                    self.set_global(name, value)
+            else:
+                # setdefault gives the same rule for a local: an existing
+                # value is left alone.
+                self.scopes[-1].setdefault(name.lower(), value)
         return ""
 
     # ---------------- %if / %then / %else ----------------
@@ -1042,6 +1081,13 @@ class MacroProcessor:
         start_n = self._to_num(start_val)
         stop_n = self._to_num(stop_val)
         by_n = self._to_num(by_val)
+        if by_n == 0:
+            # %BY "specifies an integer (other than 0)"; silently iterating
+            # zero times (or forever) would hide the mistake.
+            raise self._macro_err(
+                "the %BY increment of an iterative %DO must not be 0",
+                sc, header_start,
+            )
         out = []
         i = start_n
         guard = 0
@@ -1153,8 +1199,17 @@ class MacroProcessor:
         parts = [self._parse_program(Scanner(p), stop_at_mend=False, fragment=True).strip() for p in parts]
         s = parts[0]
         start = int(self._to_num(parts[1]))
+        # %SUBSTR's position is the first character of the result, so a
+        # position below 1 has no character to start from.  Python would read
+        # s[-1:] as "one from the end" and answer a different question; the
+        # DATA-step SUBSTR() function, whose semantics %SUBSTR follows, returns
+        # a null value instead.
+        if start < 1:
+            return ""
         if len(parts) > 2:
             length = int(self._to_num(parts[2]))
+            if length < 1:
+                return ""
             return s[start - 1:start - 1 + length]
         return s[start - 1:]
 
@@ -1164,7 +1219,10 @@ class MacroProcessor:
         parts = [self._parse_program(Scanner(p), stop_at_mend=False, fragment=True).strip() for p in parts]
         s = parts[0]
         n = int(self._to_num(parts[1]))
-        delims = parts[2] if len(parts) > 2 else " ,;."
+        # %SCAN documents the same default delimiters as the SCAN function:
+        # "blank . < ( + & ! $ * ) ; ^ - / , % |" for ASCII, which is the same
+        # set of characters the runtime uses (DEFAULT_DELIMITERS).
+        delims = parts[2] if len(parts) > 2 else DEFAULT_DELIMITERS
         words = re.split("[" + re.escape(delims) + "]+", s)
         words = [w for w in words if w != ""]
         if 1 <= n <= len(words):
@@ -1705,6 +1763,28 @@ class MacroProcessor:
             while self.pos < self.n and self.text[self.pos] in " \t\r\n":
                 self.pos += 1
 
+        def _reject(self, symbol: str):
+            """Refuse a symbol that is not a macro expression operator.
+
+            The macro language's operator set is a *subset* of the DATA step's:
+            it has no concatenation operator at all, and ``&&`` belongs to the
+            word scanner (delayed macro-variable resolution), not to an
+            expression.  Reading them as OR/AND silently answered a different
+            question -- ``%eval('a' || 'b')`` was ``1`` -- so they are refused
+            with a message that names the real spellings.
+            """
+            if symbol == "||":
+                detail = ("the macro language has no concatenation operator; "
+                          "build the value with %STR, %QSCAN, or %SUBSTR, and "
+                          "use & for AND or | for OR")
+            else:
+                detail = ("&& is the word scanner's delayed macro-variable "
+                          "resolution, not an expression operator; use & for AND")
+            raise MacroError(
+                f"{symbol!r} is not a macro expression operator: {detail} "
+                f"(in {self.text.strip()!r})"
+            )
+
         def _peek_word(self, word):
             self._ws()
             seg = self.text[self.pos:self.pos + len(word)]
@@ -1718,34 +1798,40 @@ class MacroProcessor:
             v = self.parse_and()
             while True:
                 self._ws()
-                if self._peek_word("or") or self.text[self.pos:self.pos + 2] == "||":
-                    self.pos += 2 if self.text[self.pos:self.pos + 2] == "||" else 2
-                    if self.text[self.pos - 2:self.pos].lower() == "or":
-                        pass
+                if self._peek_word("or") or self.text[self.pos:self.pos + 1] == "|":
+                    # The macro language spells OR as the word or the single
+                    # bar; '||' is not an operator here (see _reject).
+                    if self._peek_word("or"):
+                        self.pos += 2
+                    else:
+                        if self.text[self.pos:self.pos + 2] == "||":
+                            self._reject("||")
+                        self.pos += 1
                     right = self.parse_and()
-                    v = (self._truthy(v) or self._truthy(right))
+                    v = 1 if (self._truthy(v) or self._truthy(right)) else 0
                 else:
                     break
             return v
 
         def parse_and(self):
-            v = self.parse_not()
+            v = self.parse_cmp()
             while True:
                 self._ws()
-                if self._peek_word("and") or self.text[self.pos:self.pos + 2] == "&&":
-                    self.pos += 3 if self._peek_word("and") else 2
-                    right = self.parse_not()
-                    v = (self._truthy(v) and self._truthy(right))
+                if self._peek_word("and") or self.text[self.pos:self.pos + 1] == "&":
+                    # AND is the word or the single ampersand.  '&&' is the
+                    # word scanner's delayed-resolution trigger, not an
+                    # operator (see _reject).
+                    if self._peek_word("and"):
+                        self.pos += 3
+                    else:
+                        if self.text[self.pos:self.pos + 2] == "&&":
+                            self._reject("&&")
+                        self.pos += 1
+                    right = self.parse_cmp()
+                    v = 1 if (self._truthy(v) and self._truthy(right)) else 0
                 else:
                     break
             return v
-
-        def parse_not(self):
-            self._ws()
-            if self._peek_word("not") or self.text[self.pos:self.pos + 1] == "^":
-                self.pos += 3 if self._peek_word("not") else 1
-                return not self._truthy(self.parse_not())
-            return self.parse_cmp()
 
         def parse_cmp(self):
             v = self.parse_add()
@@ -1843,16 +1929,14 @@ class MacroProcessor:
                     return False
                 # bare IN without parens – not a valid SAS predicate, treat as false
                 return False
-            ops = [("=", "eq"), ("^=", "ne"), ("ne", None), ("<=", "le"), (">=", "ge"),
-                   ("<", "lt"), (">", "gt"), ("eq", None), ("le", None), ("ge", None),
-                   ("lt", None), ("gt", None)]
-            for sym, word in [(">=", None), ("<=", None), ("^=", None), ("=", None),
-                               ("<", None), (">", None)]:
+            # Comparison operators, longest spelling first so that '<=' and '^='
+            # are not read as '<' and the NOT symbol.
+            for sym, canon in [(">=", "ge"), ("<=", "le"), ("^=", "ne"), ("~=", "ne"),
+                               ("=", "eq"), ("<", "lt"), (">", "gt")]:
                 if self.text[self.pos:self.pos + len(sym)] == sym:
                     self.pos += len(sym)
                     right = self.parse_add()
-                    return self._compare(v, right, {">=": "ge", "<=": "le", "^=": "ne",
-                                                     "=": "eq", "<": "lt", ">": "gt"}[sym])
+                    return self._compare(v, right, canon)
             for word, canon in [("eq", "eq"), ("ne", "ne"), ("le", "le"), ("ge", "ge"),
                                  ("lt", "lt"), ("gt", "gt")]:
                 if self._peek_word(word):
@@ -1990,6 +2074,25 @@ class MacroProcessor:
             if self.pos < self.n and self.text[self.pos] == "+":
                 self.pos += 1
                 return self.parse_unary()
+            return self.parse_not()
+
+        def parse_not(self):
+            """NOT binds tighter than ``*`` and the comparisons.
+
+            "Macro Expressions" in the Macro Language Reference numbers the
+            operators: ``**`` 1, prefix ``+``/``-`` 2, ``NOT`` 3, ``*`` and
+            ``/`` 4, binary ``+``/``-`` 5, the comparisons 6, ``AND`` 7, ``OR``
+            8.  A lower number binds tighter, so ``not a = b`` is
+            ``(not a) = b`` -- the reason the documented way to negate a
+            comparison is to parenthesize it, ``not (a = b)``.
+            """
+            self._ws()
+            if self._peek_word("not"):
+                self.pos += 3
+                return 0 if self._truthy(self.parse_not()) else 1
+            if self.pos < self.n and self.text[self.pos] in "^~":
+                self.pos += 1
+                return 0 if self._truthy(self.parse_not()) else 1
             return self.parse_pow()
 
         def parse_atom(self):

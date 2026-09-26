@@ -61,6 +61,49 @@ metadata report in `examples/proc_var.sas`.
 
 A few small but load-bearing fixes are worth calling out for contributors:
 
+* **The macro expression evaluator did not follow the published precedence,
+  and read two DATA-step operators as logical ones**
+  (`sas_compiler/macro.py`): "Macro Expressions" in the Macro Language
+  Reference numbers the operators, tightest first — `**` 1, prefix `+`/`-` 2,
+  `NOT` 3, `*` `/` 4, binary `+` `-` 5, the comparisons 6, `AND` 7, `OR` 8.
+  Two things followed from that table and were not implemented:
+  - `NOT` binds *tighter* than the comparisons, so `%eval(not 2 = 3)` is
+    `(not 2) = 3` and evaluates false, where reading it as `not (2 = 3)` gives
+    true. That is the reason the documented way to negate a comparison is to
+    parenthesize it, and it is the one place where a program that was not
+    obviously wrong changes answer: `%if not %eval(&x) = 5 %then` now means
+    `(%if (not &x) = 5)`, so write `%if not (%eval(&x) = 5) %then` (or `%eval(not
+    (&x = 5))`) for the negation you meant. `NOT`'s `^` and `~` spellings now
+    bind the same way.
+  - The macro operator set is a *subset* of the DATA step's: there is no
+    concatenation operator, and `&&` belongs to the word scanner (delayed
+    macro-variable resolution), not to an expression. Both used to be read as
+    OR and AND, so `%eval('a' || 'b')` was `1` and `%eval(a || b)` was a
+    boolean. They are now refused with a message naming the real spellings
+    (`&` for AND, `|` for OR). The documented symbols themselves, the single
+    `&` and `|`, were not accepted at all: `%eval(1 | 0)` silently evaluated to
+    the left operand, because the parser stopped at the bar and ignored it.
+
+  `%SCAN` also used a narrower default delimiter set than the reference
+  documents (` ,;.`) where the entry lists the same ASCII set the DATA step's
+  `SCAN` uses, so `%scan(a!b, 2)` was the whole string; it now shares the
+  documented set. `%SUBSTR` with a position below `1` is a null value, matching
+  the `SUBSTR()` function whose semantics it follows, instead of Python's
+  "one from the end" slice — `%substr(abc, 0, 3)` was `ab`. An iterative `%DO`
+  with `%BY 0` is an error ("%BY specifies an integer (other than 0)") rather
+  than a silent zero-iteration loop.
+
+* **`%GLOBAL`/`%LOCAL` dropped every initial value and invented a symbol**
+  (`sas_compiler/macro.py`): the list was split on blanks, so
+  `%local hidden = yes;` declared `hidden` as *blank* and created a second
+  macro variable named `yes` — and with `%GLOBAL` that stray name was published
+  to the global table. The list is now parsed the documented way, blanks and
+  commas both separating items, with an optional initial value per item
+  (`%LOCAL first, second = 2, third;`), and a name that may come from a text
+  expression (`%LOCAL &prefix._n;`). A value with blanks in it survives
+  (`%LOCAL msg = hello world;`), and an existing value is still left alone by
+  either statement, as both entries require.
+
 * **`ROUND` rounded ties to even, in binary**
   (`sas_compiler/runtime.py`, `sas_compiler/macro.py`): the implementation was
   Python's `round(value / unit) * unit`, which answers two different questions
@@ -328,15 +371,26 @@ Verify locally:
 params with defaults, arbitrarily nested calls), `%IF`/`%THEN`/`%ELSE`,
 iterative/`%WHILE`/`%UNTIL` `%DO` loops (nestable inside each other and
 inside `%IF`/`%THEN`/`%ELSE` branches), `&var`/`&&var` resolution
-(including indirect references), `%PUT`, `%GLOBAL`/`%LOCAL`,
+(including indirect references), `%PUT`, `%GLOBAL`/`%LOCAL` (a list of names
+separated by blanks or commas, each with an optional initial value:
+`%LOCAL a, b = 2, c;`),
 `%EVAL`/`%SYSEVALF` (`%EVAL`/`%IF` use SAS's integer, truncating-division
-arithmetic; `%SYSEVALF` uses real division), `%STR`/`%NRSTR`, and the
+arithmetic; `%SYSEVALF` uses real division; the operator set and precedence
+follow the Macro Language Reference, so `NOT` binds tighter than the
+comparisons — write `not (a = b)` to negate a comparison — and the `&`/`|`
+spellings of `AND`/`OR` work alongside the words. `||` and `&&` are *not*
+macro expression operators and are rejected, the first because the macro
+language has no concatenation operator and the second because `&&` is the word
+scanner's delayed resolution), `%STR`/`%NRSTR`, and the
 text functions `%UPCASE`/`%QUPCASE`/`%LOWCASE`/`%SUBSTR`/`%QSUBSTR`/
 `%SCAN`/`%QSCAN`/`%INDEX`/`%LENGTH`/`%TRIM`/`%LEFT`/`%QLEFT`/`%RIGHT`/
 `%QRIGHT`/`%CMPRES`/`%QCMPRES`/`%COMPBL` (the `Q`-prefixed
 forms behave the same as their plain counterparts here, since this
 implementation never re-scans a function's result for further macro
-triggers — there's nothing extra for the "quoted" variant to suppress),
+triggers — there's nothing extra for the "quoted" variant to suppress;
+`%SCAN` defaults to the documented ASCII delimiter set, the same characters the
+DATA step's `SCAN` uses, and `%SUBSTR` returns a null value for a position
+below 1),
 plus the string-building and symbol functions `%VERIFY(string, set)`
 (0 when every character of `string` is in `set`, otherwise the 1-based
 position of the first character that is not; case-sensitive, and the
@@ -2710,3 +2764,11 @@ self-consistent at the same time.
   and `%SYSFUNC` copies of every shared function agree. It ends with a
   fail-closed sweep: every supported function is called with 0 to 5 arguments
   and must either work or be rejected while generating code.
+- `tests/test_macro_oracles.py` — the macro processor. Expansion is checked for
+  *transparency* (a program built with `%LET`/`%SCAN`/`%IF`/`%DO` must produce
+  the same dataset as the same program with the values written out), `%EVAL` is
+  checked over a generated operand space against arithmetic written in plain
+  Python with the documented rules, the text functions and the iterative `%DO`
+  are checked against the Macro Language Reference's own worked examples and
+  against Python's `range`, and the operators the macro language does *not* have
+  are required to be refused.

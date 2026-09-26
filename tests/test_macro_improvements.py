@@ -150,9 +150,14 @@ def test_eval_in_predicate():
     assert mp.expand("%eval(5 in (1,2,3))").strip() == "0"
     assert mp.expand("%eval(hello in (hello world))").strip() == "1"
     assert mp.expand("%eval(2 in (1, 2, 3))").strip() == "1"
-    # not in via logical NOT
-    assert mp.expand("%eval(not 2 in (1,2,3))").strip() == "0"
-    assert mp.expand("%eval(not 5 in (1,2,3))").strip() == "1"
+    # not in via logical NOT.  NOT binds to its operand before the comparison
+    # level ("Macro Expressions" numbers NOT 3 and the comparisons 6), so the
+    # membership test has to be parenthesized -- the same trap SAS has for
+    # `not a = b`, and the documented reason to write `not (a = b)`.
+    assert mp.expand("%eval(not (2 in (1,2,3)))").strip() == "0"
+    assert mp.expand("%eval(not (5 in (1,2,3)))").strip() == "1"
+    assert mp.expand("%eval(not 2 in (1,2,3))").strip() == "0"  # (not 2) in (...)
+    assert mp.expand("%eval(not 5 in (1,2,3))").strip() == "0"  # (not 5) is 0
 
 
 def test_eval_mod_operator():
