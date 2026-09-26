@@ -104,6 +104,17 @@ A few small but load-bearing fixes are worth calling out for contributors:
   See "Comparison semantics" below and
   `tests/test_comparison_semantics.py`.
 
+* **An unsupported PROC was deferred to a runtime error**
+  (`sas_compiler/codegen.py`): an unrecognized procedure compiled into a
+  generated function whose body was `raise NotImplementedError(...)`, so
+  `sasc --check` reported `OK` for a program it could never run and the
+  failure only appeared partway through execution. It is now a `CodegenError`
+  at compile time, which is what `--check` is documented to catch. This
+  matters most for near-miss names — `proc printo` for `proc printto`,
+  `proc mean` for `proc means` — which previously ran silently until the
+  step executed. The README's fail-closed section now covers PROC steps
+  alongside statements and `CALL` routines.
+
 * **Unquoted file paths and URLs in PROC options were truncated**
   (`sas_compiler/parser.py`): a file-valued option may be written unquoted
   (`OUTFILE=/tmp/out.csv`, `URL=http://host/api`), but the lexer splits those
@@ -192,7 +203,7 @@ Verify locally:
 ```
 .venv/bin/python -m sas_compiler.cli examples/basics.sas --run
 .venv/bin/python -m sas_compiler.cli no_such_file.sas --run; echo $?
-.venv/bin/python -m pytest tests/test_string_count_find.py tests/test_comparison_semantics.py tests/test_date_intervals.py tests/test_row_initialization.py tests/test_char_missing.py tests/test_numeric_overflow.py tests/test_unquoted_path_options.py -q
+.venv/bin/python -m pytest tests/test_string_count_find.py tests/test_comparison_semantics.py tests/test_date_intervals.py tests/test_row_initialization.py tests/test_char_missing.py tests/test_numeric_overflow.py tests/test_unquoted_path_options.py tests/test_unsupported_proc.py -q
 ```
 
 ## What's supported
@@ -301,15 +312,15 @@ numeric, date, `LAG`, `DIF`, `IFN`/`IFC`, `COALESCE`,
 `TRANSLATE`, `VERIFY`, `PRXMATCH`, `COMPBL`, `REVERSE`, `QUOTE`,
 `DEQUOTE`, `FINDC`, `FINDW`, etc).
 
-**Fail-closed non-PROC validation:** unknown top-level statements such as
+**Fail-closed validation:** unknown top-level statements such as
 `ATTACH` are compile-time errors, as are unknown options on DATA outputs and
-DATA-step `SET`/`MERGE`/`UPDATE`/`INFILE` statements. Unknown `CALL`
-routines are rejected during code generation (rather than becoming a silent
-`pass`); `--check` runs that validation too and reports the source line and
-statement context. The standalone `RUN`/`QUIT` terminators and the
-documented no-op `OPTIONS CMPLIB=` global remain accepted, and the
-unsupported ODS destinations/options listed below remain safely ignored as
-documented.
+DATA-step `SET`/`MERGE`/`UPDATE`/`INFILE` statements, unknown `CALL`
+routines, and **unsupported `PROC` steps** (rather than becoming a silent
+`pass` or a runtime `NotImplementedError`); `--check` runs that validation
+too and reports the source line and statement context. The standalone
+`RUN`/`QUIT` terminators and the documented no-op `OPTIONS CMPLIB=` global
+remain accepted, and the unsupported ODS destinations/options listed below
+remain safely ignored as documented.
 
 ### Focused expression-function and operator scope
 

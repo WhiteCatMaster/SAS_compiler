@@ -1897,7 +1897,16 @@ class CodeGen:
         elif name == "severity":
             self._gen_proc_severity(proc)
         else:
-            self.w(f"raise NotImplementedError({'PROC ' + name.upper() + ' is not supported by this compiler'!r})")
+            # Raise at compile time, not by emitting a runtime
+            # NotImplementedError. `--check` is documented to report problems
+            # without running anything, so an unsupported PROC must be a
+            # CodegenError here; a misspelled name like `PROC PRINTO` would
+            # otherwise compile cleanly and only fail once the program ran.
+            # A name that merely looks like a supported one (`printo` for
+            # `printto`) is exactly the case worth catching early.
+            raise CodegenError(
+                f"PROC {name.upper()} is not supported by this compiler"
+            )
         self.w("_r.ods_proc_boundary()")
         self.indent -= 1
         return fname
