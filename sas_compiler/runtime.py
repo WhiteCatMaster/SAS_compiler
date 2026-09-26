@@ -3746,13 +3746,19 @@ def _freq_is_missing(value) -> bool:
 
     ``is_missing`` predates nullable pandas dtypes and intentionally focuses
     on the scalar values used by the DATA-step runtime.  PROC FREQ can receive
-    a nullable/extension dtype from an imported dataset, so use pandas first
-    and fall back to the DATA-step rule for ordinary scalar objects.
+    a nullable/extension dtype from an imported dataset, so pandas is consulted
+    first for the NA sentinels it knows about.
+
+    The pandas answer is not sufficient on its own: ``pd.isna('')`` is False,
+    so returning it directly would make a blank character value look like a
+    real level, contradicting both SAS (a character column's missing value is
+    blank) and this runtime's own :func:`is_missing`. The two are combined so a
+    blank is missing in PROC FREQ exactly as it is everywhere else.
     """
     try:
         result = pd.isna(value)
-        if isinstance(result, (bool, np.bool_)):
-            return bool(result)
+        if isinstance(result, (bool, np.bool_)) and bool(result):
+            return True
     except (TypeError, ValueError):
         pass
     return is_missing(value)

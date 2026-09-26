@@ -104,6 +104,17 @@ A few small but load-bearing fixes are worth calling out for contributors:
   See "Comparison semantics" below and
   `tests/test_comparison_semantics.py`.
 
+* **PROC FREQ counted a blank character value as a level**
+  (`sas_compiler/runtime.py`): `_freq_is_missing` returned pandas'
+  `pd.isna(value)` directly when it produced a boolean, and `pd.isna('')`
+  is `False`. A blank therefore read as a real level, so
+  `tables g;` listed an empty level without the `MISSING` option and the
+  percentages counted a value SAS would have excluded. The two tests are now
+  combined: pandas is consulted for the NA sentinels it knows (`None`, `NaN`,
+  `pd.NA`), and a blank falls through to the runtime's own `is_missing`, which
+  already treats a blank string as missing. A literal `.` in a character
+  column remains a real level, as in SAS.
+
 * **`LENGTH`, `SUBSTR`, and `COMPBL` did not follow their SAS rules**
   (`sas_compiler/runtime.py`), all three found by differential testing
   against a directly-written oracle rather than by reading the code:
@@ -221,7 +232,7 @@ Verify locally:
 ```
 .venv/bin/python -m sas_compiler.cli examples/basics.sas --run
 .venv/bin/python -m sas_compiler.cli no_such_file.sas --run; echo $?
-.venv/bin/python -m pytest tests/test_semantic_oracles.py -q
+.venv/bin/python -m pytest tests/test_semantic_oracles.py tests/test_statistics_oracles.py -q
 ```
 
 ## What's supported
@@ -409,6 +420,12 @@ and `IN` all share one comparison core, so they share one set of SAS rules:
   `IN` renders the number as SAS text (`1.0` becomes `'1'`, so `1.0 IN ('1')`
   is true), while the ordinary comparison operators use Python's `str`
   (`1.0` becomes `'1.0'`). Prefer comparing like types.
+- **A character value's missing is blank, not a dot.** A lone `.` read into
+  a character `INPUT` field is a period — a real value — so `tables g;` on
+  `A, A, .` correctly reports three observations and lists `.` as a level. A
+  *blank* field is the missing value, and is excluded unless the `MISSING`
+  option asks for it. Numeric missing still renders as `.` under a format,
+  which is a separate rule.
 - **A missing argument to a character function is blank, not `'.'`.** This is
   a different rule from formatting: `PUT(missing, ...)` renders a dot, but
   `upcase(missing)`, `substr(missing, 1, 3)`, and `cat('v=', missing)` all
