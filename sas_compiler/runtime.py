@@ -877,7 +877,13 @@ def spow(a, b):
 
 
 def concat(a, b) -> str:
-    return ("" if is_missing(a) else sas_text(a)) + ("" if is_missing(b) else sas_text(b))
+    # SAS || concatenates strings as-is, treating numeric missing as ""
+    # but blank character strings are real blanks, not empty
+    def _part(v):
+        if v is None or (isinstance(v, float) and math.isnan(v)):
+            return ""
+        return sas_text(v)
+    return _part(a) + _part(b)
 
 
 def sas_text(v) -> str:
