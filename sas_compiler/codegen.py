@@ -849,6 +849,23 @@ class CodeGen:
         if name == "pi":
             return "_r.pi_()"
         args_code = ", ".join(self.gen_expr(a, varmap) for a in e.args)
+        if name in ("nlobs", "nobs"):
+            # NLOBS('dataset')/NOBS('dataset'): number of observations in a dataset
+            # Reconstruct dataset name from args (handles both 'work.sample' and work.sample forms)
+            if e.args:
+                # Unquoted libref.table: Var('work'), Missing(), Var('table')
+                if len(e.args) >= 3 and isinstance(e.args[0], A.Var) and isinstance(e.args[2], A.Var):
+                    ds_name = f"{e.args[0].name}.{e.args[2].name}".lower()
+                    flat_name = ds_name.replace(".", "_").replace("work_", "")
+                elif len(e.args) == 1 and isinstance(e.args[0], A.Str):
+                    ds_name = e.args[0].value.lower()
+                    flat_name = ds_name.replace(".", "_").replace("work_", "")
+                elif len(e.args) == 1 and isinstance(e.args[0], A.Var):
+                    flat_name = e.args[0].name.lower()
+                else:
+                    return "_r.MISSING"
+                return f"float(len(_DS.get({flat_name!r}, _DS.get({flat_name.replace('work_', '')!r}, pd.DataFrame()))))"
+            return "_r.MISSING"
         if name in _FUNC_MAP:
             return f"_r.{_FUNC_MAP[name]}({args_code})"
         if name in _DIRECT_FUNCS:
