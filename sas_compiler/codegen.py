@@ -736,7 +736,7 @@ class CodeGen:
             depth = int(m.group(1)) if m.group(1) else 1
             if not e.args:
                 raise CodegenError("dif() requires an argument")
-            key = e.args[0].name if isinstance(e.args[0], A.Var) else f"expr{id(e)}"
+            key = f"_dif_{id(e)}"  # each call site gets its own queue
             argcode = self.gen_expr(e.args[0], varmap)
             return f"_r.dif_(_lag, {key!r}, {argcode}, {depth})"
         if name in ("lag",) or re.match(r"^lag(\d+)$", name):
@@ -744,7 +744,7 @@ class CodeGen:
             depth = int(m.group(1)) if m else 1
             if not e.args:
                 raise CodegenError("lag() requires an argument")
-            key = e.args[0].name if isinstance(e.args[0], A.Var) else f"expr{id(e)}"
+            key = f"_lag_{id(e)}"  # each call site gets its own queue
             argcode = self.gen_expr(e.args[0], varmap)
             return f"_lag.lag({key!r}, {argcode}, {depth})"
         if name == "mdy":
