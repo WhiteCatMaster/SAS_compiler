@@ -4033,7 +4033,7 @@ class Parser:
                 while self.peek().type == TokType.IDENT and not (
                     self.peek(1).type == TokType.OP and self.peek(1).value == "="
                 ):
-                    names.append(self.advance().value.lower())
+                    names.append(self.advance().value)  # preserve case of user-specified column alias
                 if var is not None:
                     newname = names[0] if names else key
                     info["stats"].append((key, var, newname))
