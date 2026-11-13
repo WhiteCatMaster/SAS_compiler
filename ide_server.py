@@ -163,9 +163,10 @@ def _run_sas(source: str) -> dict:
 
     try:
         _rt.configure_log(log_path, echo=False)
-        generated_code = sas_compiler.compile_source(source)
-        g = {"__name__": "__main__", "__file__": "<ide>"}
+        # Also capture %put output from macro expansion phase
         with contextlib.redirect_stdout(_CaptureBuf()):
+            generated_code = sas_compiler.compile_source(source)
+            g = {"__name__": "__main__", "__file__": "<ide>"}
             exec(compile(generated_code, "<ide>", "exec"), g)  # noqa: S102
         ds_map = g.get("_DS", {})
         for key, obj in ds_map.items():

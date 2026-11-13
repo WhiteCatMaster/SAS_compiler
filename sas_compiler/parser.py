@@ -1838,6 +1838,17 @@ class Parser:
                     if dec_part:
                         decimals = int(dec_part)
                     has_control = True
+                # Detect numbered variable range: s1-s5 (name immediately
+                # followed by OP '-' and another IDENT, e.g. s1-s5)
+                if (not has_control and not width and not start
+                        and self.peek().type == TokType.OP and self.peek().value == "-"
+                        and self.peek(1).type == TokType.IDENT):
+                    self.advance()  # consume '-'
+                    last_name = self.advance().value.lower()
+                    for expanded_name in _expand_var_range(name, last_name):
+                        varlist.append((expanded_name, is_char))
+                        items.append(("var", expanded_name, is_char, None, None, None, None, None))
+                    continue
                 varlist.append((name, is_char))
                 items.append(
                     ("var", name, is_char, width, decimals, start, end, informat)
@@ -3792,7 +3803,16 @@ class Parser:
                     if self.is_kw("descending"):
                         self.advance()
                         desc = True
-                    names.append((self.advance().value.lower(), desc))
+                    first_name = self.advance().value.lower()
+                    # Detect numbered range: name1 - name2 (e.g. s1-s5)
+                    if (self.peek().type == TokType.OP and self.peek().value == "-"
+                            and self.peek(1).type == TokType.IDENT):
+                        self.advance()  # consume '-'
+                        last_name = self.advance().value.lower()
+                        for vn in _expand_var_range(first_name, last_name):
+                            names.append((vn, desc))
+                    else:
+                        names.append((first_name, desc))
                 clauses.append((ckw, names))
                 self.skip_to_semi()
             elif ckw == "output":
