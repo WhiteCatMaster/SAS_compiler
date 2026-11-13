@@ -1691,6 +1691,23 @@ class Parser:
                 raise self._put_control_error(t, detail)
             if t.type == TokType.COMMA:
                 raise self._err("PUT separator ',' must follow a PUT value", t.pos)
+            # Detect SAS name=value shorthand: `put x= y= z=;`
+            # Pattern: IDENT followed by '=' and then SEMI/EOF/another IDENT '='
+            if (t.type == TokType.IDENT
+                    and self.peek(1).type == TokType.OP and self.peek(1).value == "="
+                    and (self.peek(2).type in (TokType.SEMI, TokType.EOF)
+                         or (self.peek(2).type == TokType.IDENT
+                             and self.peek(3).type == TokType.OP and self.peek(3).value == "="))):
+                # name= shorthand: emit a string 'name=' followed by the variable
+                vname = self.advance().value  # IDENT
+                self.advance()  # '='
+                args.append(A.Str(vname + "="))
+                formats.append(None)
+                separators.append(False)
+                args.append(A.Var(vname.lower()))
+                formats.append(None)
+                separators.append(False)
+                continue
             before = self.i
             expr = self.parse_expr()
             if self.i == before:
