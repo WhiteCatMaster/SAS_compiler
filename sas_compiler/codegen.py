@@ -254,6 +254,20 @@ for _p in (1, 5, 10, 25, 50, 75, 90, 95, 99):
 _DEFAULT_MEANS_STATS = ["n", "mean", "std", "min", "max"]
 
 
+def _expand_varlist_range(start: str, end: str) -> list:
+    """Expand a SAS variable list range like n1-n5 into ['n1','n2','n3','n4','n5'].
+    Returns [start] if the pattern cannot be parsed."""
+    import re
+    m1 = re.match(r'^([A-Za-z_]\w*?)(\d+)$', start)
+    m2 = re.match(r'^([A-Za-z_]\w*?)(\d+)$', end)
+    if m1 and m2 and m1.group(1).lower() == m2.group(1).lower():
+        prefix = m1.group(1)
+        lo, hi = int(m1.group(2)), int(m2.group(2))
+        step = 1 if hi >= lo else -1
+        return [f"{prefix}{i}" for i in range(lo, hi + step, step)]
+    return [start] if start == end else [start, end]
+
+
 def _walk_stmts_flat(stmts):
     """Yield all statements at any nesting depth without recursing into
     If/Do/Select bodies (used to detect GOTO/LINK/CodeLabel anywhere)."""
@@ -1341,7 +1355,28 @@ class CodeGen:
             return
         if name in ("sortc", "sortn"):
             # CALL SORTC(var1, var2, ...) / CALL SORTN — sort array elements
-            var_names = [a.name for a in s.args if isinstance(a, A.Var)]
+            # Handle "of n1-n5" syntax: expand variable range
+            args = s.args
+            var_names: list = []
+            i = 0
+            while i < len(args):
+                a = args[i]
+                if isinstance(a, A.Var) and a.name.lower() == "of" and i + 1 < len(args):
+                    # Next arg should be a BinOp('-', start, end) or array ref
+                    nxt = args[i + 1]
+                    if isinstance(nxt, A.BinOp) and nxt.op == "-" and isinstance(nxt.left, A.Var) and isinstance(nxt.right, A.Var):
+                        # Expand n1-n5 range
+                        expanded = _expand_varlist_range(nxt.left.name, nxt.right.name)
+                        var_names.extend(expanded)
+                        i += 2
+                        continue
+                    elif isinstance(nxt, A.Var):
+                        var_names.append(nxt.name)
+                        i += 2
+                        continue
+                elif isinstance(a, A.Var):
+                    var_names.append(a.name)
+                i += 1
             if var_names:
                 is_char = name == "sortc"
                 self.w(f"_sort_vals = [{', '.join('pdv.get(' + repr(n) + ', ' + ('\"\"' if is_char else '_r.MISSING') + ')' for n in var_names)}]")
