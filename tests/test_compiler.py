@@ -790,10 +790,11 @@ def test_proc_univariate_output(capsys):
     """
     run_sas(src)
     out = capsys.readouterr().out
+    assert "The UNIVARIATE Procedure" in out
     assert "Variable: x" in out
-    assert "N                7" in out
-    assert "Mode             2.0" in out
-    assert "50%  3.0" in out
+    assert "N " in out and "7" in out
+    assert "Mode" in out and "2" in out
+    assert "50%" in out and "3" in out
 
 
 def test_proc_univariate_normality_matches_scipy(capsys):

@@ -30,6 +30,9 @@ def _sas_num_fmt(v: float, width: int = 12) -> str:
     """BEST12.-style: fit the most precise representation in `width` chars."""
     if isinstance(v, float) and v != v:  # NaN
         return "."
+    # Treat values negligibly close to 0 as 0 (avoids "-0" from floating-point noise)
+    if isinstance(v, float) and v != 0.0 and abs(v) < 1e-14:
+        return "0"
     if isinstance(v, float) and v == int(v) and abs(v) < 1e15:
         return str(int(v))
     # Try increasing decimal places until the string exceeds width
