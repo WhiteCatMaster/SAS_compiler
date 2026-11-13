@@ -1890,7 +1890,7 @@ class MacroProcessor:
         """Small, self-contained numeric-format renderer for %SYSFUNC(PUTN(...))
         (macro.py deliberately doesn't import runtime.py's fuller apply_format,
         to keep the macro processor a standalone pass). Covers the common
-        comma/dollar/percent/z/best. families taught in intro coursework."""
+        comma/dollar/percent/z/best/date families taught in intro coursework."""
         fmt = fmt.strip()
         m = re.match(r"^\$?([A-Za-z]*)(\d*)\.?(\d*)$", fmt)
         if not m or value is None:
@@ -1907,6 +1907,51 @@ class MacroProcessor:
         if name == "z":
             w = width or (dec + 2)
             return f"{value:0{w}.{dec}f}"
+        # Date/datetime formats: convert SAS date integer to a formatted string
+        if name in ("date", "worddate", "worddatx", "weekdate", "weekdatx",
+                    "mmddyy", "ddmmyy", "yymmdd", "yyddmm", "monyy",
+                    "monname", "downame", "julday", "julian", "day", "month",
+                    "year", "qtrr", "qtr"):
+            try:
+                d = datetime.date(1960, 1, 1) + datetime.timedelta(days=int(round(value)))
+                MONTHS = ["JAN","FEB","MAR","APR","MAY","JUN",
+                          "JUL","AUG","SEP","OCT","NOV","DEC"]
+                if name == "date":
+                    return f"{d.day:02d}{MONTHS[d.month-1]}{d.year}"
+                if name == "mmddyy":
+                    sep = "/" if (width or 10) >= 10 else ""
+                    return f"{d.month:02d}{sep}{d.day:02d}{sep}{d.year}"
+                if name == "ddmmyy":
+                    sep = "/" if (width or 10) >= 10 else ""
+                    return f"{d.day:02d}{sep}{d.month:02d}{sep}{d.year}"
+                if name == "yymmdd":
+                    sep = "-" if (width or 10) >= 10 else ""
+                    return f"{d.year}{sep}{d.month:02d}{sep}{d.day:02d}"
+                if name == "monyy":
+                    return f"{MONTHS[d.month-1]}{d.year}"
+                if name == "month":
+                    return str(d.month)
+                if name in ("year", "yr"):
+                    return str(d.year)
+                if name == "day":
+                    return str(d.day)
+                return f"{d.day:02d}{MONTHS[d.month-1]}{d.year}"
+            except (ValueError, OverflowError):
+                return MacroProcessor._fmt_num(value)
+        if name in ("time", "hhmm", "hour", "minute"):
+            try:
+                secs = int(round(value))
+                h, rem = divmod(secs, 3600)
+                mn, s = divmod(rem, 60)
+                if name == "hour":
+                    return str(h)
+                if name == "minute":
+                    return str(mn)
+                if name == "hhmm":
+                    return f"{h:02d}:{mn:02d}"
+                return f"{h:02d}:{mn:02d}:{s:02d}"
+            except (ValueError, OverflowError):
+                return MacroProcessor._fmt_num(value)
         if dec:
             return f"{value:.{dec}f}"
         return MacroProcessor._fmt_num(value)
