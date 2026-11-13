@@ -824,6 +824,11 @@ class CodeGen:
                 f"{name.upper()}() is not supported in DATA-step expressions: "
                 "this compiler has no persistent informat/format registry"
             )
+        if name == "symget":
+            # SYMGET(name): return value of macro variable as a string
+            if e.args:
+                return f"_r.sas_text(_MACRO_SESSION.get_var(str(_r.sas_text({self.gen_expr(e.args[0], varmap)})).strip().lower()))"
+            return "''"
         if name == "translate" and len(e.args) == 2 and isinstance(e.args[1], A.BinOp):
             keyword = e.args[1]
             if keyword.op == "=" and isinstance(keyword.left, A.Var) and keyword.left.name.lower() == "table":
