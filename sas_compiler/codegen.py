@@ -2669,6 +2669,40 @@ class CodeGen:
         return repr(float(v))
 
     def _gen_proc_format(self, proc: A.ProcStep):
+        # CNTLIN= option: build formats from a dataset
+        cntlin = proc.options.get("cntlin")
+        if cntlin:
+            cntlin_name = normalize_dsname(cntlin)
+            self.w(f"_cntlin_df = _r.get_proc_df(_DS, {cntlin_name!r})")
+            self.w("for _, _crow in _cntlin_df.iterrows():")
+            self.indent += 1
+            self.w("_cfmt = str(_crow.get('fmtname', '')).strip()")
+            self.w("if not _cfmt: continue")
+            self.w("_cstart = str(_crow.get('start', '')).strip()")
+            self.w("_cend = str(_crow.get('end', _cstart)).strip()")
+            self.w("_clabel = str(_crow.get('label', '')).strip()")
+            self.w("_ctype = str(_crow.get('type', 'C')).strip().upper()")
+            # Determine is_char from fmtname prefix or type column
+            self.w("_is_char = _cfmt.startswith('$') or _ctype == 'C'")
+            self.w("_fkey = ('$' + _cfmt.lstrip('$')) if _is_char else _cfmt.lstrip('$')")
+            self.w("if _fkey not in _r.USER_FORMATS:")
+            self.indent += 1
+            self.w("_r.USER_FORMATS[_fkey] = {'values': {}, 'other': ''} if _is_char else {'ranges': [], 'other': ''}")
+            self.indent -= 1
+            self.w("if _is_char:")
+            self.indent += 1
+            self.w("_r.USER_FORMATS[_fkey]['values'][_cstart] = _clabel")
+            self.indent -= 1
+            self.w("else:")
+            self.indent += 1
+            self.w("try:")
+            self.indent += 1
+            self.w("_lo = float(_cstart); _hi = float(_cend)")
+            self.w("_r.USER_FORMATS[_fkey]['ranges'].append((_lo, _hi, _clabel))")
+            self.indent -= 1
+            self.w("except (ValueError, TypeError): pass")
+            self.indent -= 2  # exit else block and for-loop body
+            return
         for clause in proc.clauses:
             (_, is_char, fmtname, entries, other_label) = clause
             key = ("$" if is_char else "") + fmtname
