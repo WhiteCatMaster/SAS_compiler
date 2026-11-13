@@ -2760,10 +2760,34 @@ class CodeGen:
     })
 
     def _gen_proc_sql(self, proc: A.ProcStep):
+        # Pre-pass: find tables that DML statements will mutate so we can
+        # create them as actual DuckDB tables (not read-only views).
+        dml_tables: set = set()
+        for _, stmt in proc.clauses:
+            m2 = re.match(r"(?is)^\s*insert\s+into\s+(?:work\.)?([A-Za-z_]\w*)", stmt)
+            if m2:
+                dml_tables.add(m2.group(1).lower())
+            m2 = re.match(r"(?is)^\s*update\s+(?:work\.)?([A-Za-z_]\w*)", stmt)
+            if m2:
+                dml_tables.add(m2.group(1).lower())
+            m2 = re.match(r"(?is)^\s*delete\s+from\s+(?:work\.)?([A-Za-z_]\w*)", stmt)
+            if m2:
+                dml_tables.add(m2.group(1).lower())
         self.w("_con = duckdb.connect()")
+        self.w("_dml_tables = " + repr(dml_tables))
+        # Register all DataFrames under a private name, then expose them either
+        # as a table (DML target) or a view (read-only).
         self.w("for _n, _d in list(_DS.items()):")
         self.indent += 1
-        self.w("_con.register(_n, _d)")
+        self.w("_con.register('_pgdf_' + _n, _d)")
+        self.w("if _n in _dml_tables:")
+        self.indent += 1
+        self.w("_con.execute(f'CREATE TABLE \"{_n}\" AS SELECT * FROM \"_pgdf_{_n}\"')")
+        self.indent -= 1
+        self.w("else:")
+        self.indent += 1
+        self.w("_con.execute(f'CREATE OR REPLACE VIEW \"{_n}\" AS SELECT * FROM \"_pgdf_{_n}\"')")
+        self.indent -= 1
         self.indent -= 1
         # Build a SQL clause quoting helper: wraps bare identifiers that are
         # DuckDB reserved words.  This runs at code-gen time only on literal
@@ -2820,10 +2844,19 @@ class CodeGen:
             self.w(f"_res = _con.execute({clean_stmt!r})")
             if m:
                 tbl = normalize_dsname(m.group(1))
-                self.w(f"_DS[{tbl!r}] = _con.execute('select * from {tbl}').df()")
+                self.w(f"_DS[{tbl!r}] = _con.execute('select * from \"{tbl}\"').df()")
                 self.last_ds_name = tbl
             elif re.match(r"(?is)^\s*select", stmt):
                 self.w("print(_res.df().to_string(index=False, na_rep='.', float_format=_r._sas_num_fmt))")
+        # Write back any tables mutated by DML
+        self.w("for _dml_tbl in _dml_tables:")
+        self.indent += 1
+        self.w("try:")
+        self.indent += 1
+        self.w("_DS[_dml_tbl] = _con.execute(f'SELECT * FROM \"{_dml_tbl}\"').df()")
+        self.indent -= 1
+        self.w("except Exception: pass")
+        self.indent -= 1
 
     def _gen_proc_contents(self, proc: A.ProcStep):
         dsname = self._resolve_ds(proc)
