@@ -676,6 +676,9 @@ def truthy(v) -> bool:
 
 
 def sas_str(v) -> str:
+    if isinstance(v, str):
+        # Blank character variable: print as blank (not '.') matching SAS PUT behavior
+        return v if v.strip() else ' '
     if is_missing(v):
         return "."
     if isinstance(v, float):

@@ -1407,7 +1407,9 @@ class CodeGen:
         if name == "missing":
             for a in s.args:
                 if isinstance(a, A.Var):
-                    self.w(f"pdv[{a.name!r}] = _r.MISSING")
+                    # Char vars get '' (blank), numeric vars get MISSING
+                    vname = a.name
+                    self.w(f"pdv[{vname!r}] = ('' if isinstance(pdv.get({vname!r}, _r.MISSING), str) else _r.MISSING)")
             return
         if name in ("ranuni", "rannor", "normal", "ranexp"):
             # CALL RANUNI(seed, x) / CALL RANNOR(seed, x) —
