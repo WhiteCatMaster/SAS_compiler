@@ -1008,7 +1008,7 @@ class MacroProcessor:
 
     def _capture_branch(self, sc: Scanner) -> str:
         """Capture raw text of one %then/%else action: either a %do..%end
-        block, or a simple statement up to the next top-level ';'."""
+        block, a nested %if statement, or a simple statement up to ';'."""
         if self._peek_kw(sc, "do"):
             sc.pos += 3  # '%do'
             j = sc.text.find(";", sc.pos)
@@ -1019,8 +1019,30 @@ class MacroProcessor:
             if j != -1:
                 sc.pos = j + 1
             return body
+        if self._peek_kw(sc, "if"):
+            # Nested %if: capture the full if-then-else chain
+            return self._capture_if_block(sc)
         raw, _ = self._find_top_level(sc, [";"])
         return raw + ";"
+
+    def _capture_if_block(self, sc: Scanner) -> str:
+        """Capture a full %if...%then...%else... block as raw text,
+        advancing sc.pos past it. Returns the raw text."""
+        start = sc.pos  # points at 'if' (after '%')
+        # Capture condition (up to %then)
+        cond, _ = self._find_top_level(sc, ["%then"])
+        self._skip_ws(sc)
+        # Capture then branch (possibly %do...%end)
+        then_text = self._capture_branch(sc)
+        self._skip_ws(sc)
+        # Capture optional %else
+        if self._peek_kw(sc, "else"):
+            sc.pos += 5  # '%else'
+            self._skip_ws(sc)
+            else_text = self._capture_branch(sc)
+            # Reconstruct the full if block as text
+            return f"%if {cond} %then {then_text} %else {else_text}"
+        return f"%if {cond} %then {then_text}"
 
     # ---------------- %do / %end ----------------
     def _do_do(self, sc: Scanner):
