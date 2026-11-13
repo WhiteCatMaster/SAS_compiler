@@ -3052,6 +3052,16 @@ class CodeGen:
         self.indent += 1
         if by_only_cols:
             self.w(f"_pf = _pf.drop(columns=[c for c in {by_only_cols!r} if c in _pf.columns])")
+        # Compute SUM totals from original numeric values BEFORE applying formats
+        # (applying a dollar/comma format converts columns to object dtype, making
+        # pd.to_numeric coerce fail and return NaN, so sum → 0).
+        if sum_vars:
+            self.w(f"_pre_sum = {{}}")
+            for _c in sum_vars:
+                self.w(f"if {_c!r} in _pf.columns:")
+                self.indent += 1
+                self.w(f"_pre_sum[{_c!r}] = pd.to_numeric(_pf[{_c!r}], errors='coerce').sum()")
+                self.indent -= 1
         self.w("for _c, _fmt in _fmts.items():")
         self.indent += 1
         self.w("if _c in _pf.columns:")
@@ -3079,11 +3089,12 @@ class CodeGen:
             # Build the Total row: numeric for sum vars, empty for string cols,
             # NaN for other numeric cols.  Using NaN (not '') for numeric avoids
             # upcasting those columns to object dtype (which breaks float_format).
+            # Use _pre_sum (computed before formatting) to get the real numeric sums.
             self.w("_tot_dict = {c: ('' if _pf[c].dtype == object or str(_pf[c].dtype) in ('string','str') else float('nan')) for c in _pf.columns}")
             for _c in sum_vars:
-                self.w(f"if {_c!r} in _pf.columns:")
+                self.w(f"if {_c!r} in _pre_sum:")
                 self.indent += 1
-                self.w(f"_tot_dict[{_c!r}] = pd.to_numeric(_pf[{_c!r}], errors='coerce').sum()")
+                self.w(f"_tot_dict[{_c!r}] = _r.apply_format(_pre_sum[{_c!r}], _fmts.get({_c!r}, '')) if {_c!r} in _fmts else _pre_sum[{_c!r}]")
                 self.indent -= 1
             self.w("_pf.loc['Total'] = _tot_dict")
             if proc.options.get("noobs"):
