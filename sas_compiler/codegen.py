@@ -1868,13 +1868,21 @@ class CodeGen:
         # as retained, not reset each row.  They appear in the AST as CallStmt
         # with name "__sum__" and the target variable as args[0].
         sum_retain_vars: set = set()
+        # DO OVER array names are implicit index pointers, not data variables.
+        do_over_array_names: set = set()
         for s in walk_stmts(ds.statements):
             if isinstance(s, A.Assign) and isinstance(s.target, A.Var):
                 assigned_vars.add(s.target.name)
             if isinstance(s, A.CallStmt) and s.name == "__sum__":
                 if s.args and isinstance(s.args[0], A.Var):
                     sum_retain_vars.add(s.args[0].name)
+            if isinstance(s, A.DoBlock) and s.kind == "over" and s.over_array:
+                do_over_array_names.add(s.over_array)
         retained_names |= sum_retain_vars
+        # Exclude DO OVER array names from assigned_vars so they don't become
+        # phantom PDV variables (they are implicit loop pointers, not columns).
+        assigned_vars -= do_over_array_names
+        self.hidden_vars |= do_over_array_names
         reset_names = (
             char_vars | declared_numeric | assigned_vars
         ) - retained_names - carried_array_elts
