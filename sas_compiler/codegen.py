@@ -2057,11 +2057,18 @@ class CodeGen:
             f"drop={drop!r} or None, rename={rename!r} or None, where={wherecode})"
         )
         firstobs = opts.get("firstobs")
-        if isinstance(firstobs, (int, float)) or (isinstance(firstobs, str) and firstobs.isdigit()):
-            expr = f"({expr}).iloc[{int(firstobs) - 1}:].reset_index(drop=True)"
         obs = opts.get("obs")
-        if isinstance(obs, (int, float)) or (isinstance(obs, str) and str(obs).isdigit()):
-            expr = f"({expr}).head({int(obs)})"
+        fo = int(firstobs) if isinstance(firstobs, (int, float)) or (isinstance(firstobs, str) and str(firstobs).isdigit()) else 1
+        ob = int(obs) if isinstance(obs, (int, float)) or (isinstance(obs, str) and str(obs).isdigit()) else None
+        # OBS= is an absolute row number in the original dataset (1-based), not a count.
+        # FIRSTOBS= starts reading at this 1-based row number.
+        if fo > 1 or ob is not None:
+            lo = fo - 1  # 0-based start
+            hi = ob  # None means no upper bound; ob is 1-based end (inclusive)
+            if hi is not None:
+                expr = f"({expr}).iloc[{lo}:{hi}].reset_index(drop=True)"
+            else:
+                expr = f"({expr}).iloc[{lo}:].reset_index(drop=True)"
         return expr
 
     @staticmethod
@@ -2662,16 +2669,21 @@ class CodeGen:
         if where_cond is not None:
             self.w(f"_df = _r.apply_ds_opts(_df, where=(lambda row: _r.truthy({self.gen_expr(where_cond, varmap='row')})))")
         firstobs = proc.options.get("firstobs")
-        if isinstance(firstobs, (int, float)) or (isinstance(firstobs, str) and firstobs.isdigit()):
-            self.w(f"_df = _df.iloc[{int(firstobs) - 1}:]")
         obs = proc.options.get("obs")
-        if isinstance(obs, (int, float)) or (isinstance(obs, str) and str(obs).isdigit()):
-            if obs_by_index:
-                # OBS= caps at the observation number (index label), preserving
-                # original Obs numbers shown in PROC PRINT output.
-                self.w(f"_df = _df[_df.index <= {int(obs)}]")
-            else:
-                self.w(f"_df = _df.head({int(obs)})")
+        fo = int(firstobs) if isinstance(firstobs, (int, float)) or (isinstance(firstobs, str) and str(firstobs).isdigit()) else None
+        ob = int(obs) if isinstance(obs, (int, float)) or (isinstance(obs, str) and str(obs).isdigit()) else None
+        if obs_by_index:
+            # OBS= caps at the observation number (index label, 1-based original row numbers).
+            if fo is not None:
+                self.w(f"_df = _df[_df.index >= {fo}]")
+            if ob is not None:
+                self.w(f"_df = _df[_df.index <= {ob}]")
+        else:
+            # PROC-level FIRSTOBS/OBS: skip to firstobs row then read up to OBS rows.
+            if fo is not None:
+                self.w(f"_df = _df.iloc[{fo - 1}:]")
+            if ob is not None:
+                self.w(f"_df = _df.head({ob})")
 
     @staticmethod
     def _num_lit(v: float) -> str:
