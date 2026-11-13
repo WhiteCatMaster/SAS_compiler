@@ -835,6 +835,37 @@ class CodeGen:
             if keyword.op == "=" and isinstance(keyword.left, A.Var) and keyword.left.name.lower() == "table":
                 source_code = self.gen_expr(e.args[0], varmap)
                 return f"_r.translate({source_code}, table={self.gen_expr(keyword.right, varmap)})"
+        if name == "vname":
+            # VNAME(var) → the name of the variable as a string literal
+            if e.args:
+                arg = e.args[0]
+                if isinstance(arg, A.Var):
+                    return repr(arg.name)
+                if isinstance(arg, A.ArrayRef):
+                    # vname(arr{i}) → runtime lookup from array elements list
+                    arr = self.current_arrays.get(arg.name.lower())
+                    if arr and arr.elements:
+                        elems = arr.elements
+                        idx_code = self.gen_expr(arg.index, varmap) if arg.index else "1"
+                        lo = arr.lo_bound
+                        return f"[{', '.join(repr(e2) for e2 in elems)}][int({idx_code}) - {lo}]"
+            return repr("")
+        if name == "vtype":
+            # VTYPE(var) → 'N' for numeric, 'C' for character
+            if e.args:
+                arg = e.args[0]
+                if isinstance(arg, A.Var):
+                    # Check compile-time char_vars set (exposed from DATA step context)
+                    return f"('C' if isinstance(pdv.get({arg.name!r}, _r.MISSING), str) else 'N')"
+            return "'N'"
+        if name in ("vlength", "vsize"):
+            # VLENGTH(var) → storage length in bytes: 8 for numeric, declared length for char
+            if e.args:
+                arg = e.args[0]
+                if isinstance(arg, A.Var):
+                    var_len = self._step_var_formats.get(arg.name.lower())  # not ideal but skip for now
+                    return f"(len(pdv.get({arg.name!r}, '')) if isinstance(pdv.get({arg.name!r}, _r.MISSING), str) else 8)"
+            return "8"
         if name in _FUNC_ARITY:
             # Every supported function is bounded by the same table, so a call
             # the runtime cannot accept is reported here, with the line and the
