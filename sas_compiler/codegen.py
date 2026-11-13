@@ -1871,7 +1871,9 @@ class CodeGen:
             else:
                 self.w("_iter = _r.iter_concat(_s_dfs)")
         elif datalines_stmt is not None and input_stmt is not None:
-            rows = self._parse_datalines_rows(datalines_stmt, input_stmt, informats)
+            dlm = infile_stmt.dlm if infile_stmt else None
+            dsd = infile_stmt.dsd if infile_stmt else False
+            rows = self._parse_datalines_rows(datalines_stmt, input_stmt, informats, dlm=dlm, dsd=dsd)
             rows_src = "[" + ", ".join(self._dict_literal(r) for r in rows) + "]"
             self.w(f"_iter = [(row, {{}}) for row in {rows_src}]")
         elif infile_stmt is not None and input_stmt is not None:
@@ -2207,7 +2209,9 @@ class CodeGen:
 
     @staticmethod
     def _parse_datalines_rows(datalines: A.DatalinesStmt, inp: A.InputStmt,
-                               extra_informats: dict | None = None) -> list:
+                               extra_informats: dict | None = None,
+                               dlm: str | None = None,
+                               dsd: bool = False) -> list:
         import sas_compiler.runtime as _rt
         rows = []
         # Build informat map and detect special modes from inp.items
@@ -2274,10 +2278,17 @@ class CodeGen:
                 rows.append(row)
         else:
             for line in datalines.lines:
-                fields = line.split()
+                if dlm:
+                    import csv as _csv_m
+                    if dsd:
+                        fields = next(_csv_m.reader([line], delimiter=dlm, quotechar='"', skipinitialspace=True))
+                    else:
+                        fields = line.split(dlm)
+                else:
+                    fields = line.split()
                 row = {}
                 for i, (name, is_char) in enumerate(inp.vars):
-                    raw = fields[i] if i < len(fields) else ""
+                    raw = fields[i].strip() if i < len(fields) else ""
                     row[name] = _parse_field(raw, name, is_char)
                 rows.append(row)
         return rows
