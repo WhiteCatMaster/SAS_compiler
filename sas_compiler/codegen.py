@@ -682,11 +682,11 @@ class CodeGen:
         left = self.gen_expr(e.left, varmap)
         right = self.gen_expr(e.right, varmap)
         if e.op in ("+", "-", "*"):
-            return f"({left} {e.op} {right})"
+            return f"(_r.to_num({left}) {e.op} _r.to_num({right}))"
         if e.op == "/":
-            return f"_r.sdiv({left}, {right})"
+            return f"_r.sdiv(_r.to_num({left}), _r.to_num({right}))"
         if e.op == "**":
-            return f"_r.spow({left}, {right})"
+            return f"_r.spow(_r.to_num({left}), _r.to_num({right}))"
         if e.op == "||":
             return f"_r.concat({left}, {right})"
         if e.op == "and":
@@ -2918,21 +2918,24 @@ class CodeGen:
             # Translate SAS type names to DuckDB types in ALTER TABLE ADD
             clean_stmt = re.sub(r"(?i)\bnum\b", "DOUBLE", clean_stmt)
             clean_stmt = re.sub(r"(?i)\bchar\b(?!\s*\()", "VARCHAR", clean_stmt)
-            # Detect SELECT ... INTO :var or SELECT ... INTO :v1 - :vN
+            # Detect SELECT ... INTO :var[, :var2, ...] or :v1 - :vN
             m_into = re.match(
-                r"(?is)^(\s*select\s+.+?)\s+into\s+:([A-Za-z_]\w*)\s*(?:-\s*:([A-Za-z_]\w*))?\s+(from\s+.*)$",
+                r"(?is)^(\s*select\s+.+?)\s+into\s+(:.+?)\s+(from\s+.*)$",
                 clean_stmt,
             )
             if m_into:
                 select_part = m_into.group(1)
-                var1 = m_into.group(2).lower()
-                var2 = m_into.group(3)
-                from_part = m_into.group(4)
+                into_clause = m_into.group(2)
+                from_part = m_into.group(3)
                 clean_stmt = f"{select_part} {from_part}"
-                if var2:
-                    var2 = var2.lower()
-                    # Range: n1 - n5 → one macro var per row
-                    # derive start/end numbers from names
+                # Range form: :v1 - :v5
+                m_range = re.match(r"(?i):([A-Za-z_]\w*)\s*-\s*:([A-Za-z_]\w*)\s*$", into_clause)
+                # Comma list: :v1, :v2, :v3
+                var_list = [v.strip().lstrip(':').lower()
+                            for v in re.findall(r":([A-Za-z_]\w*)", into_clause)]
+                if m_range:
+                    var1 = m_range.group(1).lower()
+                    var2 = m_range.group(2).lower()
                     num1 = re.search(r"\d+$", var1)
                     num2 = re.search(r"\d+$", var2)
                     if num1 and num2:
@@ -2946,10 +2949,20 @@ class CodeGen:
                         self.w("_res = None")
                     else:
                         self.w(f"_into_res = _con.execute({clean_stmt!r}).fetchone()")
-                        self.w(f"if _into_res: _MACRO_SESSION.set_var({var1!r}, _r.sas_str(_into_res[0]).strip())")
+                        self.w(f"if _into_res: _MACRO_SESSION.set_var({var_list[0]!r}, _r.sas_str(_into_res[0]).strip())")
                         self.w("_res = None")
+                elif len(var_list) > 1:
+                    # Comma-separated: each var gets one column from the single row
+                    self.w(f"_into_res = _con.execute({clean_stmt!r}).fetchone()")
+                    self.w("if _into_res:")
+                    self.indent += 1
+                    for _ci, _vname in enumerate(var_list):
+                        self.w(f"_MACRO_SESSION.set_var({_vname!r}, _r.sas_str(_into_res[{_ci}] if len(_into_res) > {_ci} else _r.MISSING).strip())")
+                    self.indent -= 1
+                    self.w("_res = None")
                 else:
                     # Single value
+                    var1 = var_list[0] if var_list else "tmp"
                     self.w(f"_into_res = _con.execute({clean_stmt!r}).fetchone()")
                     self.w(f"if _into_res: _MACRO_SESSION.set_var({var1!r}, _r.sas_str(_into_res[0]).strip())")
                     self.w("_res = None")

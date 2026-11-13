@@ -664,6 +664,17 @@ def is_missing(v) -> bool:
     return False
 
 
+def to_num(v):
+    """Implicit char-to-numeric conversion used by SAS arithmetic operators.
+    A character value that looks like a number becomes that number; otherwise MISSING."""
+    if isinstance(v, str):
+        try:
+            return float(v.strip())
+        except (ValueError, AttributeError):
+            return MISSING
+    return v
+
+
 def truthy(v) -> bool:
     if is_missing(v):
         return False
