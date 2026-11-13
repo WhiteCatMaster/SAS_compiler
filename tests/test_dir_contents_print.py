@@ -160,7 +160,8 @@ def test_proc_where_and_obs_generalize(tmp_path, capsys):
         "proc print data=s;\nrun;\n",
         capsys,
     )
-    assert "3.0" in out and "4.0" in out and "1.0" not in out
+    # v=3 and v=4 are present; v=1 and v=2 (filtered g='a' rows) are absent
+    assert "3" in out and "4" in out and "a" not in out
 
 
 def test_proc_sql_queries_dir_lib(tmp_path, capsys):
@@ -174,4 +175,4 @@ def test_proc_sql_queries_dir_lib(tmp_path, capsys):
         "quit;\n",
         capsys,
     )
-    assert "1.5" in out and "3.0" in out
+    assert "1.5" in out and "3" in out

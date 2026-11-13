@@ -36,8 +36,8 @@ def test_ods_html_file_is_created_with_proc_output(tmp_path):
     content = out_path.read_text()
     assert "<html>" in content
     assert "<pre" in content
-    assert "1.0" in content
-    assert "2.0" in content
+    assert "1" in content
+    assert "2" in content
 
 
 def test_stdout_is_captured_while_open_and_restored_after_close(capsys):

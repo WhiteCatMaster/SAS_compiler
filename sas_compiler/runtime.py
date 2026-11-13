@@ -13,6 +13,7 @@ import csv
 import html as _html
 import itertools
 import math
+import random as _random
 import re
 import sys
 from collections import defaultdict
@@ -23,6 +24,44 @@ import numpy as np
 import pandas as pd
 
 MISSING = float("nan")
+
+
+def _sas_num_fmt(v: float) -> str:
+    """BEST12.-style: integer-valued floats show no decimal point."""
+    if isinstance(v, float) and v == v and abs(v) < 1e15 and v == int(v):
+        return str(int(v))
+    return f"{v:g}"
+
+
+# Patch pd.DataFrame.to_string globally so all proc output uses SAS defaults:
+# missing values as '.' and integer floats without a decimal point.
+_pd_df_to_string = pd.DataFrame.to_string
+
+
+def _sas_to_string(self, *args, **kwargs):
+    kwargs.setdefault("na_rep", ".")
+    if "float_format" not in kwargs:
+        kwargs["float_format"] = _sas_num_fmt
+    # Left-align string columns (pandas 3.x changed default to right-align).
+    # Build a per-column formatter that pads string values with trailing spaces.
+    if "formatters" not in kwargs:
+        na_str = kwargs["na_rep"]
+        fmts: dict = {}
+        for col in self.columns:
+            _dtype = self[col].dtype
+            if _dtype == object or str(_dtype) in ("string", "str") or hasattr(_dtype, "na_value") and str(_dtype).startswith("string"):
+                vals = self[col].dropna().astype(str)
+                max_data = int(vals.str.len().max()) if len(vals) > 0 else 0
+                col_width = max(len(str(col)), max_data)
+                fmts[col] = lambda v, w=col_width, na=na_str: (
+                    na if (v is None or (isinstance(v, float) and v != v)) else str(v)
+                ).ljust(w)
+        if fmts:
+            kwargs["formatters"] = fmts
+    return _pd_df_to_string(self, *args, **kwargs)
+
+
+pd.DataFrame.to_string = _sas_to_string
 SAS_EPOCH = date(1960, 1, 1)
 
 # Default word delimiters for the functions that split a string into words
@@ -519,6 +558,30 @@ class _DataStop(Exception):
     pass
 
 
+class _GotoLabel(Exception):
+    """Raised by GOTO label; caught by the DATA step main loop."""
+    def __init__(self, label: str):
+        self.label = label
+
+
+class _LinkReturn(Exception):
+    """Raised by RETURN inside a LINK subroutine; caught by _link_call."""
+    pass
+
+
+def _link_call(label_sections: dict, label: str, pdv: dict):
+    """Execute a LINK subroutine identified by *label*.
+    label_sections maps label name → callable(pdv).  RETURN inside the
+    section raises _RowReturn or _LinkReturn, both treated as subroutine RETURN."""
+    fn = label_sections.get(label)
+    if fn is None:
+        return  # label not found — silently skip
+    try:
+        fn(pdv)
+    except (_LinkReturn, _RowReturn):
+        pass
+
+
 # ---------------- missing-value helpers ----------------
 def is_missing(v) -> bool:
     if v is None:
@@ -780,6 +843,35 @@ def substr(s, start, length=None):
     if length is None:
         return s[start - 1:]
     return s[start - 1:start - 1 + int(length)]
+
+
+def substrn(s, start, length=None):
+    """SUBSTRN — like SUBSTR but returns empty string for out-of-bounds positions."""
+    s = _char_arg(s)
+    start = int(start)
+    if start < 1 or start > len(s):
+        return ""
+    if length is None:
+        return s[start - 1:]
+    return s[start - 1:start - 1 + int(length)]
+
+
+def substr_assign_(base, pos, rhs, length=None):
+    """SUBSTR(var, pos [, len]) = rhs — in-place substring replacement.
+    Returns the modified string; caller stores it back into the PDV."""
+    s = _char_arg(base)
+    r = _char_arg(rhs)
+    p = int(pos) - 1
+    if p < 0:
+        return s
+    if length is None:
+        # Replace from pos to pos + len(rhs); preserve chars beyond
+        end = p + len(r)
+        return s[:p] + r + s[end:]
+    ln = int(length)
+    # Pad/truncate rhs to exactly `length` chars
+    r = (r + " " * ln)[:ln]
+    return s[:p] + r + s[p + ln:]
 
 
 def upcase(s):
@@ -1245,6 +1337,95 @@ def prxmatch(pattern, source):
     except re.error:
         return 0.0
     return float(hit.start() + 1) if hit else 0.0
+
+
+def _prx_compile(pattern):
+    """Compile a /re/flags pattern or accept an already-compiled re object."""
+    if hasattr(pattern, "search"):
+        return pattern
+    pat = sas_text(pattern)
+    flags = 0
+    m = re.match(r"^/(.*)/([a-zA-Z]*)$", pat, re.S)
+    if m:
+        pat, flagstr = m.group(1), m.group(2).lower()
+        if "i" in flagstr:
+            flags |= re.IGNORECASE
+    try:
+        return re.compile(pat, flags)
+    except re.error:
+        return re.compile(r"(?!x)x")  # never-matching pattern
+
+
+def prxchange_(pattern, times, source):
+    """PRXCHANGE('/re/flags/replacement/', times, source).
+    times=-1 means replace all; times=0 means no replacement."""
+    pat_str = sas_text(pattern)
+    # Pattern format: /re/flags/replacement/
+    m = re.match(r"^s/(.*?)(?<!\\)/([a-zA-Z]*)/(.*)/$", pat_str, re.S)
+    if not m:
+        # Also support /pattern/replacement/ style (no leading 's')
+        m = re.match(r"^/(.*?)(?<!\\)/([a-zA-Z]*)/(.*)/$", pat_str, re.S)
+    if not m:
+        return sas_text(source)
+    regex_str, flagstr, repl = m.group(1), m.group(2).lower(), m.group(3)
+    flags = re.IGNORECASE if "i" in flagstr else 0
+    try:
+        rx = re.compile(regex_str, flags)
+    except re.error:
+        return sas_text(source)
+    n = int(times) if not is_missing(times) else -1
+    if n == 0:
+        return sas_text(source)
+    count = 0 if n < 0 else n
+    return rx.sub(repl, sas_text(source), count=count)
+
+
+def prxsubstr_(pattern, source):
+    """PRXSUBSTR(re, source) → (position, length) tuple; use in CALL form.
+    As a function returns the 1-based start position (0 if no match)."""
+    rx = _prx_compile(pattern)
+    hit = rx.search(sas_text(source))
+    if not hit:
+        return 0.0
+    return float(hit.start() + 1)
+
+
+def prxposn_(re_id, group, source):
+    """PRXPOSN(re_id, capture-group-number, source) → 1-based position of
+    capture group, or 0 when no match / group not found.
+    re_id here is taken as the pattern directly (this compiler treats
+    PRX IDs as the pattern text)."""
+    rx = _prx_compile(re_id)
+    hit = rx.search(sas_text(source))
+    if not hit:
+        return 0.0
+    try:
+        g = hit.group(int(group))
+        if g is None:
+            return 0.0
+        return float(hit.start(int(group)) + 1)
+    except (IndexError, ValueError):
+        return 0.0
+
+
+def getoption_(optname, *args):
+    """GETOPTION(optname) — stub returning '' for unknown options."""
+    # Return approximate equivalents for a handful of commonly queried options
+    known = {
+        "missing": ".", "nummissing": ".", "missover": "0",
+        "source": "0", "mprint": "0", "symbolgen": "0",
+    }
+    return known.get(sas_text(optname).lower(), "")
+
+
+def varfmt_(dsid, varnum):
+    """VARFMT(dsid, varnum) — stub; returns ''."""
+    return ""
+
+
+def varname_(dsid, varnum):
+    """VARNAME(dsid, varnum) — stub; returns ''."""
+    return ""
 
 
 def indexc(s, *chars):
@@ -1794,10 +1975,143 @@ def mod_(a, b):
     return math.fmod(float(a), b)
 
 
+def imod_(a, b):
+    """IMOD — integer modulo; equivalent to MOD but coerces to integers."""
+    if is_missing(a) or is_missing(b):
+        return MISSING
+    b = int(float(b))
+    if b == 0:
+        return MISSING
+    return float(int(float(a)) % b)
+
+
 def abs_(x):
     if is_missing(x):
         return MISSING
     return abs(float(x))
+
+
+def band_(a, b):
+    if is_missing(a) or is_missing(b):
+        return MISSING
+    return float(int(float(a)) & int(float(b)))
+
+def bor_(a, b):
+    if is_missing(a) or is_missing(b):
+        return MISSING
+    return float(int(float(a)) | int(float(b)))
+
+def bxor_(a, b):
+    if is_missing(a) or is_missing(b):
+        return MISSING
+    return float(int(float(a)) ^ int(float(b)))
+
+def bnot_(a):
+    if is_missing(a):
+        return MISSING
+    return float(~int(float(a)))
+
+def blshift_(a, n):
+    if is_missing(a) or is_missing(n):
+        return MISSING
+    return float(int(float(a)) << int(float(n)))
+
+def brshift_(a, n):
+    if is_missing(a) or is_missing(n):
+        return MISSING
+    return float(int(float(a)) >> int(float(n)))
+
+
+def largest_(k, *args):
+    vals = sorted([float(a) for a in args if not is_missing(a)], reverse=True)
+    n = int(float(k))
+    return vals[n - 1] if 1 <= n <= len(vals) else MISSING
+
+def smallest_(k, *args):
+    vals = sorted([float(a) for a in args if not is_missing(a)])
+    n = int(float(k))
+    return vals[n - 1] if 1 <= n <= len(vals) else MISSING
+
+
+def logistic_(x):
+    if is_missing(x):
+        return MISSING
+    return 1.0 / (1.0 + math.exp(-float(x)))
+
+def probit_(p):
+    """Inverse normal CDF (SAS PROBIT)."""
+    from scipy import stats as _stats
+    if is_missing(p):
+        return MISSING
+    p = float(p)
+    if p <= 0.0 or p >= 1.0:
+        return MISSING
+    return _stats.norm.ppf(p)
+
+def cdf_(dist, x, *params):
+    """SAS CDF function: cumulative distribution function."""
+    from scipy import stats as _stats
+    if is_missing(x):
+        return MISSING
+    d = sas_text(dist).lower().strip()
+    x = float(x)
+    if d in ("normal", "gaussian"):
+        mu = float(params[0]) if params else 0.0
+        sigma = float(params[1]) if len(params) > 1 else 1.0
+        return _stats.norm.cdf(x, mu, sigma)
+    if d in ("t",):
+        df = float(params[0]) if params else 1.0
+        return _stats.t.cdf(x, df)
+    if d in ("f",):
+        df1 = float(params[0]) if params else 1.0
+        df2 = float(params[1]) if len(params) > 1 else 1.0
+        return _stats.f.cdf(x, df1, df2)
+    if d in ("chisquared", "chisq"):
+        df = float(params[0]) if params else 1.0
+        return _stats.chi2.cdf(x, df)
+    if d in ("beta",):
+        a = float(params[0]) if params else 1.0
+        b = float(params[1]) if len(params) > 1 else 1.0
+        return _stats.beta.cdf(x, a, b)
+    if d in ("gamma",):
+        shape = float(params[0]) if params else 1.0
+        scale = float(params[1]) if len(params) > 1 else 1.0
+        return _stats.gamma.cdf(x, shape, scale=scale)
+    if d in ("poisson",):
+        lam = float(params[0]) if params else 1.0
+        return _stats.poisson.cdf(int(x), lam)
+    if d in ("binomial",):
+        n = int(float(params[0])) if params else 1
+        p = float(params[1]) if len(params) > 1 else 0.5
+        return _stats.binom.cdf(int(x), n, p)
+    return MISSING
+
+def quantile_(dist, p, *params):
+    """SAS QUANTILE function: inverse CDF."""
+    from scipy import stats as _stats
+    if is_missing(p):
+        return MISSING
+    d = sas_text(dist).lower().strip()
+    p = float(p)
+    if d in ("normal", "gaussian"):
+        mu = float(params[0]) if params else 0.0
+        sigma = float(params[1]) if len(params) > 1 else 1.0
+        return _stats.norm.ppf(p, mu, sigma)
+    if d in ("t",):
+        df = float(params[0]) if params else 1.0
+        return _stats.t.ppf(p, df)
+    if d in ("f",):
+        df1 = float(params[0]) if params else 1.0
+        df2 = float(params[1]) if len(params) > 1 else 1.0
+        return _stats.f.ppf(p, df1, df2)
+    if d in ("chisquared", "chisq"):
+        df = float(params[0]) if params else 1.0
+        return _stats.chi2.ppf(p, df)
+    if d in ("beta",):
+        a = float(params[0]) if params else 1.0
+        b = float(params[1]) if len(params) > 1 else 1.0
+        return _stats.beta.ppf(p, a, b)
+    return MISSING
 
 
 def sqrt_(x):
@@ -1833,6 +2147,733 @@ def sign_(x):
         return MISSING
     v = float(x)
     return float((v > 0) - (v < 0))
+
+
+# --- Trigonometric and additional math functions ---
+
+def sin_(x):
+    return MISSING if is_missing(x) else math.sin(float(x))
+
+def cos_(x):
+    return MISSING if is_missing(x) else math.cos(float(x))
+
+def tan_(x):
+    return MISSING if is_missing(x) else math.tan(float(x))
+
+def asin_(x):
+    if is_missing(x): return MISSING
+    v = float(x)
+    return math.asin(v) if -1.0 <= v <= 1.0 else MISSING
+
+def acos_(x):
+    if is_missing(x): return MISSING
+    v = float(x)
+    return math.acos(v) if -1.0 <= v <= 1.0 else MISSING
+
+def atan_(x):
+    return MISSING if is_missing(x) else math.atan(float(x))
+
+def atan2_(y, x):
+    return MISSING if is_missing(y) or is_missing(x) else math.atan2(float(y), float(x))
+
+def log2_(x):
+    if is_missing(x): return MISSING
+    v = float(x)
+    return math.log2(v) if v > 0 else MISSING
+
+def pi_():
+    return math.pi
+
+def constant_(name, *args):
+    n = str(name).upper().strip()
+    if n in ("PI", "MATH_PI"):
+        return math.pi
+    if n in ("E", "MATH_E", "EULER"):
+        return math.e
+    if n == "EXACTINT":
+        return float(2 ** 53)
+    if n == "MACEPS":
+        return float(2 ** -52)
+    if n == "BIG":
+        return 1.7976931348623157e+308
+    if n == "SMALL":
+        return 2.2250738585072014e-308
+    return MISSING
+
+def log1px_(x):
+    if is_missing(x): return MISSING
+    v = float(x)
+    return math.log1p(v) if v > -1.0 else MISSING
+
+def sinh_(x):
+    return MISSING if is_missing(x) else math.sinh(float(x))
+
+def cosh_(x):
+    return MISSING if is_missing(x) else math.cosh(float(x))
+
+def tanh_(x):
+    return MISSING if is_missing(x) else math.tanh(float(x))
+
+
+# --- Random number functions ---
+# The seed argument is accepted for SAS signature compatibility but not used
+# to seed Python's RNG (SAS seed=0 means "use the clock"; any other value
+# seeds the stream — honoring that would break reproducibility across rows).
+
+def streaminit_(seed):
+    """CALL STREAMINIT(seed): seed the random number generator."""
+    if not is_missing(seed):
+        try:
+            _random.seed(int(seed))
+        except (ValueError, OverflowError):
+            pass
+
+
+def ranuni(seed=0):
+    return _random.random()
+
+def rannor(seed=0):
+    return _random.gauss(0.0, 1.0)
+
+def normal(seed=0):
+    return _random.gauss(0.0, 1.0)
+
+def ranexp(seed=0):
+    return _random.expovariate(1.0)
+
+def ranbin(seed, n, p):
+    if is_missing(n) or is_missing(p): return MISSING
+    return float(sum(_random.random() < float(p) for _ in range(int(float(n)))))
+
+def ranpoi(seed, m):
+    if is_missing(m): return MISSING
+    import numpy as _np
+    return float(_np.random.poisson(float(m)))
+
+def ranbin_(n, p):
+    if is_missing(n) or is_missing(p): return MISSING
+    return float(sum(_random.random() < float(p) for _ in range(int(float(n)))))
+
+def rancau_():
+    import math as _m
+    u = _random.random()
+    while u in (0.0, 1.0):
+        u = _random.random()
+    return _m.tan(_m.pi * (u - 0.5))
+
+def rangam_(shape):
+    if is_missing(shape): return MISSING
+    return _random.gammavariate(float(shape), 1.0)
+
+def ranpoi_(mean):
+    if is_missing(mean): return MISSING
+    import numpy as _np
+    return float(_np.random.poisson(float(mean)))
+
+def rantri_(h):
+    if is_missing(h): return MISSING
+    h = float(h)
+    u = _random.random()
+    if u < h:
+        return (u * h) ** 0.5
+    return 1.0 - ((1.0 - u) * (1.0 - h)) ** 0.5
+
+
+def prxparse_(pattern):
+    """Compile a SAS regex pattern and return an integer ID."""
+    import re as _re
+    pat = str(pattern)
+    # SAS patterns are /regex/flags-style
+    flags = 0
+    if pat.startswith("/"):
+        end = pat.rfind("/")
+        if end > 0:
+            flag_str = pat[end + 1:].lower()
+            pat = pat[1:end]
+            if "i" in flag_str:
+                flags |= _re.IGNORECASE
+    _PRX_CACHE[len(_PRX_CACHE) + 1] = _re.compile(pat, flags)
+    return float(len(_PRX_CACHE))
+
+_PRX_CACHE: dict = {}
+
+
+def prxnext_(re_id, start, stop, string):
+    """Return (pos, length, new_start) for CALL PRXNEXT."""
+    import re as _re
+    if is_missing(re_id): return (MISSING, MISSING, MISSING)
+    rx = _PRX_CACHE.get(int(re_id))
+    if rx is None: return (0, 0, 0)
+    s = str(string)
+    start_idx = int(start) - 1 if not is_missing(start) else 0
+    stop_idx = int(stop) if not is_missing(stop) else len(s)
+    start_idx = max(0, start_idx)
+    m = rx.search(s, start_idx, stop_idx)
+    if m:
+        return (float(m.start() + 1), float(len(m.group())), float(m.end() + 1))
+    return (0, 0, 0)
+
+
+def rand(dist, *params):
+    d = str(dist).upper().strip()
+    p = [float(v) for v in params if not is_missing(v)]
+    if d in ("UNIFORM", "U"):
+        lo, hi = (p[0] if len(p) > 0 else 0.0), (p[1] if len(p) > 1 else 1.0)
+        return _random.uniform(lo, hi)
+    if d in ("NORMAL", "N", "GAUSSIAN"):
+        mu, sigma = (p[0] if p else 0.0), (p[1] if len(p) > 1 else 1.0)
+        return _random.gauss(mu, sigma)
+    if d in ("EXPONENTIAL", "EXPO"):
+        scale = p[0] if p else 1.0
+        return _random.expovariate(1.0 / scale) if scale > 0 else MISSING
+    if d in ("GAMMA",):
+        a = p[0] if p else 1.0
+        return _random.gammavariate(a, 1.0)
+    if d in ("BETA",):
+        a, b = (p[0] if p else 1.0), (p[1] if len(p) > 1 else 1.0)
+        return _random.betavariate(a, b)
+    if d in ("BINOMIAL", "BINO"):
+        prob, n = (p[0] if p else 0.5), int(p[1] if len(p) > 1 else 1)
+        return float(sum(_random.random() < prob for _ in range(n)))
+    if d in ("POISSON", "POIS"):
+        import numpy as _np
+        lam = p[0] if p else 1.0
+        return float(_np.random.poisson(lam))
+    if d in ("CHISQUARED", "CHISQ", "CHI"):
+        df = p[0] if p else 1.0
+        return _random.gammavariate(df / 2.0, 2.0)
+    if d in ("T", "STUDENT"):
+        import numpy as _np
+        df = p[0] if p else 1.0
+        return float(_np.random.standard_t(df))
+    if d in ("F",):
+        import numpy as _np
+        d1 = p[0] if p else 1.0
+        d2 = p[1] if len(p) > 1 else 1.0
+        return float(_np.random.f(d1, d2))
+    if d in ("WEIBULL",):
+        scale, shape = (p[0] if p else 1.0), (p[1] if len(p) > 1 else 1.0)
+        return _random.weibullvariate(scale, shape)
+    return MISSING
+
+
+# --- Additional scalar statistics (variadic, for DATA-step expressions) ---
+
+def var_(*args):
+    vals = [float(a) for a in args if not is_missing(a)]
+    if len(vals) < 2: return MISSING
+    m = sum(vals) / len(vals)
+    return sum((v - m) ** 2 for v in vals) / (len(vals) - 1)
+
+def cv_(*args):
+    vals = [float(a) for a in args if not is_missing(a)]
+    if len(vals) < 2: return MISSING
+    m = sum(vals) / len(vals)
+    if m == 0: return MISSING
+    s = math.sqrt(sum((v - m) ** 2 for v in vals) / (len(vals) - 1))
+    return (s / m) * 100.0
+
+def median_(*args):
+    vals = sorted(float(a) for a in args if not is_missing(a))
+    n = len(vals)
+    if n == 0: return MISSING
+    mid = n // 2
+    return vals[mid] if n % 2 else (vals[mid - 1] + vals[mid]) / 2.0
+
+def range_(*args):
+    vals = [float(a) for a in args if not is_missing(a)]
+    return (max(vals) - min(vals)) if vals else MISSING
+
+def skewness_(*args):
+    vals = [float(a) for a in args if not is_missing(a)]
+    n = len(vals)
+    if n < 3: return MISSING
+    m = sum(vals) / n
+    s = math.sqrt(sum((v - m) ** 2 for v in vals) / (n - 1))
+    if s == 0: return MISSING
+    return (n / ((n - 1) * (n - 2))) * sum(((v - m) / s) ** 3 for v in vals)
+
+def kurtosis_(*args):
+    vals = [float(a) for a in args if not is_missing(a)]
+    n = len(vals)
+    if n < 4: return MISSING
+    m = sum(vals) / n
+    s = math.sqrt(sum((v - m) ** 2 for v in vals) / (n - 1))
+    if s == 0: return MISSING
+    k = sum(((v - m) / s) ** 4 for v in vals)
+    return ((n * (n + 1)) / ((n - 1) * (n - 2) * (n - 3))) * k - (3 * (n - 1) ** 2) / ((n - 2) * (n - 3))
+
+def cmiss(*args):
+    return float(sum(1 for a in args if is_missing(a) or (isinstance(a, str) and a == "")))
+
+
+# ---- date helpers ----
+
+def mdy_(month, day, year):
+    """SAS MDY(month, day, year) → SAS date integer."""
+    if is_missing(month) or is_missing(day) or is_missing(year):
+        return MISSING
+    try:
+        return float((date(int(year), int(month), int(day)) - SAS_EPOCH).days)
+    except (ValueError, OverflowError):
+        return MISSING
+
+
+def qtr_(d):
+    """SAS QTR(date) → quarter number 1-4."""
+    if is_missing(d):
+        return MISSING
+    dt = _to_date(float(d))
+    if not dt:
+        return MISSING
+    return float((dt.month - 1) // 3 + 1)
+
+
+def juldate_(d):
+    """SAS JULDATE(date) → yyddd (2-digit year Julian date)."""
+    if is_missing(d):
+        return MISSING
+    dt = _to_date(float(d))
+    if not dt:
+        return MISSING
+    return float(int(str(dt.year)[-2:]) * 1000 + dt.timetuple().tm_yday)
+
+
+def juldate7_(d):
+    """SAS JULDATE7(date) → yyyyddd (4-digit year Julian date)."""
+    if is_missing(d):
+        return MISSING
+    dt = _to_date(float(d))
+    if not dt:
+        return MISSING
+    return float(dt.year * 1000 + dt.timetuple().tm_yday)
+
+
+def datejul_(j):
+    """SAS DATEJUL(yyddd or yyyyddd) → SAS date integer."""
+    if is_missing(j):
+        return MISSING
+    n = int(j)
+    doy = n % 1000
+    yr = n // 1000
+    if yr < 100:
+        yr += 1900 if yr >= 60 else 2000
+    try:
+        from datetime import datetime as _dt
+        dt = _dt(yr, 1, 1) + __import__('datetime').timedelta(days=doy - 1)
+        return float((dt.date() - SAS_EPOCH).days)
+    except (ValueError, OverflowError):
+        return MISSING
+
+
+# ---- numeric / math helpers ----
+
+def fuzz_(x):
+    """SAS FUZZ(x): if abs(x - round(x)) <= 1e-12 return round(x) else x."""
+    if is_missing(x):
+        return MISSING
+    v = float(x)
+    r = round(v)
+    return float(r) if abs(v - r) <= 1e-12 else v
+
+
+def gcd_(*args):
+    """SAS GCD(x1, x2, ...) — greatest common divisor of all arguments."""
+    import math as _m
+    vals = [int(abs(float(a))) for a in args if not is_missing(a)]
+    if not vals:
+        return MISSING
+    result = vals[0]
+    for v in vals[1:]:
+        result = _m.gcd(result, v)
+    return float(result)
+
+
+def lcm_(*args):
+    """SAS LCM(x1, x2, ...) — least common multiple."""
+    import math as _m
+    vals = [int(abs(float(a))) for a in args if not is_missing(a)]
+    if not vals:
+        return MISSING
+    result = vals[0]
+    for v in vals[1:]:
+        g = _m.gcd(result, v)
+        result = result * v // g if g else 0
+    return float(result)
+
+
+def gamma_(x):
+    if is_missing(x): return MISSING
+    try: return math.gamma(float(x))
+    except ValueError: return MISSING
+
+def lgamma_(x):
+    if is_missing(x): return MISSING
+    try: return math.lgamma(float(x))
+    except ValueError: return MISSING
+
+def beta_(a, b):
+    if is_missing(a) or is_missing(b): return MISSING
+    try:
+        from math import lgamma
+        return math.exp(lgamma(float(a)) + lgamma(float(b)) - lgamma(float(a) + float(b)))
+    except (ValueError, OverflowError): return MISSING
+
+def lgbeta_(a, b):
+    if is_missing(a) or is_missing(b): return MISSING
+    try:
+        from math import lgamma
+        return lgamma(float(a)) + lgamma(float(b)) - lgamma(float(a) + float(b))
+    except (ValueError, OverflowError): return MISSING
+
+def erf_(x):
+    if is_missing(x): return MISSING
+    return math.erf(float(x))
+
+def erfc_(x):
+    if is_missing(x): return MISSING
+    return math.erfc(float(x))
+
+def digamma_(x):
+    if is_missing(x): return MISSING
+    try:
+        from scipy.special import digamma as _dg
+        return float(_dg(float(x)))
+    except Exception: return MISSING
+
+def trigamma_(x):
+    if is_missing(x): return MISSING
+    try:
+        from scipy.special import polygamma as _pg
+        return float(_pg(1, float(x)))
+    except Exception: return MISSING
+
+
+# ---- statistical distribution functions ----
+
+def _scipy_cdf(dist_name: str, x, *params):
+    """Generic CDF dispatcher for SAS CDF() / PROB* functions."""
+    from scipy import stats as _st
+    n = dist_name.strip().upper()
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return MISSING
+    try:
+        if n in ("NORMAL", "GAUSSIAN"):
+            loc = float(params[0]) if params else 0.0
+            scale = float(params[1]) if len(params) > 1 else 1.0
+            return float(_st.norm.cdf(v, loc=loc, scale=scale))
+        if n in ("T",):
+            df = float(params[0])
+            return float(_st.t.cdf(v, df=df))
+        if n in ("F",):
+            df1, df2 = float(params[0]), float(params[1])
+            return float(_st.f.cdf(v, dfn=df1, dfd=df2))
+        if n in ("CHISQ", "CHISQUARE", "CHI"):
+            df = float(params[0])
+            return float(_st.chi2.cdf(v, df=df))
+        if n in ("BETA",):
+            a, b = float(params[0]), float(params[1])
+            return float(_st.beta.cdf(v, a=a, b=b))
+        if n in ("GAMMA",):
+            a = float(params[0])
+            return float(_st.gamma.cdf(v, a=a))
+        if n in ("EXPONENTIAL", "EXPON"):
+            scale = float(params[0]) if params else 1.0
+            return float(_st.expon.cdf(v, scale=scale))
+        if n in ("WEIBULL",):
+            c, scale = float(params[0]), float(params[1]) if len(params) > 1 else 1.0
+            return float(_st.weibull_min.cdf(v, c=c, scale=scale))
+        if n in ("BINOMIAL", "BINOM"):
+            k, ntot, p = int(v), int(params[0]), float(params[1])
+            return float(_st.binom.cdf(k, ntot, p))
+        if n in ("POISSON", "POIS"):
+            k, mu = int(v), float(params[0])
+            return float(_st.poisson.cdf(k, mu))
+        if n in ("NEGBINOMIAL", "NEGBIN", "NEGB"):
+            k, r, p = int(v), float(params[0]), float(params[1])
+            return float(_st.nbinom.cdf(k, r, p))
+        if n in ("LOGNORMAL", "LOGN"):
+            s = float(params[0]) if params else 1.0
+            return float(_st.lognorm.cdf(v, s=s))
+        if n in ("LOGISTIC",):
+            loc = float(params[0]) if params else 0.0
+            scale = float(params[1]) if len(params) > 1 else 1.0
+            return float(_st.logistic.cdf(v, loc=loc, scale=scale))
+    except Exception:
+        pass
+    return MISSING
+
+
+def _scipy_pdf(dist_name: str, x, *params):
+    """Generic PDF/PMF dispatcher for SAS PDF() / LOGPDF()."""
+    from scipy import stats as _st
+    n = dist_name.strip().upper()
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return MISSING
+    try:
+        if n in ("NORMAL", "GAUSSIAN"):
+            loc = float(params[0]) if params else 0.0
+            scale = float(params[1]) if len(params) > 1 else 1.0
+            return float(_st.norm.pdf(v, loc=loc, scale=scale))
+        if n in ("T",):
+            return float(_st.t.pdf(v, df=float(params[0])))
+        if n in ("F",):
+            return float(_st.f.pdf(v, dfn=float(params[0]), dfd=float(params[1])))
+        if n in ("CHISQ", "CHISQUARE", "CHI"):
+            return float(_st.chi2.pdf(v, df=float(params[0])))
+        if n in ("BETA",):
+            return float(_st.beta.pdf(v, a=float(params[0]), b=float(params[1])))
+        if n in ("GAMMA",):
+            return float(_st.gamma.pdf(v, a=float(params[0])))
+        if n in ("EXPONENTIAL", "EXPON"):
+            scale = float(params[0]) if params else 1.0
+            return float(_st.expon.pdf(v, scale=scale))
+        if n in ("WEIBULL",):
+            c = float(params[0]); scale = float(params[1]) if len(params) > 1 else 1.0
+            return float(_st.weibull_min.pdf(v, c=c, scale=scale))
+        if n in ("BINOMIAL", "BINOM"):
+            return float(_st.binom.pmf(int(v), int(params[0]), float(params[1])))
+        if n in ("POISSON", "POIS"):
+            return float(_st.poisson.pmf(int(v), float(params[0])))
+        if n in ("LOGNORMAL", "LOGN"):
+            s = float(params[0]) if params else 1.0
+            return float(_st.lognorm.pdf(v, s=s))
+        if n in ("LOGISTIC",):
+            loc = float(params[0]) if params else 0.0
+            scale = float(params[1]) if len(params) > 1 else 1.0
+            return float(_st.logistic.pdf(v, loc=loc, scale=scale))
+    except Exception:
+        pass
+    return MISSING
+
+
+def _scipy_quantile(dist_name: str, p, *params):
+    """Generic quantile/inverse-CDF dispatcher for SAS QUANTILE()."""
+    from scipy import stats as _st
+    n = dist_name.strip().upper()
+    try:
+        pv = float(p)
+    except (TypeError, ValueError):
+        return MISSING
+    if not (0.0 <= pv <= 1.0):
+        return MISSING
+    try:
+        if n in ("NORMAL", "GAUSSIAN"):
+            loc = float(params[0]) if params else 0.0
+            scale = float(params[1]) if len(params) > 1 else 1.0
+            return float(_st.norm.ppf(pv, loc=loc, scale=scale))
+        if n in ("T",):
+            return float(_st.t.ppf(pv, df=float(params[0])))
+        if n in ("F",):
+            return float(_st.f.ppf(pv, dfn=float(params[0]), dfd=float(params[1])))
+        if n in ("CHISQ", "CHISQUARE", "CHI"):
+            return float(_st.chi2.ppf(pv, df=float(params[0])))
+        if n in ("BETA",):
+            return float(_st.beta.ppf(pv, a=float(params[0]), b=float(params[1])))
+        if n in ("GAMMA",):
+            return float(_st.gamma.ppf(pv, a=float(params[0])))
+        if n in ("EXPONENTIAL", "EXPON"):
+            scale = float(params[0]) if params else 1.0
+            return float(_st.expon.ppf(pv, scale=scale))
+        if n in ("WEIBULL",):
+            c = float(params[0]); scale = float(params[1]) if len(params) > 1 else 1.0
+            return float(_st.weibull_min.ppf(pv, c=c, scale=scale))
+        if n in ("LOGNORMAL", "LOGN"):
+            s = float(params[0]) if params else 1.0
+            return float(_st.lognorm.ppf(pv, s=s))
+        if n in ("LOGISTIC",):
+            loc = float(params[0]) if params else 0.0
+            scale = float(params[1]) if len(params) > 1 else 1.0
+            return float(_st.logistic.ppf(pv, loc=loc, scale=scale))
+    except Exception:
+        pass
+    return MISSING
+
+
+def cdf_(dist, x, *params):
+    return _scipy_cdf(sas_text(dist), x, *params)
+
+def pdf_(dist, x, *params):
+    return _scipy_pdf(sas_text(dist), x, *params)
+
+def logpdf_(dist, x, *params):
+    v = _scipy_pdf(sas_text(dist), x, *params)
+    return math.log(v) if not is_missing(v) and v > 0 else MISSING
+
+def quantile_(dist, p, *params):
+    return _scipy_quantile(sas_text(dist), p, *params)
+
+# Legacy SAS probability functions (shortcuts to _scipy_cdf)
+def probnorm_(z):
+    return _scipy_cdf("NORMAL", z)
+
+def probz_(z):
+    return _scipy_cdf("NORMAL", z)
+
+def probt_(t, df):
+    if is_missing(t) or is_missing(df): return MISSING
+    # SAS PROBT is two-tailed p-value, not CDF; equivalent to 1 - CDF above threshold
+    from scipy import stats as _st
+    return float(_st.t.cdf(float(t), df=float(df)))
+
+def probf_(f, df1, df2):
+    return _scipy_cdf("F", f, df1, df2)
+
+def probchi_(x, df):
+    return _scipy_cdf("CHISQ", x, df)
+
+def probbeta_(x, a, b):
+    return _scipy_cdf("BETA", x, a, b)
+
+def probgam_(x, a):
+    return _scipy_cdf("GAMMA", x, a)
+
+def probbnml_(p, n, k):
+    """SAS PROBBNML(p, n, k) = P(X <= k) where X~Binomial(n, p)."""
+    return _scipy_cdf("BINOMIAL", k, n, p)
+
+def probnegb_(p, n, k):
+    return _scipy_cdf("NEGBINOMIAL", k, n, p)
+
+# Inverse (quantile) functions
+def zinv_(p):
+    return _scipy_quantile("NORMAL", p)
+
+def tinv_(p, df):
+    return _scipy_quantile("T", p, df)
+
+def finv_(p, df1, df2):
+    return _scipy_quantile("F", p, df1, df2)
+
+def cinv_(p, df):
+    """SAS CINV(p, df): chi-square quantile."""
+    return _scipy_quantile("CHISQ", p, df)
+
+
+# ---- string functions ----
+
+def _any_char(s: str, test, start: int = 1) -> float:
+    """Return 1-based position of first char satisfying `test`, or 0."""
+    t = sas_text(s)
+    if start < 0:
+        rng = range(len(t) + start, -1, -1)
+    else:
+        rng = range(max(0, start - 1), len(t))
+    for i in rng:
+        if test(t[i]):
+            return float(i + 1)
+    return 0.0
+
+def anyalpha_(s, start=1): return _any_char(s, str.isalpha, int(start))
+def anydigit_(s, start=1): return _any_char(s, str.isdigit, int(start))
+def anyspace_(s, start=1): return _any_char(s, str.isspace, int(start))
+def anypunct_(s, start=1):
+    import string
+    return _any_char(s, lambda c: c in string.punctuation, int(start))
+def anyupper_(s, start=1): return _any_char(s, str.isupper, int(start))
+def anylower_(s, start=1): return _any_char(s, str.islower, int(start))
+def anynumb_(s, start=1): return _any_char(s, str.isdigit, int(start))
+
+def _not_char(s: str, test, start: int = 1) -> float:
+    t = sas_text(s)
+    if start < 0:
+        rng = range(len(t) + start, -1, -1)
+    else:
+        rng = range(max(0, start - 1), len(t))
+    for i in rng:
+        if not test(t[i]):
+            return float(i + 1)
+    return 0.0
+
+def notalpha_(s, start=1): return _not_char(s, str.isalpha, int(start))
+def notdigit_(s, start=1): return _not_char(s, str.isdigit, int(start))
+def notspace_(s, start=1): return _not_char(s, str.isspace, int(start))
+def notpunct_(s, start=1):
+    import string
+    return _not_char(s, lambda c: c in string.punctuation, int(start))
+def notupper_(s, start=1): return _not_char(s, str.isupper, int(start))
+def notlower_(s, start=1): return _not_char(s, str.islower, int(start))
+
+def rank_(c):
+    """SAS RANK(char): ASCII ordinal of first character."""
+    t = sas_text(c)
+    return float(ord(t[0])) if t else MISSING
+
+def byte_(n):
+    """SAS BYTE(n): character with ASCII code n."""
+    if is_missing(n): return ""
+    try: return chr(int(n))
+    except (ValueError, OverflowError): return ""
+
+def char_(s, pos):
+    """SAS CHAR(str, pos): single character at 1-based position pos."""
+    t = sas_text(s)
+    if is_missing(pos): return ""
+    i = int(pos) - 1
+    return t[i] if 0 <= i < len(t) else ""
+
+def repeat_(s, n):
+    """SAS REPEAT(str, n): repeat str n+1 times (SAS counts from 0)."""
+    if is_missing(n): return sas_text(s)
+    return sas_text(s) * max(0, int(n) + 1)
+
+def _soundex_char(c):
+    table = {'B':1,'F':1,'P':1,'V':1,'C':2,'G':2,'J':2,'K':2,'Q':2,'S':2,'X':2,'Z':2,
+             'D':3,'T':3,'L':4,'M':5,'N':5,'R':6}
+    return table.get(c.upper(), 0)
+
+def soundex_(s):
+    """SAS SOUNDEX(str): 4-character soundex code."""
+    t = sas_text(s).strip()
+    if not t: return ""
+    t = ''.join(c for c in t if c.isalpha())
+    if not t: return ""
+    code = t[0].upper()
+    prev = _soundex_char(t[0])
+    for c in t[1:]:
+        d = _soundex_char(c)
+        if d and d != prev:
+            code += str(d)
+            if len(code) == 4: break
+        prev = d if d else prev
+    return code.ljust(4, '0')
+
+def spedis_(s1, s2):
+    """SAS SPEDIS(str1, str2): spelling distance (Hamming-inspired score 0-100)."""
+    a, b = sas_text(s1).upper(), sas_text(s2).upper()
+    if not b: return 100.0
+    # simplified: edit distance / len(b) * 100
+    la, lb = len(a), len(b)
+    dp = list(range(lb + 1))
+    for i, ca in enumerate(a):
+        ndp = [i + 1]
+        for j, cb in enumerate(b):
+            ndp.append(min(dp[j] + (0 if ca == cb else 1), dp[j+1]+1, ndp[-1]+1))
+        dp = ndp
+    return min(100.0, dp[lb] / lb * 100)
+
+def complev_(s1, s2):
+    """SAS COMPLEV(str1, str2): character-level Levenshtein distance."""
+    a, b = sas_text(s1), sas_text(s2)
+    la, lb = len(a), len(b)
+    dp = list(range(lb + 1))
+    for ca in a:
+        ndp = [dp[0] + 1]
+        for j, cb in enumerate(b):
+            ndp.append(min(dp[j] + (0 if ca == cb else 1), dp[j+1]+1, ndp[-1]+1))
+        dp = ndp
+    return float(dp[lb])
+
+def nvalid_(s, type_="V7"):
+    """SAS NVALID(str): 1 if str is a valid SAS variable name, else 0."""
+    import re as _re
+    t = sas_text(s)
+    if not t: return 0.0
+    return 1.0 if _re.match(r'^[A-Za-z_][A-Za-z0-9_]{0,31}$', t) else 0.0
 
 
 def sum_(*args):
@@ -1909,11 +2950,29 @@ def coalescec(*args):
 def input_(s, informat=None):
     if informat and informat.strip().startswith("$"):
         return sas_text(s).strip()
-    s = sas_text(s).strip()
-    if s == "":
+    t = sas_text(s).strip()
+    if t == "":
         return MISSING
+    if informat:
+        base = re.match(r"^([A-Za-z]+)", informat.strip())
+        base = base.group(1).lower() if base else ""
+        parsers = {
+            "date": _parse_informat_date,
+            "mmddyy": _parse_informat_mmddyy,
+            "yymmdd": _parse_informat_yymmdd,
+            "ddmmyy": _parse_informat_ddmmyy,
+            "monyy": _parse_informat_monyy,
+            "time": _parse_informat_time,
+            "datetime": _parse_informat_datetime,
+        }
+        if base in ("comma", "dollar"):
+            v = _parse_informat_comma(t)
+            return MISSING if v is None else float(v)
+        if base in parsers:
+            v = parsers[base](t)
+            return MISSING if v is None else float(v)
     try:
-        return float(s)
+        return float(t)
     except ValueError:
         return MISSING
 
@@ -1960,34 +3019,79 @@ def apply_format(value, fmt: str) -> str:
     except (TypeError, ValueError):
         return sas_str(value)
 
-    if name in ("date", "mmddyy", "yymmdd", "ddmmyy", "worddate", "monyy", "time", "datetime"):
-        if name == "time":
+    if name in ("date", "mmddyy", "yymmdd", "ddmmyy", "worddate", "monyy", "time", "datetime",
+                "timeampm", "tod", "hhmm", "hour", "minute", "second",
+                "datejul", "juldate", "yymmddb", "yymmddd", "yymmddn", "yymmdds",
+                "mmddyyb", "mmddyyd", "mmddyyn", "mmddyys",
+                "ddmmyyb", "ddmmyyd", "ddmmyyn", "ddmmyys"):
+        if name in ("time", "tod"):
             t = _to_time(v)
             if not t:
                 return "."
             return f"{t[0]:02d}:{t[1]:02d}:{t[2]:02d}"
+        if name == "timeampm":
+            t = _to_time(v)
+            if not t:
+                return "."
+            h, mi, s = t
+            am_pm = "AM" if h < 12 else "PM"
+            h12 = h % 12 or 12
+            return f"{h12}:{mi:02d}:{s:02d}{am_pm}"
+        if name == "hhmm":
+            t = _to_time(v)
+            if not t:
+                return "."
+            return f"{t[0]:02d}:{t[1]:02d}"
+        if name in ("hour",):
+            t = _to_time(v)
+            return f"{t[0]:02d}" if t else "."
+        if name in ("minute",):
+            t = _to_time(v)
+            return f"{t[1]:02d}" if t else "."
+        if name in ("second",):
+            t = _to_time(v)
+            return f"{t[2]:02d}" if t else "."
         if name == "datetime":
             d = _to_datetime(v)
             if not d:
                 return "."
             return d.strftime("%d%b%Y:%H:%M:%S").upper()
+        # Date formats that need separator variants:
+        # yymmddb=blank, yymmddd=dash, yymmddn=none, yymmdds=slash
+        # (similar for mmddyy* and ddmmyy*)
+        if name in ("datejul", "juldate"):
+            d = _to_date(v)
+            if not d:
+                return "."
+            return f"{d.year}{d.timetuple().tm_yday:03d}"
         d = _to_date(v)
         if not d:
             return "."
         if name == "date":
             return d.strftime("%d%b%Y").upper()
-        if name == "mmddyy":
-            if width and width <= 6:
+        # Separator suffix: b=blank, d=dash, n=none (compact), s=slash
+        _sep_map = {"b": " ", "d": "-", "n": "", "s": "/"}
+        if name in ("mmddyy", "mmddyyb", "mmddyyd", "mmddyyn", "mmddyys"):
+            sep_suffix = name[6:] if len(name) > 6 else ""
+            sep = _sep_map.get(sep_suffix, "/")
+            if not sep_suffix and width and width <= 6:
                 return d.strftime("%m%d%y")
-            return d.strftime("%m/%d/%Y" if not width or width >= 10 else "%m/%d/%y")
-        if name == "yymmdd":
-            if width and width <= 6:
+            yr = d.strftime("%Y" if (not width or width >= 10) else "%y")
+            return d.strftime(f"%m{sep}%d{sep}") + yr
+        if name in ("yymmdd", "yymmddb", "yymmddd", "yymmddn", "yymmdds"):
+            sep_suffix = name[6:] if len(name) > 6 else ""
+            sep = _sep_map.get(sep_suffix, "-")
+            if not sep_suffix and width and width <= 6:
                 return d.strftime("%y%m%d")
-            return d.strftime("%Y-%m-%d" if not width or width >= 10 else "%y-%m-%d")
-        if name == "ddmmyy":
-            if width and width <= 6:
+            yr = d.strftime("%Y" if (not width or width >= 10) else "%y")
+            return yr + d.strftime(f"{sep}%m{sep}%d")
+        if name in ("ddmmyy", "ddmmyyb", "ddmmyyd", "ddmmyyn", "ddmmyys"):
+            sep_suffix = name[6:] if len(name) > 6 else ""
+            sep = _sep_map.get(sep_suffix, "/")
+            if not sep_suffix and width and width <= 6:
                 return d.strftime("%d%m%y")
-            return d.strftime("%d/%m/%Y" if not width or width >= 10 else "%d/%m/%y")
+            yr = d.strftime("%Y" if (not width or width >= 10) else "%y")
+            return d.strftime(f"%d{sep}%m{sep}") + yr
         if name == "worddate":
             return d.strftime("%B %d, %Y")
         if name == "monyy":
@@ -2013,6 +3117,62 @@ def apply_format(value, fmt: str) -> str:
     if name in ("best", "", "f"):
         s = f"{v:.{dec}f}" if dec else sas_str(v)
         return s
+
+    if name in ("e", "scientific"):
+        # SAS Ew.d: scientific notation, e.g. E12.4 → "1.2345E+06"
+        d2 = dec if dec else 2
+        return f"{v:.{d2}E}"
+
+    if name in ("hex", "hext"):
+        # HEXw.: integer → hex string, uppercase, left-padded
+        w = width or 8
+        try:
+            iv = int(v)
+        except (ValueError, OverflowError):
+            return sas_str(v)
+        return format(iv & (2 ** (w * 4) - 1), f"0{w}X")
+
+    if name in ("negparen", "paren"):
+        # NEGPARENw.d / PARENw.d: negative in parens, positive plain
+        inner = f"{abs(v):,.{dec}f}"
+        return f"({inner})" if v < 0 else f" {inner} "
+
+    if name in ("roman",):
+        # ROMANw.: positive integer → roman numerals (up to 3999)
+        try:
+            n = int(v)
+        except (ValueError, OverflowError):
+            return sas_str(v)
+        if not (1 <= n <= 3999):
+            return sas_str(v)
+        vals = [(1000,'M'),(900,'CM'),(500,'D'),(400,'CD'),(100,'C'),(90,'XC'),
+                (50,'L'),(40,'XL'),(10,'X'),(9,'IX'),(5,'V'),(4,'IV'),(1,'I')]
+        s = ""
+        for dv, dch in vals:
+            while n >= dv:
+                s += dch; n -= dv
+        return s
+
+    if name == "ssn":
+        # SSNw.: social security number format NNN-NN-NNNN
+        try:
+            n = f"{int(v):09d}"
+        except (ValueError, OverflowError):
+            return sas_str(v)
+        return f"{n[:3]}-{n[3:5]}-{n[5:]}"
+
+    if name == "phone":
+        # PHONEw.: telephone format NNN-NNN-NNNN
+        try:
+            n = f"{int(v):010d}"
+        except (ValueError, OverflowError):
+            return sas_str(v)
+        return f"{n[:3]}-{n[3:6]}-{n[6:]}"
+
+    if name in ("eurox", "euro", "pound", "yen"):
+        symbols = {"euro": "€", "eurox": "€", "pound": "£", "yen": "¥"}
+        sym = symbols[name]
+        return f"{sym}{v:,.{dec}f}"
 
     return sas_str(v)
 
@@ -2251,6 +3411,46 @@ def intnx(interval, start, n, alignment=None):
     return float((d2 - SAS_EPOCH).days)
 
 
+def yrdif(start, end, basis="ACT/ACT"):
+    """Fractional years between two SAS dates using the given day-count basis."""
+    d1 = _to_date(start)
+    d2 = _to_date(end)
+    if not d1 or not d2:
+        return MISSING
+    b = sas_text(basis).upper().strip()
+    if b in ("ACT/ACT", "ACTUAL", ""):
+        days = (d2 - d1).days
+        avg_year = 365.25
+        return days / avg_year
+    if b in ("ACT/365", "ACTUAL/365"):
+        return (d2 - d1).days / 365.0
+    if b in ("ACT/360", "ACTUAL/360"):
+        return (d2 - d1).days / 360.0
+    if b in ("30/360", "30/360US"):
+        y1, m1, day1 = d1.year, d1.month, min(d1.day, 30)
+        y2, m2, day2 = d2.year, d2.month, min(d2.day, 30)
+        days360 = 360 * (y2 - y1) + 30 * (m2 - m1) + (day2 - day1)
+        return days360 / 360.0
+    # fallback: ACT/ACT
+    return (d2 - d1).days / 365.25
+
+
+def datdif(start, end, basis="ACT/ACT"):
+    """Days between two SAS dates (integer result) using the given basis."""
+    d1 = _to_date(start)
+    d2 = _to_date(end)
+    if not d1 or not d2:
+        return MISSING
+    b = sas_text(basis).upper().strip()
+    if b in ("30/360", "30/360US"):
+        y1, m1, day1 = d1.year, d1.month, min(d1.day, 30)
+        y2, m2, day2 = d2.year, d2.month, min(d2.day, 30)
+        return float(360 * (y2 - y1) + 30 * (m2 - m1) + (day2 - day1))
+    if b in ("ACT/360", "ACTUAL/360"):
+        return float((d2 - d1).days) * (360.0 / 365.0)
+    return float((d2 - d1).days)
+
+
 # ---------------- lag ----------------
 class _LagQueues:
     def __init__(self):
@@ -2401,12 +3601,20 @@ def iter_concat_by(dfs, by_vars):
 def iter_merge_by(named_dfs, by_vars):
     """named_dfs: list of (name, DataFrame, in_flag_var_or_None)."""
     grouped = []
+    # Pre-compute per-source column→missing_value so absent sources can reset
+    # their variables at the start of each BY group (SAS behavior).
+    source_missing: list[dict] = []
     for name, df, in_flag in named_dfs:
         g: dict = {}
+        col_miss: dict = {}
         for row in _records(df):
             k = _by_key(row, by_vars)
             g.setdefault(k, []).append(row)
+            for col, val in row.items():
+                if col not in by_vars and col not in col_miss:
+                    col_miss[col] = '' if isinstance(val, str) else MISSING
         grouped.append((name, g, in_flag))
+        source_missing.append(col_miss)
 
     all_keys = set()
     for _, g, _ in grouped:
@@ -2417,6 +3625,11 @@ def iter_merge_by(named_dfs, by_vars):
 
     sorted_keys = sorted(all_keys, key=sort_key)
     n = len(sorted_keys)
+    # Track which sources have contributed at least once.  An absent source
+    # resets its columns only AFTER it has contributed: before it ever
+    # contributes the PDV holds the declared-type missing value (e.g. NaN for
+    # a LENGTH 8 numeric), which is correct and must not be overwritten.
+    ever_contributed = [False] * len(grouped)
     for i, key in enumerate(sorted_keys):
         max_len = max((len(g.get(key, [])) for _, g, _ in grouped), default=1)
         max_len = max(max_len, 1)
@@ -2426,12 +3639,19 @@ def iter_merge_by(named_dfs, by_vars):
             merged = {}
             for v in by_vars:
                 merged[v] = key[by_vars.index(v)]
-            for name, g, in_flag in grouped:
+            for idx, ((name, g, in_flag), col_miss) in enumerate(zip(grouped, source_missing)):
                 rows_for_key = g.get(key)
                 present = rows_for_key is not None
                 if present:
-                    idx = min(r, len(rows_for_key) - 1)
-                    merged.update(rows_for_key[idx])
+                    ever_contributed[idx] = True
+                    row_idx = min(r, len(rows_for_key) - 1)
+                    merged.update(rows_for_key[row_idx])
+                elif r == 0 and ever_contributed[idx]:
+                    # At the start of a new BY group an absent source resets
+                    # all its variables to missing (SAS DATA step semantics).
+                    # Only do this after first contribution so that
+                    # declarations (e.g. LENGTH 8) are not overwritten.
+                    merged.update(col_miss)
                 if in_flag:
                     merged[in_flag] = present
             # MERGE is a Cartesian product within a BY group, so a group with
@@ -2602,6 +3822,62 @@ def _parse_informat_comma(text: str):
         return None
 
 
+def _parse_informat_ddmmyy(text: str):
+    m = re.match(r"^(\d{2})[-/]?(\d{2})[-/]?(\d{2}|\d{4})$", text.strip())
+    if not m:
+        return None
+    day, mo, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if year < 100:
+        year = _informat_2digit_year(year)
+    v = sas_date(year, mo, day)
+    return None if is_missing(v) else v
+
+
+def _parse_informat_monyy(text: str):
+    """MONYYw. — e.g. 'JAN20', 'JAN2020'"""
+    m = re.match(r"^([A-Za-z]{3})[-/]?(\d{2}|\d{4})$", text.strip())
+    if not m:
+        return None
+    mon = _INFORMAT_MONTH_ABBR.get(m.group(1).lower())
+    if mon is None:
+        return None
+    year = int(m.group(2))
+    if year < 100:
+        year = _informat_2digit_year(year)
+    v = sas_date(year, mon, 1)
+    return None if is_missing(v) else v
+
+
+def _parse_informat_time(text: str):
+    """TIMEw. — 'HH:MM:SS' or 'HH:MM' -> SAS time (seconds since midnight)."""
+    m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}(?:\.\d*)?))?$", text.strip())
+    if not m:
+        return None
+    h, mi, s = int(m.group(1)), int(m.group(2)), float(m.group(3) or 0)
+    return float(h * 3600 + mi * 60 + s)
+
+
+def _parse_informat_datetime(text: str):
+    """DATETIMEw. — 'dd-MON-yyyy:HH:MM:SS' or ISO 'yyyy-mm-dd HH:MM:SS' -> SAS datetime."""
+    # Try SAS datetime literal style: "01JAN2020:08:30:00"
+    m = re.match(r"^(\d{1,2})([A-Za-z]{3})(\d{4}):(\d{2}):(\d{2})(?::(\d{2}(?:\.\d*)?))?$", text.strip())
+    if m:
+        mon = _INFORMAT_MONTH_ABBR.get(m.group(2).lower())
+        if mon:
+            d_sas = sas_date(int(m.group(3)), mon, int(m.group(1)))
+            if not is_missing(d_sas):
+                t = float(m.group(4)) * 3600 + float(m.group(5)) * 60 + float(m.group(6) or 0)
+                return float(d_sas) * 86400 + t
+    # ISO style
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}(?:\.\d*)?))?$", text.strip())
+    if m:
+        d_sas = sas_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if not is_missing(d_sas):
+            t = float(m.group(4)) * 3600 + float(m.group(5)) * 60 + float(m.group(6) or 0)
+            return float(d_sas) * 86400 + t
+    return None
+
+
 def read_infile_columns(path, items, firstobs=1, obs=None):
     """Read a raw text file for INFILE + INPUT using column/pointer-controlled
     (formatted) input: @n, +n, /, #n, column ranges (start-end) and width
@@ -2688,6 +3964,18 @@ def read_infile_columns(path, items, firstobs=1, obs=None):
                     row[name] = MISSING if v is None else v
                 elif informat == "yymmdd":
                     v = _parse_informat_yymmdd(raw)
+                    row[name] = MISSING if v is None else v
+                elif informat == "ddmmyy":
+                    v = _parse_informat_ddmmyy(raw)
+                    row[name] = MISSING if v is None else v
+                elif informat == "monyy":
+                    v = _parse_informat_monyy(raw)
+                    row[name] = MISSING if v is None else v
+                elif informat in ("time",):
+                    v = _parse_informat_time(raw)
+                    row[name] = MISSING if v is None else v
+                elif informat in ("datetime",):
+                    v = _parse_informat_datetime(raw)
                     row[name] = MISSING if v is None else v
                 elif informat in ("comma", "dollar"):
                     v = _parse_informat_comma(raw)
@@ -2968,6 +4256,74 @@ def proc_univariate_histogram(df: pd.DataFrame, var: str, out_path: str, normal:
     fig.savefig(out_path)
     plt.close(fig)
     print(f"PROC UNIVARIATE HISTOGRAM: saved {out_path}")
+    return out_path
+
+
+def proc_univariate_probplot(
+    df: pd.DataFrame,
+    var: str,
+    out_path: str,
+    normal: bool = False,
+    mu: float | None = None,
+    sigma: float | None = None,
+) -> str:
+    """Render a PROC UNIVARIATE PROBPLOT for one numeric variable.
+
+    Plots the ordered non-missing values of ``var`` against the Normal
+    theoretical quantiles of their Blom plotting positions -- the same
+    ``(i - 0.375) / (n + 0.25)`` positions SAS's PROBPLOT uses by default --
+    so a sample from a Normal distribution falls along a straight line. The
+    x axis is drawn as a percentage scale, as SAS draws it, rather than in
+    raw z units.
+
+    ``normal`` adds the Normal reference line; ``mu``/``sigma`` pin its
+    intercept and slope, defaulting (like SAS's ``MU=EST SIGMA=EST``) to the
+    sample mean and ``ddof=1`` standard deviation. The Normal distribution is
+    the only one supported, matching the HISTOGRAM statement's scope cut --
+    the codegen caller rejects the others at compile time.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from scipy.stats import norm
+
+    s = pd.to_numeric(df[var], errors="coerce").dropna().sort_values()
+    n = len(s)
+    if n == 0:
+        raise RuntimeError(
+            f"PROC UNIVARIATE PROBPLOT: variable {var!r} has no non-missing values"
+        )
+    # Blom plotting positions, SAS PROBPLOT's own default.
+    ranks = np.arange(1, n + 1)
+    probs = (ranks - 0.375) / (n + 0.25)
+    z = norm.ppf(probs)
+
+    fig, ax = plt.subplots()
+    ax.plot(z, s.to_numpy(), linestyle="none", marker="+", color="steelblue")
+    if normal:
+        loc = float(s.mean()) if mu is None else float(mu)
+        scale = float(s.std(ddof=1)) if sigma is None else float(sigma)
+        if scale and not pd.isna(scale) and scale > 0:
+            ax.plot(
+                z,
+                loc + scale * z,
+                color="red",
+                linestyle="--",
+                label=f"Normal (mu={loc:.4g}, sigma={scale:.4g})",
+            )
+            ax.legend()
+    # Label the x axis in percent, the way SAS's probability axis reads.
+    ticks = [1, 5, 10, 25, 50, 75, 90, 95, 99]
+    ax.set_xticks([norm.ppf(t / 100) for t in ticks])
+    ax.set_xticklabels([str(t) for t in ticks])
+    ax.set_xlabel("Normal Percentiles")
+    ax.set_ylabel(var)
+    ax.set_title(f"Probability Plot of {var}")
+    fig.tight_layout()
+    fig.savefig(out_path)
+    plt.close(fig)
+    print(f"PROC UNIVARIATE PROBPLOT: saved {out_path}")
     return out_path
 
 
@@ -3840,6 +5196,16 @@ def t_crit(df, alpha=0.05):
     from scipy import stats as _stats
 
     return _stats.t.ppf(1 - alpha / 2, df) if df > 0 else float("nan")
+
+
+def t_probt(df, t_stat):
+    """Two-tailed p-value for a t-statistic with `df` degrees of freedom.
+    Used by PROC MEANS' PROBT statistic."""
+    from scipy import stats as _stats
+
+    if df <= 0 or is_missing(t_stat) or not math.isfinite(float(t_stat)):
+        return float("nan")
+    return float(2 * _stats.t.sf(abs(float(t_stat)), df))
 
 
 # ---------------- PROC FREQ tabular output ----------------
@@ -5290,6 +6656,56 @@ def _proc_reg_forward_select(sub: pd.DataFrame, y: str, xs: list, slentry: float
     return current, model, X
 
 
+def _proc_reg_stepwise_select(sub: pd.DataFrame, y: str, xs: list,
+                               slentry: float, slstay: float):
+    """Bidirectional stepwise OLS selection (SAS SELECTION=STEPWISE).
+
+    At each iteration: (1) try adding the best qualifying candidate; then
+    (2) remove any variable whose p-value now exceeds slstay.  Repeats
+    until neither step changes the model.  Returns (final_xs, model, X)."""
+    import statsmodels.api as sm
+
+    current: list = []
+    remaining = list(xs)
+    for _ in range(len(xs) * 2 + 1):       # safety cap on iterations
+        changed = False
+        # --- forward step ---
+        best_name, best_p = None, None
+        for cand in remaining:
+            trial_xs = current + [cand]
+            X = sm.add_constant(sub[trial_xs])
+            m = sm.OLS(sub[y], X).fit()
+            p = m.pvalues[cand]
+            if best_p is None or p < best_p:
+                best_p, best_name = p, cand
+        if best_name is not None and best_p < slentry:
+            print(f"Step: added {best_name!r} (p={best_p:.4f})")
+            current.append(best_name)
+            remaining.remove(best_name)
+            changed = True
+        # --- backward step ---
+        while len(current) > 1:
+            X = sm.add_constant(sub[current])
+            m = sm.OLS(sub[y], X).fit()
+            pvals = m.pvalues.drop("const", errors="ignore")
+            worst, worst_p = pvals.idxmax(), pvals.max()
+            if worst_p > slstay:
+                print(f"Step: removed {worst!r} (p={worst_p:.4f})")
+                remaining.append(worst)
+                current.remove(worst)
+                changed = True
+            else:
+                break
+        if not changed:
+            break
+    if current:
+        X = sm.add_constant(sub[current])
+    else:
+        X = pd.DataFrame({"const": 1.0}, index=sub.index)
+    model = sm.OLS(sub[y], X).fit()
+    return current, model, X
+
+
 def proc_reg_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None = None,
                   vif: bool = False, selection: str | None = None,
                   slstay: float = 0.05, slentry: float = 0.05):
@@ -5314,6 +6730,8 @@ def proc_reg_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None = No
         final_xs, model, X = _proc_reg_backward_select(sub, y, xs, slstay)
     elif selection == "forward":
         final_xs, model, X = _proc_reg_forward_select(sub, y, xs, slentry)
+    elif selection == "stepwise":
+        final_xs, model, X = _proc_reg_stepwise_select(sub, y, xs, slentry, slstay)
     else:
         final_xs = xs
         X = sm.add_constant(sub[xs])
@@ -6073,17 +7491,119 @@ def _build_class_design_matrix(df: pd.DataFrame, y: str, xs: list, class_vars: l
     return sub, X
 
 
+def _proc_logistic_pvalue(sub, y, xs, cand):
+    """Return p-value of `cand` in a Logit model with current `xs`+`cand`."""
+    import statsmodels.api as sm
+
+    trial_xs = list(xs) + [cand]
+    X = sm.add_constant(sub[trial_xs])
+    m = sm.Logit(sub[y], X).fit(disp=0, method="newton")
+    return float(m.pvalues.get(cand, 1.0))
+
+
+def _proc_logistic_backward_select(sub, y, xs, slstay):
+    import statsmodels.api as sm
+
+    current = list(xs)
+    while len(current) > 1:
+        X = sm.add_constant(sub[current])
+        m = sm.Logit(sub[y], X).fit(disp=0, method="newton")
+        pvals = m.pvalues.drop("const", errors="ignore")
+        worst, worst_p = pvals.idxmax(), pvals.max()
+        if worst_p <= slstay:
+            break
+        print(f"Step: removed {worst!r} (p={worst_p:.4f})")
+        current.remove(worst)
+    X = sm.add_constant(sub[current])
+    model = sm.Logit(sub[y], X).fit(disp=0, method="newton")
+    return current, model, X
+
+
+def _proc_logistic_forward_select(sub, y, xs, slentry):
+    import statsmodels.api as sm
+
+    current: list = []
+    remaining = list(xs)
+    while remaining:
+        best_name, best_p = None, None
+        for cand in remaining:
+            p = _proc_logistic_pvalue(sub, y, current, cand)
+            if best_p is None or p < best_p:
+                best_p, best_name = p, cand
+        if best_name is None or best_p >= slentry:
+            break
+        print(f"Step: added {best_name!r} (p={best_p:.4f})")
+        current.append(best_name)
+        remaining.remove(best_name)
+    if current:
+        X = sm.add_constant(sub[current])
+    else:
+        X = pd.DataFrame({"const": 1.0}, index=sub.index)
+    model = sm.Logit(sub[y], X).fit(disp=0, method="newton")
+    return current, model, X
+
+
+def _proc_logistic_stepwise_select(sub, y, xs, slentry, slstay):
+    import statsmodels.api as sm
+
+    current: list = []
+    remaining = list(xs)
+    for _ in range(len(xs) * 2 + 1):
+        changed = False
+        best_name, best_p = None, None
+        for cand in remaining:
+            p = _proc_logistic_pvalue(sub, y, current, cand)
+            if best_p is None or p < best_p:
+                best_p, best_name = p, cand
+        if best_name is not None and best_p < slentry:
+            print(f"Step: added {best_name!r} (p={best_p:.4f})")
+            current.append(best_name)
+            remaining.remove(best_name)
+            changed = True
+        while len(current) > 1:
+            X = sm.add_constant(sub[current])
+            m = sm.Logit(sub[y], X).fit(disp=0, method="newton")
+            pvals = m.pvalues.drop("const", errors="ignore")
+            worst, worst_p = pvals.idxmax(), pvals.max()
+            if worst_p > slstay:
+                print(f"Step: removed {worst!r} (p={worst_p:.4f})")
+                remaining.append(worst)
+                current.remove(worst)
+                changed = True
+            else:
+                break
+        if not changed:
+            break
+    if current:
+        X = sm.add_constant(sub[current])
+    else:
+        X = pd.DataFrame({"const": 1.0}, index=sub.index)
+    model = sm.Logit(sub[y], X).fit(disp=0, method="newton")
+    return current, model, X
+
+
 def proc_logistic_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None = None,
-                       class_vars: list | None = None):
+                       class_vars: list | None = None, selection: str | None = None,
+                       slstay: float = 0.05, slentry: float = 0.05):
     """Fit a binary logistic regression (statsmodels), print its summary,
     and optionally return predicted-probability columns per `out_stats`.
     Predictors named in `class_vars` are dummy-encoded (drop_first) as
-    categorical predictors instead of being coerced to numeric."""
+    categorical predictors instead of being coerced to numeric.
+    `selection` of "backward"/"forward"/"stepwise" runs variable selection."""
     import math as _math
     import statsmodels.api as sm
 
     sub, X = _build_class_design_matrix(df, y, xs, class_vars)
-    model = sm.Logit(sub[y], X).fit(disp=0)
+    flat_xs = [c for c in X.columns if c != "const"]
+
+    if selection == "backward":
+        _, model, X = _proc_logistic_backward_select(sub, y, flat_xs, slstay)
+    elif selection == "forward":
+        _, model, X = _proc_logistic_forward_select(sub, y, flat_xs, slentry)
+    elif selection == "stepwise":
+        _, model, X = _proc_logistic_stepwise_select(sub, y, flat_xs, slentry, slstay)
+    else:
+        model = sm.Logit(sub[y], X).fit(disp=0)
     print(model.summary())
     print()
     print("Odds Ratio Estimates")
@@ -9730,6 +11250,71 @@ def _dir_table_path(conn: str, table: str) -> str | None:
     return None
 
 
+_DUCKDB_KEYWORDS = frozenset({
+    "group", "order", "select", "where", "from", "as", "by", "having",
+    "union", "join", "on", "left", "right", "inner", "outer", "full",
+    "cross", "natural", "not", "and", "or", "in", "between", "like",
+    "is", "null", "true", "false", "case", "when", "then", "else", "end",
+    "all", "distinct", "except", "intersect", "limit", "offset", "over",
+    "partition", "window", "values", "into", "set", "table", "create",
+    "drop", "insert", "update", "delete", "index", "view", "with", "row",
+    "rows", "range", "preceding", "following", "unbounded", "current",
+    "qualify", "pivot", "unpivot", "sample", "tablesample", "asof",
+})
+
+
+def sql_quote_reserved(sql: str) -> str:
+    """Quote bare identifiers in SQL that are DuckDB reserved words.
+    Only quotes tokens that appear as standalone identifiers (not inside
+    single/double quotes and not part of longer words)."""
+    import re as _re
+    result = []
+    # Simple tokenizer: split on string literals vs. rest
+    pos = 0
+    text = sql
+    while pos < len(text):
+        # Skip over single-quoted strings
+        if text[pos] == "'":
+            end = text.find("'", pos + 1)
+            while end != -1 and text[end - 1:end + 1] in ("''",):
+                end = text.find("'", end + 1)
+            if end == -1:
+                result.append(text[pos:])
+                pos = len(text)
+            else:
+                result.append(text[pos:end + 1])
+                pos = end + 1
+        # Skip over double-quoted identifiers (already quoted)
+        elif text[pos] == '"':
+            end = text.find('"', pos + 1)
+            if end == -1:
+                result.append(text[pos:])
+                pos = len(text)
+            else:
+                result.append(text[pos:end + 1])
+                pos = end + 1
+        # Try to match an identifier
+        elif text[pos].isalpha() or text[pos] == '_':
+            m = _re.match(r'[A-Za-z_][A-Za-z0-9_]*', text[pos:])
+            if m:
+                word = m.group(0)
+                if word.lower() in _DUCKDB_KEYWORDS:
+                    # Only quote if used as a column/table identifier context.
+                    # Heuristic: if preceded by SELECT/,/( or followed by ,/)/FROM
+                    # This is a best-effort; quote all bare reserved words.
+                    result.append(f'"{word}"')
+                else:
+                    result.append(word)
+                pos += len(word)
+            else:
+                result.append(text[pos])
+                pos += 1
+        else:
+            result.append(text[pos])
+            pos += 1
+    return "".join(result)
+
+
 def sql_attach_dir(con, libref: str, conn: str):
     """Expose every table in a directory libref as libref.table views in a
     duckdb connection (via CREATE SCHEMA + per-table views), so PROC SQL
@@ -12489,7 +14074,7 @@ def proc_hpforest_fit(df: pd.DataFrame, class_var: str, var_names: list,
 
 
 def proc_hpneural_fit(df: pd.DataFrame, class_var: str, var_names: list,
-                       hidden: int = 10) -> pd.DataFrame:
+                       hidden: int = 10, train_frac: float | None = None) -> pd.DataFrame:
     """PROC HPNEURAL (feedforward neural network classification via
     scikit-learn's MLPClassifier). Structurally close to
     proc_hpsplit_fit: `class_var` is the single required categorical
@@ -12561,14 +14146,24 @@ def proc_hpneural_fit(df: pd.DataFrame, class_var: str, var_names: list,
             "PROC HPNEURAL: no complete observations to fit a model"
         )
 
-    # Standardize with the sample (ddof=1) std, matching PRINCOMP/FACTOR/
-    # PLS/CANCORR/GLMSELECT/MODECLUS/FMM/DISTANCE's same convention --
-    # neural network training is scale-sensitive.
-    X = (X_raw - X_raw.mean()) / X_raw.std(ddof=1)
+    mean = X_raw.mean()
+    std = X_raw.std(ddof=1).replace(0, 1)
+    X = (X_raw - mean) / std
+
+    if train_frac is not None and 0 < train_frac < 1:
+        from sklearn.model_selection import train_test_split
+        idx = X.index.to_numpy()
+        train_idx, val_idx = train_test_split(
+            idx, train_size=train_frac, random_state=0, stratify=y.to_numpy()
+        )
+        X_train, X_val = X.loc[train_idx], X.loc[val_idx]
+        y_train, y_val = y.loc[train_idx], y.loc[val_idx]
+    else:
+        X_train, X_val = X, None
+        y_train, y_val = y, None
 
     mlp = MLPClassifier(hidden_layer_sizes=(hidden,), random_state=0, max_iter=2000)
-    mlp.fit(X, y)
-    pred = mlp.predict(X)
+    mlp.fit(X_train, y_train)
 
     print("The HPNEURAL Procedure")
     print()
@@ -12583,18 +14178,37 @@ def proc_hpneural_fit(df: pd.DataFrame, class_var: str, var_names: list,
     })
     print(arch.to_string(index=False))
     print()
-    print("Classification Summary (Resubstitution)")
-    ct = pd.crosstab(pd.Series(y.to_numpy(), name="Actual Class"),
-                      pd.Series(pred, name="Predicted Class"))
-    print(ct.to_string())
+
+    train_pred = mlp.predict(X_train)
+    train_acc = float((train_pred == y_train.to_numpy()).mean())
+    print("Training Classification Summary")
+    ct_train = pd.crosstab(
+        pd.Series(y_train.to_numpy(), name="Actual Class"),
+        pd.Series(train_pred, name="Predicted Class"),
+    )
+    print(ct_train.to_string())
     print()
-    accuracy = float((pred == y.to_numpy()).mean())
-    print(f"Resubstitution Accuracy: {accuracy:.4f}")
-    print(f"Resubstitution Error Rate: {1.0 - accuracy:.4f}")
+    print(f"Training Accuracy:    {train_acc:.4f}")
+    print(f"Training Error Rate:  {1.0 - train_acc:.4f}")
     print()
 
+    if X_val is not None:
+        val_pred = mlp.predict(X_val)
+        val_acc = float((val_pred == y_val.to_numpy()).mean())
+        print("Validation Classification Summary")
+        ct_val = pd.crosstab(
+            pd.Series(y_val.to_numpy(), name="Actual Class"),
+            pd.Series(val_pred, name="Predicted Class"),
+        )
+        print(ct_val.to_string())
+        print()
+        print(f"Validation Accuracy:  {val_acc:.4f}")
+        print(f"Validation Error Rate:{1.0 - val_acc:.4f}")
+        print()
+
+    score_pred = mlp.predict(X)
     result = df.loc[mask].copy()
-    result["_INTO_"] = pred
+    result["_INTO_"] = score_pred
     return result
 
 
@@ -15222,6 +16836,34 @@ def proc_power_onesamplemeans(meandiff: float, stddev: float, alpha: float = 0.0
 
 
 # ---------------- PROC SGPLOT ----------------
+def _sgplot_outlier_mask(values: pd.Series) -> pd.Series:
+    """Boolean mask of the box-plot outliers of ``values``.
+
+    The fences are the same ones matplotlib's own boxplot uses to decide
+    which points to draw as fliers -- 1.5 times the interquartile range
+    beyond Q1/Q3 -- so a DATALABEL= annotation lands on exactly the points
+    already drawn outside the whiskers.
+    """
+    s = pd.to_numeric(values, errors="coerce")
+    q1, q3 = s.quantile(0.25), s.quantile(0.75)
+    iqr = q3 - q1
+    return (s < q1 - 1.5 * iqr) | (s > q3 + 1.5 * iqr)
+
+
+def _sgplot_annotate(ax, xs, ys, labels) -> None:
+    """Draw DATALABEL= text next to each (x, y) point."""
+    for x, y, lbl in zip(xs, ys, labels):
+        if pd.isna(x) or pd.isna(y) or pd.isna(lbl):
+            continue
+        if isinstance(lbl, float) and lbl.is_integer():
+            text = str(int(lbl))
+        else:
+            text = str(lbl)
+        ax.annotate(
+            text, (x, y), textcoords="offset points", xytext=(4, 2), fontsize=7
+        )
+
+
 def _sgplot_draw_one(ax, df: pd.DataFrame, p: dict):
     """Draw one parsed SGPLOT-style plot dict onto an existing Axes.
 
@@ -15230,13 +16872,17 @@ def _sgplot_draw_one(ax, df: pd.DataFrame, p: dict):
     caller applies the last non-None pair."""
     kind = p["kind"]
     xlabel = ylabel = None
-    if kind == "scatter":
-        sub = df[[p["x"], p["y"]]].dropna()
-        ax.scatter(sub[p["x"]], sub[p["y"]])
-        xlabel, ylabel = p["x"], p["y"]
-    elif kind == "series":
-        sub = df[[p["x"], p["y"]]].dropna().sort_values(p["x"])
-        ax.plot(sub[p["x"]], sub[p["y"]])
+    if kind in ("scatter", "series"):
+        label_var = p.get("datalabel")
+        cols = [p["x"], p["y"]] + ([label_var] if label_var else [])
+        sub = df[cols].dropna(subset=[p["x"], p["y"]])
+        if kind == "series":
+            sub = sub.sort_values(p["x"])
+            ax.plot(sub[p["x"]], sub[p["y"]])
+        else:
+            ax.scatter(sub[p["x"]], sub[p["y"]])
+        if label_var:
+            _sgplot_annotate(ax, sub[p["x"]], sub[p["y"]], sub[label_var])
         xlabel, ylabel = p["x"], p["y"]
     elif kind == "vbar":
         cat = p["category"]
@@ -15282,22 +16928,40 @@ def _sgplot_draw_one(ax, df: pd.DataFrame, p: dict):
         var = p["var"]
         orientation = "vertical" if kind == "vbox" else "horizontal"
         cat = p.get("category")
+        label_var = p.get("datalabel")
+        keep = [var] + ([cat] if cat else []) + ([label_var] if label_var else [])
+        sub = df[keep].dropna(subset=[var] + ([cat] if cat else []))
         if cat:
-            sub = df[[var, cat]].dropna()
             levels = sorted(sub[cat].unique(), key=str)
-            data = [sub.loc[sub[cat] == lvl, var] for lvl in levels]
+            groups = [sub.loc[sub[cat] == lvl] for lvl in levels]
             tick_labels = [str(lvl) for lvl in levels]
-            ax.boxplot(data, orientation=orientation, tick_labels=tick_labels)
+            ax.boxplot([g[var] for g in groups], orientation=orientation,
+                       tick_labels=tick_labels)
             if kind == "vbox":
                 xlabel, ylabel = cat, var
             else:
                 xlabel, ylabel = var, cat
         else:
-            ax.boxplot(df[var].dropna(), orientation=orientation)
+            groups = [sub]
+            ax.boxplot(sub[var], orientation=orientation)
             if kind == "vbox":
                 ylabel = var
             else:
                 xlabel = var
+        if label_var:
+            # SAS labels the outlier points of a box plot, not every
+            # observation -- the box itself would be unreadable otherwise.
+            # Outliers are the points beyond the same 1.5*IQR fences
+            # matplotlib draws as fliers.
+            for pos, grp in enumerate(groups, start=1):
+                flagged = grp[_sgplot_outlier_mask(grp[var])]
+                if flagged.empty:
+                    continue
+                at = pd.Series([float(pos)] * len(flagged), index=flagged.index)
+                if kind == "vbox":
+                    _sgplot_annotate(ax, at, flagged[var], flagged[label_var])
+                else:
+                    _sgplot_annotate(ax, flagged[var], at, flagged[label_var])
     elif kind == "refline":
         for v in p.get("values", []):
             ax.axvline(v)

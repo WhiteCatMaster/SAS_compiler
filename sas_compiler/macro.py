@@ -51,7 +51,7 @@ _KEYWORDS = {
     "sysfunc", "qsysfunc", "sysevalf", "trim", "qtrim", "left", "qleft",
     "right", "qright", "cmpres", "qcmpres", "compbl", "verify",
     "tranwrd", "repeat", "symexist", "symglobl", "symlocal", "symdel",
-    "symget", "syscall", "include",
+    "symget", "syscall", "include", "datatyp", "isblank", "nobs",
 }
 
 
@@ -686,6 +686,21 @@ class MacroProcessor:
         if wl in ("sysfunc", "qsysfunc"):
             sc.pos = m.end()
             return True, self._do_sysfunc(sc)
+        if wl == "datatyp":
+            sc.pos = m.end()
+            return True, self._do_datatyp(sc)
+        if wl == "isblank":
+            sc.pos = m.end()
+            return True, self._do_isblank(sc)
+        if wl in ("syscall",):
+            sc.pos = m.end()
+            # %SYSCALL is an alias for CALL in a macro context — just evaluate
+            # the argument text without producing output.
+            self._do_str(sc, resolve_inner=True)
+            return True, ""
+        if wl == "nobs":
+            sc.pos = m.end()
+            return True, self._simple_text_func(sc, lambda s: "0")
         if wl in ("then", "else", "end", "mend", "to", "by", "until", "while"):
             # bare occurrence not consumed by a construct above -> stray;
             # treat literally (shouldn't normally happen at top level)
@@ -1119,7 +1134,16 @@ class MacroProcessor:
     # ---------------- %put ----------------
     def _do_put(self, sc: Scanner):
         raw, _ = self._find_top_level(sc, [";"])
-        resolved = self._parse_program(Scanner(raw), stop_at_mend=False, fragment=True)
+        # Handle &=varname syntax: `%put &=myval` → `MYVAL=Hello World`
+        # Also handle multiple items separated by spaces.
+        import re as _re
+        # Replace &=name with NAME=<value>
+        def _expand_eq_ref(m):
+            vname = m.group(1)
+            val = self.get_var(vname)
+            return f"{vname.upper()}={val}"
+        raw_expanded = _re.sub(r'&=([A-Za-z_]\w*)', _expand_eq_ref, raw)
+        resolved = self._parse_program(Scanner(raw_expanded), stop_at_mend=False, fragment=True)
         print(resolved)
         return ""
 
@@ -1225,6 +1249,8 @@ class MacroProcessor:
         delims = parts[2] if len(parts) > 2 else DEFAULT_DELIMITERS
         words = re.split("[" + re.escape(delims) + "]+", s)
         words = [w for w in words if w != ""]
+        if n < 0:
+            n = len(words) + n + 1
         if 1 <= n <= len(words):
             return words[n - 1]
         return ""
@@ -1310,6 +1336,22 @@ class MacroProcessor:
             if len(self.scopes) > 1 and name_l in self.scopes[-1]:
                 del self.scopes[-1][name_l]
         return ""
+
+    def _do_datatyp(self, sc: Scanner) -> str:
+        """Return 'NUMERIC' if argument looks like a number, 'CHAR' otherwise."""
+        inner = self._read_call_args(sc)
+        resolved = self._parse_program(Scanner(inner), stop_at_mend=False, fragment=True).strip()
+        try:
+            float(resolved)
+            return "NUMERIC"
+        except ValueError:
+            return "CHAR"
+
+    def _do_isblank(self, sc: Scanner) -> str:
+        """Return 1 if argument is blank, 0 otherwise."""
+        inner = self._read_call_args(sc)
+        resolved = self._parse_program(Scanner(inner), stop_at_mend=False, fragment=True)
+        return "1" if resolved.strip() == "" else "0"
 
     def _do_symget(self, sc: Scanner) -> str:
         inner = self._read_call_args(sc)
@@ -1700,10 +1742,139 @@ class MacroProcessor:
                 return ""
             s = strip(fargs[0])
             n = int(self._to_num(strip(fargs[1]))) if len(fargs) >= 2 else 0
-            # REPEAT(string, n) is the string repeated n+1 times: "the first
-            # argument appears n + 1 times in the result".
             n = max(0, min(n, 10000))
             return s * (n + 1)
+        if fname in ("missing",) and fargs:
+            v = strip(fargs[0])
+            return "1" if v in ("", ".") else "0"
+        if fname == "fuzz" and fargs:
+            v = self._to_num(strip(fargs[0]))
+            if v is not None:
+                r = round(v)
+                return self._fmt_num(float(r) if abs(v - r) <= 1e-12 else v)
+            return "."
+        if fname in ("sin", "cos", "tan") and fargs:
+            import math as _m
+            v = self._to_num(strip(fargs[0]))
+            if v is not None:
+                fn = getattr(_m, fname)
+                return self._fmt_num(fn(v))
+            return "."
+        if fname in ("asin", "acos", "atan") and fargs:
+            import math as _m
+            v = self._to_num(strip(fargs[0]))
+            if v is not None:
+                fn = getattr(_m, fname)
+                return self._fmt_num(fn(v))
+            return "."
+        if fname == "atan2" and len(fargs) >= 2:
+            import math as _m
+            y = self._to_num(strip(fargs[0]))
+            x = self._to_num(strip(fargs[1]))
+            if y is not None and x is not None:
+                return self._fmt_num(_m.atan2(y, x))
+            return "."
+        if fname in ("erf", "erfc") and fargs:
+            import math as _m
+            v = self._to_num(strip(fargs[0]))
+            if v is not None:
+                return self._fmt_num(_m.erf(v) if fname == "erf" else _m.erfc(v))
+            return "."
+        if fname in ("gamma", "lgamma") and fargs:
+            import math as _m
+            v = self._to_num(strip(fargs[0]))
+            if v is not None:
+                try:
+                    return self._fmt_num(_m.gamma(v) if fname == "gamma" else _m.lgamma(v))
+                except ValueError:
+                    return "."
+            return "."
+        if fname == "probnorm" and fargs:
+            from scipy import stats as _st
+            v = self._to_num(strip(fargs[0]))
+            if v is not None:
+                return self._fmt_num(float(_st.norm.cdf(v)))
+            return "."
+        if fname == "probt" and len(fargs) >= 2:
+            from scipy import stats as _st
+            t = self._to_num(strip(fargs[0]))
+            df = self._to_num(strip(fargs[1]))
+            if t is not None and df is not None:
+                return self._fmt_num(float(_st.t.cdf(t, df=df)))
+            return "."
+        if fname == "probchi" and len(fargs) >= 2:
+            from scipy import stats as _st
+            x = self._to_num(strip(fargs[0]))
+            df = self._to_num(strip(fargs[1]))
+            if x is not None and df is not None:
+                return self._fmt_num(float(_st.chi2.cdf(x, df=df)))
+            return "."
+        if fname == "tinv" and len(fargs) >= 2:
+            from scipy import stats as _st
+            p = self._to_num(strip(fargs[0]))
+            df = self._to_num(strip(fargs[1]))
+            if p is not None and df is not None:
+                return self._fmt_num(float(_st.t.ppf(p, df=df)))
+            return "."
+        if fname == "cinv" and len(fargs) >= 2:
+            from scipy import stats as _st
+            p = self._to_num(strip(fargs[0]))
+            df = self._to_num(strip(fargs[1]))
+            if p is not None and df is not None:
+                return self._fmt_num(float(_st.chi2.ppf(p, df=df)))
+            return "."
+        if fname == "zinv" and fargs:
+            from scipy import stats as _st
+            p = self._to_num(strip(fargs[0]))
+            if p is not None:
+                return self._fmt_num(float(_st.norm.ppf(p)))
+            return "."
+        if fname in ("qtr",) and fargs:
+            d = self._sas_days_to_date(strip(fargs[0]))
+            if d:
+                return str((d.month - 1) // 3 + 1)
+            return "."
+        if fname in ("weekday",) and fargs:
+            d = self._sas_days_to_date(strip(fargs[0]))
+            if d:
+                return str(d.isoweekday() % 7 + 1)
+            return "."
+        if fname in ("soundex",) and fargs:
+            s = strip(fargs[0])
+            if not s: return ""
+            s = ''.join(c for c in s if c.isalpha())
+            if not s: return ""
+            code = s[0].upper()
+            tbl = {'B':1,'F':1,'P':1,'V':1,'C':2,'G':2,'J':2,'K':2,'Q':2,'S':2,'X':2,'Z':2,
+                   'D':3,'T':3,'L':4,'M':5,'N':5,'R':6}
+            prev = tbl.get(s[0].upper(), 0)
+            for c in s[1:]:
+                d2 = tbl.get(c.upper(), 0)
+                if d2 and d2 != prev:
+                    code += str(d2)
+                    if len(code) == 4: break
+                prev = d2 if d2 else prev
+            return code.ljust(4, '0')
+        if fname in ("anyalpha", "anydigit", "anyspace") and fargs:
+            import string
+            t = strip(fargs[0])
+            tests = {"anyalpha": str.isalpha, "anydigit": str.isdigit,
+                     "anyspace": str.isspace}
+            fn = tests[fname]
+            for i, c in enumerate(t):
+                if fn(c):
+                    return str(i + 1)
+            return "0"
+        if fname in ("notalpha", "notdigit", "notspace") and fargs:
+            import string
+            t = strip(fargs[0])
+            tests = {"notalpha": str.isalpha, "notdigit": str.isdigit,
+                     "notspace": str.isspace}
+            fn = tests[fname.replace("not", "")]
+            for i, c in enumerate(t):
+                if not fn(c):
+                    return str(i + 1)
+            return "0"
         # unrecognized: best-effort passthrough of the raw call text
         return resolved
 

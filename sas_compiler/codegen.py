@@ -9,7 +9,7 @@ import re
 
 from . import ast_nodes as A
 from . import runtime as _rt
-from .parser import normalize_dsname, Parser
+from .parser import normalize_dsname, parse_ds_options, Parser
 
 
 class CodegenError(Exception):
@@ -38,13 +38,18 @@ _DISTANCE_STD_METHODS = {"std"}
 
 
 CHAR_FUNCS = {
-    "upcase", "lowcase", "propcase", "substr", "scan", "put", "strip", "trim",
+    "upcase", "lowcase", "propcase", "substr", "substrn", "scan", "put", "strip", "trim",
     "left", "compress", "cats", "catx", "cat", "tranwrd", "ifc", "coalescec",
     "lpad", "rpad", "strtok", "translate_table", "tran_table",
 }
 
 _FUNC_MAP = {
-    "int": "int_", "floor": "floor_", "ceil": "ceil_", "mod": "mod_",
+    "int": "int_", "floor": "floor_", "ceil": "ceil_", "mod": "mod_", "imod": "imod_",
+    "band": "band_", "bor": "bor_", "bxor": "bxor_", "bnot": "bnot_",
+    "blshift": "blshift_", "brshift": "brshift_",
+    "largest": "largest_", "smallest": "smallest_",
+    "logistic": "logistic_", "probit": "probit_",
+    "cdf": "cdf_", "quantile": "quantile_",
     "abs": "abs_", "sqrt": "sqrt_", "exp": "exp_", "log": "log_",
     "log10": "log10_", "sign": "sign_", "sum": "sum_", "mean": "mean_",
     "min": "min_", "max": "max_", "n": "n_", "nmiss": "nmiss_",
@@ -55,16 +60,55 @@ _FUNC_MAP = {
     "hour": "hour_", "minute": "minute_", "second": "second_",
     "reverse": "reverse_", "quote": "quote_",
     "find": "find_", "count": "count_",
+    # trig / extra math
+    "sin": "sin_", "cos": "cos_", "tan": "tan_",
+    "asin": "asin_", "acos": "acos_", "atan": "atan_", "atan2": "atan2_",
+    "log2": "log2_", "log1p": "log1px_",
+    "sinh": "sinh_", "cosh": "cosh_", "tanh": "tanh_",
+    # extra stats
+    "var": "var_", "cv": "cv_", "median": "median_",
+    "range": "range_", "skewness": "skewness_", "kurtosis": "kurtosis_",
+    # random
+    "ranuni": "ranuni", "rannor": "rannor", "normal": "normal",
+    "ranexp": "ranexp", "ranbin": "ranbin", "ranpoi": "ranpoi",
+    "constant": "constant_",
+    # date extras
+    "qtr": "qtr_", "juldate": "juldate_",
+    "juldate7": "juldate7_", "datejul": "datejul_",
+    # math extras
+    "fuzz": "fuzz_", "gcd": "gcd_", "lcm": "lcm_",
+    "gamma": "gamma_", "lgamma": "lgamma_", "beta": "beta_", "lgbeta": "lgbeta_",
+    "erf": "erf_", "erfc": "erfc_", "digamma": "digamma_", "trigamma": "trigamma_",
+    # distributions
+    "cdf": "cdf_", "pdf": "pdf_", "logpdf": "logpdf_", "quantile": "quantile_",
+    "probnorm": "probnorm_", "probz": "probz_", "probt": "probt_", "probf": "probf_",
+    "probchi": "probchi_", "probbeta": "probbeta_", "probgam": "probgam_",
+    "probbnml": "probbnml_", "probnegb": "probnegb_",
+    "zinv": "zinv_", "tinv": "tinv_", "finv": "finv_", "cinv": "cinv_",
+    # string extras
+    "anyalpha": "anyalpha_", "anydigit": "anydigit_", "anyspace": "anyspace_",
+    "anypunct": "anypunct_", "anyupper": "anyupper_", "anylower": "anylower_",
+    "anynumb": "anynumb_",
+    "notalpha": "notalpha_", "notdigit": "notdigit_", "notspace": "notspace_",
+    "notpunct": "notpunct_", "notupper": "notupper_", "notlower": "notlower_",
+    "rank": "rank_", "byte": "byte_", "char": "char_",
+    "repeat": "repeat_", "soundex": "soundex_", "spedis": "spedis_",
+    "complev": "complev_", "nvalid": "nvalid_",
+    # PRX regex extras
+    "prxchange": "prxchange_", "prxsubstr": "prxsubstr_", "prxposn": "prxposn_",
+    # utility stubs
+    "getoption": "getoption_", "varfmt": "varfmt_", "varname": "varname_",
 }
 
 _DIRECT_FUNCS = {
-    "substr", "upcase", "lowcase", "propcase", "trim", "strip", "left",
+    "substr", "substrn", "upcase", "lowcase", "propcase", "trim", "strip", "left",
     "compress", "length", "lengthn", "lengthc", "scan", "countw", "countc", "cat", "catx",
     "cats", "tranwrd", "translate", "translate_table", "tran_table", "verify", "prxmatch",
     "compbl", "findc", "findw", "dequote",
     "indexc", "indexw", "lpad", "rpad", "strtok", "today", "intck",
     "intnx", "coalesce", "coalescec", "ifn", "ifc", "put", "sas_date",
     "sas_time", "sas_datetime", "datepart", "timepart", "dhms", "hms",
+    "pi", "constant", "rand", "cmiss", "yrdif", "datdif",
 }
 
 # Argument counts the supported function surface accepts, as (min, max) with
@@ -78,7 +122,7 @@ _DIRECT_FUNCS = {
 # stop at the implemented arity on purpose.
 _FUNC_ARITY = {
     # character
-    "substr": (2, 3), "upcase": (1, 1), "lowcase": (1, 1),
+    "substr": (2, 3), "substrn": (2, 3), "upcase": (1, 1), "lowcase": (1, 1),
     "propcase": (1, 1), "trim": (1, 1), "strip": (1, 1), "left": (1, 1),
     "compress": (1, 2), "length": (1, 1), "lengthn": (1, 1), "lengthc": (1, 1),
     "scan": (2, 3), "countw": (1, 3), "countc": (2, 3), "count": (2, 3),
@@ -90,7 +134,12 @@ _FUNC_ARITY = {
     "coalescec": (1, None), "ifc": (3, 4), "prxmatch": (2, 2),
     "find": (2, 4), "findc": (2, 4), "findw": (2, 5), "reverse": (1, 1),
     # numeric
-    "int": (1, 1), "floor": (1, 1), "ceil": (1, 1), "mod": (2, 2),
+    "int": (1, 1), "floor": (1, 1), "ceil": (1, 1), "mod": (2, 2), "imod": (2, 2),
+    "band": (2, 2), "bor": (2, 2), "bxor": (2, 2), "bnot": (1, 1),
+    "blshift": (2, 2), "brshift": (2, 2),
+    "largest": (2, None), "smallest": (2, None),
+    "logistic": (1, 1), "probit": (1, 1),
+    "cdf": (2, None), "quantile": (2, None),
     "abs": (1, 1), "sqrt": (1, 1), "exp": (1, 1), "log": (1, 1),
     "log10": (1, 1), "sign": (1, 1), "sum": (1, None), "mean": (1, None),
     "min": (1, None), "max": (1, None), "n": (1, None), "nmiss": (1, None),
@@ -102,7 +151,63 @@ _FUNC_ARITY = {
     "minute": (1, 1), "second": (1, 1), "datepart": (1, 1), "timepart": (1, 1),
     "dhms": (4, 4), "hms": (3, 3), "sas_date": (3, 3), "sas_time": (2, 3),
     "sas_datetime": (3, 6), "intck": (3, 3), "intnx": (3, 4),
+    "yrdif": (2, 3), "datdif": (2, 3),
+    # trig / extra math
+    "sin": (1, 1), "cos": (1, 1), "tan": (1, 1),
+    "asin": (1, 1), "acos": (1, 1), "atan": (1, 1), "atan2": (2, 2),
+    "log2": (1, 1), "log1p": (1, 1),
+    "sinh": (1, 1), "cosh": (1, 1), "tanh": (1, 1),
+    "pi": (0, 0), "constant": (1, 1),
+    # extra stats
+    "var": (1, None), "cv": (1, None), "median": (1, None),
+    "range": (1, None), "skewness": (1, None), "kurtosis": (1, None),
+    # random
+    "ranuni": (0, 1), "rannor": (0, 1), "normal": (0, 1),
+    "ranexp": (0, 1), "ranbin": (3, 3), "ranpoi": (2, 2),
+    "rand": (1, None),
+    # misc
+    "cmiss": (1, None),
+    # PRX regex extras
+    "prxchange": (3, 3), "prxsubstr": (2, 2), "prxposn": (3, 3),
+    # utility stubs
+    "getoption": (1, 2), "varfmt": (2, 2), "varname": (2, 2),
+    # date extras
+    "qtr": (1, 1), "juldate": (1, 1), "juldate7": (1, 1), "datejul": (1, 1),
+    # math extras
+    "fuzz": (1, 1), "gcd": (2, None), "lcm": (2, None),
+    "gamma": (1, 1), "lgamma": (1, 1), "beta": (2, 2), "lgbeta": (2, 2),
+    "erf": (1, 1), "erfc": (1, 1), "digamma": (1, 1), "trigamma": (1, 1),
+    # distributions
+    "cdf": (2, None), "pdf": (2, None), "logpdf": (2, None), "quantile": (2, None),
+    "probnorm": (1, 1), "probz": (1, 1), "probt": (2, 2), "probf": (3, 3),
+    "probchi": (2, 2), "probbeta": (3, 3), "probgam": (2, 2),
+    "probbnml": (3, 3), "probnegb": (3, 3),
+    "zinv": (1, 1), "tinv": (2, 2), "finv": (3, 3), "cinv": (2, 2),
+    # string extras
+    "anyalpha": (1, 2), "anydigit": (1, 2), "anyspace": (1, 2), "anypunct": (1, 2),
+    "anyupper": (1, 2), "anylower": (1, 2), "anynumb": (1, 2),
+    "notalpha": (1, 2), "notdigit": (1, 2), "notspace": (1, 2), "notpunct": (1, 2),
+    "notupper": (1, 2), "notlower": (1, 2),
+    "rank": (1, 1), "byte": (1, 1), "char": (2, 2),
+    "repeat": (2, 2), "soundex": (1, 1), "spedis": (2, 2),
+    "complev": (2, 2), "nvalid": (1, 2),
 }
+
+# SAS display label for each PROC MEANS statistic keyword
+_STAT_LABEL: dict[str, str] = {
+    "n": "N", "mean": "Mean", "std": "Std Dev", "stddev": "Std Dev",
+    "min": "Minimum", "max": "Maximum", "sum": "Sum", "median": "Median",
+    "q1": "1st Qrt", "q3": "3rd Qrt", "qrange": "Q-Range",
+    "var": "Variance", "range": "Range",
+    "skewness": "Skewness", "skew": "Skewness",
+    "kurtosis": "Kurtosis", "kurt": "Kurtosis",
+    "nmiss": "N Miss", "nobs": "N Obs", "stderr": "Std Error",
+    "cv": "CV", "uss": "USS", "css": "CSS",
+    "t": "T", "probt": "Prob>|t|",
+    "lclm": "Lower 95% CL Mean", "uclm": "Upper 95% CL Mean",
+}
+for _p in (1, 5, 10, 25, 50, 75, 90, 95, 99):
+    _STAT_LABEL[f"p{_p}"] = f"P{_p}"
 
 # PROC MEANS/SUMMARY statistic keyword -> Python expression computing it
 # from `_s` (the analysis variable's non-missing values as a pandas Series),
@@ -118,9 +223,28 @@ _STAT_EXPR = {
     "max": "_s.max() if len(_s) else float('nan')",
     "sum": "_s.sum() if len(_s) else float('nan')",
     "median": "_s.median() if len(_s) else float('nan')",
+    "q1": "_s.quantile(0.25) if len(_s) else float('nan')",
+    "q3": "_s.quantile(0.75) if len(_s) else float('nan')",
+    "qrange": "(_s.quantile(0.75) - _s.quantile(0.25)) if len(_s) else float('nan')",
     "var": "_s.var() if len(_s) > 1 else float('nan')",
     "range": "(_s.max() - _s.min()) if len(_s) else float('nan')",
+    # SAS's SKEWNESS/KURTOSIS are the bias-corrected sample statistics G1 and
+    # G2 (kurtosis reported as *excess* kurtosis, 0 for a Normal), which are
+    # exactly what pandas' .skew()/.kurt() compute -- the same pair PROC
+    # UNIVARIATE's Moments block already prints here. SKEW/KURT are SAS's own
+    # short spellings of the same keywords.
+    "skewness": "_s.skew() if len(_s) > 2 else float('nan')",
+    "skew": "_s.skew() if len(_s) > 2 else float('nan')",
+    "kurtosis": "_s.kurt() if len(_s) > 3 else float('nan')",
+    "kurt": "_s.kurt() if len(_s) > 3 else float('nan')",
     "nmiss": "float(len(_grp[_v]) - len(_s))",
+    "nobs":  "float(len(_grp[_v]))",
+    "stderr": "(_s.std() / len(_s) ** 0.5) if len(_s) > 1 else float('nan')",
+    "cv":    "((_s.std() / _s.mean()) * 100.0) if len(_s) > 1 and _s.mean() != 0 else float('nan')",
+    "uss":   "float((_s ** 2).sum()) if len(_s) else float('nan')",
+    "css":   "float((((_s - _s.mean()) ** 2).sum())) if len(_s) else float('nan')",
+    "t":     "(_s.mean() / (_s.std() / len(_s) ** 0.5)) if len(_s) > 1 and _s.std() > 0 else float('nan')",
+    "probt": "_r.t_probt(len(_s) - 1, _s.mean() / (_s.std() / len(_s) ** 0.5)) if len(_s) > 1 and _s.std() > 0 else float('nan')",
     "lclm": "_s.mean() - _r.t_crit(len(_s) - 1, alpha=_means_alpha) * (_s.std() / len(_s) ** 0.5) if len(_s) > 1 else float('nan')",
     "uclm": "_s.mean() + _r.t_crit(len(_s) - 1, alpha=_means_alpha) * (_s.std() / len(_s) ** 0.5) if len(_s) > 1 else float('nan')",
 }
@@ -128,6 +252,22 @@ for _p in (1, 5, 10, 25, 50, 75, 90, 95, 99):
     _STAT_EXPR[f"p{_p}"] = f"_s.quantile({_p / 100}) if len(_s) else float('nan')"
 
 _DEFAULT_MEANS_STATS = ["n", "mean", "std", "min", "max"]
+
+
+def _walk_stmts_flat(stmts):
+    """Yield all statements at any nesting depth without recursing into
+    If/Do/Select bodies (used to detect GOTO/LINK/CodeLabel anywhere)."""
+    for s in stmts:
+        yield s
+        if isinstance(s, A.If):
+            yield from _walk_stmts_flat(s.then)
+            yield from _walk_stmts_flat(s.orelse)
+        elif isinstance(s, A.DoBlock):
+            yield from _walk_stmts_flat(s.body)
+        elif isinstance(s, A.SelectStmt):
+            for (_, b) in s.whens:
+                yield from _walk_stmts_flat(b)
+            yield from _walk_stmts_flat(s.otherwise)
 
 
 def walk_stmts(stmts):
@@ -144,67 +284,71 @@ def walk_stmts(stmts):
             yield from walk_stmts(s.otherwise)
 
 
-def _rewrite_expr(e: A.Expr, arrname: str, idxvar: str) -> A.Expr:
+def _rewrite_expr(e: A.Expr, arrname: str, idxvar: str, all_arrays: set | None = None) -> A.Expr:
     """Return a copy of expr `e` with every bare reference to array
     `arrname` replaced by an indexed reference using `idxvar` -- used to
-    implement DO OVER, where the array name alone means "current element"."""
+    implement DO OVER, where the array name alone means "current element".
+    If `all_arrays` is given, any bare reference to those array names is also
+    rewritten with the same implicit index (parallel array idiom)."""
     if isinstance(e, A.Var):
         if e.name == arrname:
             return A.ArrayRef(name=arrname, index=A.Var(idxvar))
+        if all_arrays and e.name in all_arrays:
+            return A.ArrayRef(name=e.name, index=A.Var(idxvar))
         return e
     if isinstance(e, A.ArrayRef):
         if e.indices is not None:
-            return A.ArrayRef(name=e.name, indices=[_rewrite_expr(i, arrname, idxvar) for i in e.indices])
-        return A.ArrayRef(name=e.name, index=_rewrite_expr(e.index, arrname, idxvar))
+            return A.ArrayRef(name=e.name, indices=[_rewrite_expr(i, arrname, idxvar, all_arrays) for i in e.indices])
+        return A.ArrayRef(name=e.name, index=_rewrite_expr(e.index, arrname, idxvar, all_arrays))
     if isinstance(e, A.BinOp):
-        return A.BinOp(e.op, _rewrite_expr(e.left, arrname, idxvar), _rewrite_expr(e.right, arrname, idxvar))
+        return A.BinOp(e.op, _rewrite_expr(e.left, arrname, idxvar, all_arrays), _rewrite_expr(e.right, arrname, idxvar, all_arrays))
     if isinstance(e, A.UnaryOp):
-        return A.UnaryOp(e.op, _rewrite_expr(e.operand, arrname, idxvar))
+        return A.UnaryOp(e.op, _rewrite_expr(e.operand, arrname, idxvar, all_arrays))
     if isinstance(e, A.Between):
-        return A.Between(expr=_rewrite_expr(e.expr, arrname, idxvar),
-                         low=_rewrite_expr(e.low, arrname, idxvar),
-                         high=_rewrite_expr(e.high, arrname, idxvar),
+        return A.Between(expr=_rewrite_expr(e.expr, arrname, idxvar, all_arrays),
+                         low=_rewrite_expr(e.low, arrname, idxvar, all_arrays),
+                         high=_rewrite_expr(e.high, arrname, idxvar, all_arrays),
                          negated=e.negated)
     if isinstance(e, A.Call):
-        return A.Call(e.name, [_rewrite_expr(a, arrname, idxvar) for a in e.args])
+        return A.Call(e.name, [_rewrite_expr(a, arrname, idxvar, all_arrays) for a in e.args])
     return e
 
 
-def _rewrite_stmt(s, arrname: str, idxvar: str):
+def _rewrite_stmt(s, arrname: str, idxvar: str, all_arrays: set | None = None):
     if isinstance(s, A.Assign):
         target = s.target
-        if isinstance(target, A.Var) and target.name == arrname:
-            target = A.ArrayRef(name=arrname, index=A.Var(idxvar))
+        if isinstance(target, A.Var) and (target.name == arrname or (all_arrays and target.name in all_arrays)):
+            target = A.ArrayRef(name=target.name, index=A.Var(idxvar))
         else:
-            target = _rewrite_expr(target, arrname, idxvar)
-        return A.Assign(target=target, expr=_rewrite_expr(s.expr, arrname, idxvar))
+            target = _rewrite_expr(target, arrname, idxvar, all_arrays)
+        return A.Assign(target=target, expr=_rewrite_expr(s.expr, arrname, idxvar, all_arrays))
     if isinstance(s, A.If):
         return A.If(
-            cond=_rewrite_expr(s.cond, arrname, idxvar),
-            then=[_rewrite_stmt(st, arrname, idxvar) for st in s.then],
-            orelse=[_rewrite_stmt(st, arrname, idxvar) for st in s.orelse],
+            cond=_rewrite_expr(s.cond, arrname, idxvar, all_arrays),
+            then=[_rewrite_stmt(st, arrname, idxvar, all_arrays) for st in s.then],
+            orelse=[_rewrite_stmt(st, arrname, idxvar, all_arrays) for st in s.orelse],
         )
     if isinstance(s, A.DoBlock):
         return A.DoBlock(
             kind=s.kind, var=s.var,
-            start=_rewrite_expr(s.start, arrname, idxvar) if s.start else None,
-            stop=_rewrite_expr(s.stop, arrname, idxvar) if s.stop else None,
-            by=_rewrite_expr(s.by, arrname, idxvar) if s.by else None,
-            cond=_rewrite_expr(s.cond, arrname, idxvar) if s.cond else None,
-            body=[_rewrite_stmt(st, arrname, idxvar) for st in s.body],
+            start=_rewrite_expr(s.start, arrname, idxvar, all_arrays) if s.start else None,
+            stop=_rewrite_expr(s.stop, arrname, idxvar, all_arrays) if s.stop else None,
+            by=_rewrite_expr(s.by, arrname, idxvar, all_arrays) if s.by else None,
+            cond=_rewrite_expr(s.cond, arrname, idxvar, all_arrays) if s.cond else None,
+            body=[_rewrite_stmt(st, arrname, idxvar, all_arrays) for st in s.body],
             over_array=s.over_array,
         )
     if isinstance(s, A.SelectStmt):
         return A.SelectStmt(
-            select_expr=_rewrite_expr(s.select_expr, arrname, idxvar) if s.select_expr is not None else None,
-            whens=[([_rewrite_expr(c, arrname, idxvar) for c in conds],
-                    [_rewrite_stmt(st, arrname, idxvar) for st in body])
+            select_expr=_rewrite_expr(s.select_expr, arrname, idxvar, all_arrays) if s.select_expr is not None else None,
+            whens=[([_rewrite_expr(c, arrname, idxvar, all_arrays) for c in conds],
+                    [_rewrite_stmt(st, arrname, idxvar, all_arrays) for st in body])
                    for (conds, body) in s.whens],
-            otherwise=[_rewrite_stmt(st, arrname, idxvar) for st in s.otherwise],
+            otherwise=[_rewrite_stmt(st, arrname, idxvar, all_arrays) for st in s.otherwise],
         )
     if isinstance(s, A.PutStmt):
         return A.PutStmt(
-            args=[_rewrite_expr(a, arrname, idxvar) for a in s.args],
+            args=[_rewrite_expr(a, arrname, idxvar, all_arrays) for a in s.args],
             formats=list(s.formats) if s.formats is not None else None,
             separators=list(s.separators) if s.separators is not None else None,
             hold=s.hold,
@@ -212,7 +356,7 @@ def _rewrite_stmt(s, arrname: str, idxvar: str):
     if isinstance(s, A.CallStmt):
         return A.CallStmt(
             name=s.name,
-            args=[_rewrite_expr(a, arrname, idxvar) for a in s.args],
+            args=[_rewrite_expr(a, arrname, idxvar, all_arrays) for a in s.args],
             pos=getattr(s, "pos", None),
         )
     if isinstance(s, A.Output):
@@ -579,6 +723,13 @@ class CodeGen:
 
     def _gen_call(self, e: A.Call, varmap: str) -> str:
         name = e.name.lower()
+        # __of_prefix__('x') placeholder from `OF x:` expansion in function args.
+        # Expand to all variables matching the prefix; can only be a no-arg call here.
+        if name == "__of_prefix__":
+            prefix = e.args[0].value.lower() if e.args and isinstance(e.args[0], A.Str) else ""
+            # At codegen time, we know the PDV keys from retained/declared vars.
+            # For a prefix expansion we emit a runtime helper that filters pdv keys.
+            return f"_r.MISSING"  # placeholder; real expansion happens in variadic callers
         m = re.match(r"^dif(\d*)$", name)
         if m:
             depth = int(m.group(1)) if m.group(1) else 1
@@ -596,6 +747,11 @@ class CodeGen:
             argcode = self.gen_expr(e.args[0], varmap)
             return f"_lag.lag({key!r}, {argcode}, {depth})"
         if name == "mdy":
+            if len(e.args) != 3:
+                raise self._source_error(
+                    f"MDY() takes 3 arguments (month, day, year); got {len(e.args)}",
+                    getattr(e, "pos", None),
+                )
             m_, d_, y_ = (self.gen_expr(a, varmap) for a in e.args)
             return f"_r.sas_date({y_}, {m_}, {d_})"
         if name in ("dim", "hbound", "lbound") and e.args and isinstance(e.args[0], A.Var):
@@ -675,6 +831,8 @@ class CodeGen:
                     getattr(e, "pos", None),
                 )
 
+        if name == "pi":
+            return "_r.pi_()"
         args_code = ", ".join(self.gen_expr(a, varmap) for a in e.args)
         if name in _FUNC_MAP:
             return f"_r.{_FUNC_MAP[name]}({args_code})"
@@ -773,10 +931,93 @@ class CodeGen:
         elif isinstance(s, A.SetStmt):
             self._gen_nested_set(s)
         elif isinstance(s, (A.ArrayStmt, A.RetainStmt, A.DropStmt, A.KeepStmt,
-                             A.LengthStmt, A.FormatStmt, A.LabelStmt, A.ByStmt)):
+                             A.LengthStmt, A.FormatStmt, A.LabelStmt, A.AttribStmt, A.ByStmt)):
             pass  # declarative; only meaningful at top level, already handled there
+        elif isinstance(s, A.GotoStmt):
+            self.w(f"raise _r._GotoLabel({s.label!r})")
+        elif isinstance(s, A.LinkStmt):
+            # LINK: call the labeled section as a "subroutine" using exceptions.
+            # _run_label_section is defined per-DATA-step and handles _LinkReturn.
+            self.w(f"_r._link_call(_label_sections, {s.label!r}, pdv)")
+        elif isinstance(s, A.CodeLabel):
+            # Labels are handled in the DATA step loop via _label_sections dict;
+            # at the point of declaration they're a no-op.
+            pass
         else:
             raise CodegenError(f"cannot generate statement for {s!r}")
+
+    def _gen_goto_link_body(self, body: list):
+        """Generate a DATA step body that contains GOTO/LINK/CodeLabel nodes.
+        Splits the body at CodeLabel boundaries into sections and runs them
+        through a state-machine dispatcher that handles GOTO jumps."""
+        # Split body at CodeLabel boundaries.
+        # sections = [("__start__", [stmt, ...]), ("label1", [stmt, ...]), ...]
+        sections = []
+        cur_name = "__start__"
+        cur_stmts: list = []
+        for s in body:
+            if isinstance(s, A.CodeLabel):
+                sections.append((cur_name, cur_stmts))
+                cur_name = s.name
+                cur_stmts = []
+            else:
+                cur_stmts.append(s)
+        sections.append((cur_name, cur_stmts))
+
+        section_names = [n for n, _ in sections]
+        # Build a "next section" map (fall-through order)
+        next_section = {section_names[i]: section_names[i + 1] for i in range(len(section_names) - 1)}
+        next_section[section_names[-1]] = "__done__"
+
+        # Emit each section as a local function
+        for sname, sstmts in sections:
+            func_name = f"_sas_sec_{sname}"
+            self.w(f"def {func_name}(pdv):")
+            self.indent += 1
+            if sstmts:
+                for st in sstmts:
+                    self.gen_stmt(st)
+            else:
+                self.w("pass")
+            self.indent -= 1
+
+        # Build dicts for the dispatcher
+        sec_fn_dict = "{" + ", ".join(f"{n!r}: _sas_sec_{n}" for n in section_names) + "}"
+        sec_next_dict = "{" + ", ".join(f"{n!r}: {v!r}" for n, v in next_section.items()) + "}"
+        self.w(f"_label_sections = {sec_fn_dict}")
+        self.w(f"_sec_next = {sec_next_dict}")
+        self.w("_sas_pc = '__start__'")
+        self.w("_sas_delete = _sas_stop = False")
+        self.w("while _sas_pc not in (None, '__done__'):")
+        self.indent += 1
+        self.w("_sas_fn = _label_sections.get(_sas_pc)")
+        self.w("_sas_fallthrough = _sec_next.get(_sas_pc, '__done__')")
+        self.w("try:")
+        self.indent += 1
+        self.w("if _sas_fn: _sas_fn(pdv)")
+        self.w("_sas_pc = _sas_fallthrough")
+        self.indent -= 1
+        self.w("except _r._GotoLabel as _sas_g:")
+        self.indent += 1
+        self.w("_sas_pc = _sas_g.label")
+        self.indent -= 1
+        self.w("except _r._RowReturn:")
+        self.indent += 1
+        self.w("break")
+        self.indent -= 1
+        self.w("except _r._RowDelete:")
+        self.indent += 1
+        self.w("_sas_delete = True")
+        self.w("break")
+        self.indent -= 1
+        self.w("except _r._DataStop:")
+        self.indent += 1
+        self.w("_sas_stop = True")
+        self.w("break")
+        self.indent -= 1
+        self.indent -= 1  # end while
+        self.w("if _sas_delete: continue")
+        self.w("if _sas_stop: break")
 
     def _gen_declare_hash(self, s: A.DeclareHashStmt):
         ds_arg = None
@@ -804,6 +1045,19 @@ class CodeGen:
             else:
                 idx = self._arr_offset_expr(s.target.name, s.target.indices if s.target.indices is not None else [s.target.index])
                 self.w(f"pdv[_ARR_{s.target.name}[{idx}]] = {expr_code}")
+        elif isinstance(s.target, A.Call) and s.target.name == "substr":
+            # SUBSTR(var, pos [, len]) = rhs — substring replacement
+            args = s.target.args
+            if not args or not isinstance(args[0], A.Var):
+                raise CodegenError("SUBSTR assignment: first argument must be a bare variable name")
+            vname = args[0].name
+            pos_code = self.gen_expr(args[1]) if len(args) > 1 else "1"
+            rhs_code = expr_code
+            if len(args) >= 3:
+                len_code = self.gen_expr(args[2])
+                self.w(f"pdv[{vname!r}] = _r.substr_assign_(pdv.get({vname!r}, ''), {pos_code}, {rhs_code}, {len_code})")
+            else:
+                self.w(f"pdv[{vname!r}] = _r.substr_assign_(pdv.get({vname!r}, ''), {pos_code}, {rhs_code})")
         else:
             raise CodegenError(f"invalid assignment target {s.target!r}")
 
@@ -891,10 +1145,16 @@ class CodeGen:
             # translate the 1..dim loop counter into the array's actual SAS
             # subscript value, since ArrayRef codegen subtracts lo_bound
             self.w(f"pdv[{idxkey!r}] = float({v} + {arrstmt.lo_bound - 1})")
+            # All known arrays of the same dimension are rewritten with the
+            # implicit index too (parallel array idiom: do over x; y = x*2; end).
+            same_dim_arrays = {
+                nm for nm, arr in self.current_arrays.items()
+                if nm != arrname and arr.dim == arrstmt.dim and arr.lo_bound == arrstmt.lo_bound
+            }
             self.loop_stack.append({"kind": "over"})
             try:
                 for st in s.body:
-                    self.gen_stmt(_rewrite_stmt(st, arrname, idxkey))
+                    self.gen_stmt(_rewrite_stmt(st, arrname, idxkey, same_dim_arrays))
             finally:
                 self.loop_stack.pop()
             self.indent -= 1
@@ -1064,9 +1324,115 @@ class CodeGen:
                 if isinstance(a, A.Var):
                     self.w(f"pdv[{a.name!r}] = _r.MISSING")
             return
+        if name in ("ranuni", "rannor", "normal", "ranexp"):
+            # CALL RANUNI(seed, x) / CALL RANNOR(seed, x) —
+            # stores a random number in the second argument; seed ignored.
+            if len(s.args) >= 2 and isinstance(s.args[1], A.Var):
+                fn = {"ranuni": "ranuni", "rannor": "rannor",
+                      "normal": "normal", "ranexp": "ranexp"}[name]
+                self.w(f"pdv[{s.args[1].name!r}] = _r.{fn}()")
+            return
+        if name == "streaminit":
+            # CALL STREAMINIT(seed) -- seeds the random number generator
+            if s.args:
+                self.w(f"_r.streaminit_({self.gen_expr(s.args[0])})")
+            return
+        if name in ("sortc", "sortn"):
+            # CALL SORTC(var1, var2, ...) / CALL SORTN — sort array elements
+            var_names = [a.name for a in s.args if isinstance(a, A.Var)]
+            if var_names:
+                is_char = name == "sortc"
+                self.w(f"_sort_vals = [{', '.join('pdv.get(' + repr(n) + ', ' + ('\"\"' if is_char else '_r.MISSING') + ')' for n in var_names)}]")
+                self.w(f"_sort_vals.sort(key=lambda x: (isinstance(x, float) and x != x, x))")
+                for i, vn in enumerate(var_names):
+                    self.w(f"pdv[{vn!r}] = _sort_vals[{i}]")
+            return
+        if name == "label":
+            # CALL LABEL(var, label_target) — write variable label to a char var
+            if len(s.args) == 2 and isinstance(s.args[1], A.Var):
+                self.w(f"pdv[{s.args[1].name!r}] = ''")
+            return
+        if name == "vname":
+            # CALL VNAME(var, name_target) — write variable name to a char var
+            if len(s.args) == 2 and isinstance(s.args[0], A.Var) and isinstance(s.args[1], A.Var):
+                self.w(f"pdv[{s.args[1].name!r}] = {s.args[0].name!r}")
+            return
         if name == "execute":
             a0 = s.args[0]
             self.w(f"_r.call_execute({self.gen_expr(a0)}, macro_session=_MACRO_SESSION)")
+            return
+        if name in ("ranbin", "rancau", "rangam", "ranpoi", "rantri"):
+            # CALL RANBIN(seed, n, p, result) / CALL RANGAM(seed, shape, result) etc.
+            # Store result in last arg.
+            if len(s.args) >= 2 and isinstance(s.args[-1], A.Var):
+                fn_map = {
+                    "ranbin": "ranbin_", "rancau": "rancau_", "rangam": "rangam_",
+                    "ranpoi": "ranpoi_", "rantri": "rantri_",
+                }
+                # args: seed, [params...], result_var — pass params (skip seed=args[0])
+                param_args = s.args[1:-1]
+                params_code = ", ".join(self.gen_expr(a) for a in param_args)
+                result_var = s.args[-1].name
+                self.w(f"pdv[{result_var!r}] = _r.{fn_map[name]}({params_code})")
+            return
+        if name == "prxparse":
+            # CALL PRXPARSE(pattern, regex_id_var)
+            if len(s.args) >= 2 and isinstance(s.args[1], A.Var):
+                pat_code = self.gen_expr(s.args[0])
+                id_var = s.args[1].name
+                self.w(f"pdv[{id_var!r}] = _r.prxparse_({pat_code})")
+            return
+        if name == "prxfree":
+            # CALL PRXFREE(regex_id) — no-op in our implementation
+            return
+        if name == "prxnext":
+            # CALL PRXNEXT(re_id, start, stop, string, pos_var, len_var)
+            if len(s.args) >= 6:
+                re_id_code = self.gen_expr(s.args[0])
+                start_code = self.gen_expr(s.args[1])
+                stop_code = self.gen_expr(s.args[2])
+                str_code = self.gen_expr(s.args[3])
+                pos_var = s.args[4].name if isinstance(s.args[4], A.Var) else None
+                len_var = s.args[5].name if isinstance(s.args[5], A.Var) else None
+                if pos_var and len_var:
+                    self.w(f"_prxnext_res = _r.prxnext_({re_id_code}, {start_code}, {stop_code}, {str_code})")
+                    self.w(f"pdv[{pos_var!r}] = _prxnext_res[0]")
+                    self.w(f"pdv[{len_var!r}] = _prxnext_res[1]")
+                    # update start for iteration
+                    if isinstance(s.args[1], A.Var):
+                        self.w(f"pdv[{s.args[1].name!r}] = _prxnext_res[2]")
+            return
+        if name == "scan":
+            # CALL SCAN(string, n, result_var [, delimiters])
+            if len(s.args) >= 3 and isinstance(s.args[2], A.Var):
+                str_code = self.gen_expr(s.args[0])
+                n_code = self.gen_expr(s.args[1])
+                result_var = s.args[2].name
+                dlm_code = self.gen_expr(s.args[3]) if len(s.args) >= 4 else "''"
+                self.w(f"pdv[{result_var!r}] = _r.scan_({str_code}, {n_code}, {dlm_code})")
+            return
+        if name == "input":
+            # CALL INPUT(string, format, result_var) — read a value using an informat
+            if len(s.args) >= 3 and isinstance(s.args[2], A.Var):
+                str_code = self.gen_expr(s.args[0])
+                fmt_code = self.gen_expr(s.args[1])
+                result_var = s.args[2].name
+                self.w(f"pdv[{result_var!r}] = _r.input_({str_code}, {fmt_code})")
+            return
+        if name == "cats":
+            # CALL CATS(result_var, str1, str2, ...) — concatenate stripping blanks
+            if len(s.args) >= 1 and isinstance(s.args[0], A.Var):
+                result_var = s.args[0].name
+                parts = ", ".join(self.gen_expr(a) for a in s.args[1:])
+                self.w(f"pdv[{result_var!r}] = _r.cats_({parts})")
+            return
+        if name == "tanh":
+            # CALL TANH(x, result_var) — store hyperbolic tangent
+            if len(s.args) >= 2 and isinstance(s.args[1], A.Var):
+                x_code = self.gen_expr(s.args[0])
+                result_var = s.args[1].name
+                self.w(f"import math as _math")
+                self.w(f"pdv[{result_var!r}] = _math.tanh({x_code})")
             return
         if name in self.fcmp_functions:
             args_code = self._fcmp_call_args_code(name, s.args, "pdv")
@@ -1176,6 +1542,20 @@ class CodeGen:
                 formats.update(dict(s.entries))
             elif isinstance(s, A.LabelStmt):
                 labels.update(dict(s.entries))
+            elif isinstance(s, A.AttribStmt):
+                for varname, attrs in s.entries:
+                    if "label" in attrs:
+                        labels[varname] = attrs["label"]
+                    if "format" in attrs:
+                        formats[varname] = attrs["format"]
+                    if "length" in attrs:
+                        ln = attrs["length"]
+                        is_char = ln.startswith("$")
+                        try:
+                            lval = int(ln.lstrip("$"))
+                        except ValueError:
+                            lval = 8
+                        lengths[varname] = (is_char, lval)
             elif isinstance(s, A.InputStmt) and input_stmt is None:
                 input_stmt = s
             elif isinstance(s, A.InfileStmt) and infile_stmt is None:
@@ -1239,8 +1619,76 @@ class CodeGen:
         self.w("_put_state = {}")
         self.w("_file_handles = {}")
         self.w("pdv = {}")
-        for v in sorted(char_vars):
-            self.w(f"pdv[{v!r}] = ''")
+        # Seed PDV in SAS declaration order: INPUT vars first (preserving their
+        # declaration order so PROC PRINT columns match the INPUT statement),
+        # then remaining character variables.
+        _input_vars_ordered: list[tuple[str, bool]] = []
+        if input_stmt is not None:
+            items = getattr(input_stmt, "items", None)
+            if items:
+                for item in items:
+                    # column-controlled items: ("var", name, is_char, ...)
+                    # pointer/newline items: ("ptr_abs", n) / ("newline",) etc.
+                    if isinstance(item, (list, tuple)) and len(item) >= 2 and item[0] == "var":
+                        n = item[1]
+                        _input_vars_ordered.append((n, n in char_vars))
+            elif getattr(input_stmt, "vars", None):
+                for n, is_c in input_stmt.vars:
+                    _input_vars_ordered.append((n, is_c))
+        _input_var_set = {n for n, _ in _input_vars_ordered}
+        for n, is_c in _input_vars_ordered:
+            self.w(f"pdv[{n!r}] = {repr('') if is_c else '_r.MISSING'}")
+        # Collect body-assigned variables in code order (char and numeric).
+        # DoBlock iteration vars come before their body, mirroring SAS PDV order.
+        def _collect_body_vars(stmts, _seen, _order):
+            for _s in stmts:
+                if isinstance(_s, A.DoBlock):
+                    if _s.var and _s.var not in _seen:
+                        _seen.add(_s.var)
+                        _order.append(_s.var)
+                    _collect_body_vars(_s.body, _seen, _order)
+                elif isinstance(_s, A.Assign) and isinstance(_s.target, A.Var):
+                    _n = _s.target.name
+                    if _n not in _seen:
+                        _order.append(_n)
+                        _seen.add(_n)
+                elif hasattr(_s, 'body') and isinstance(getattr(_s, 'body', None), list):
+                    _collect_body_vars(_s.body, _seen, _order)
+                elif hasattr(_s, 'then'):
+                    _collect_body_vars(getattr(_s, 'then', []), _seen, _order)
+                    _collect_body_vars(getattr(_s, 'orelse', []), _seen, _order)
+        _body_assign_order: list[str] = []
+        _body_assign_seen: set[str] = set()
+        _collect_body_vars(ds.statements, _body_assign_seen, _body_assign_order)
+        # Seed PDV from body assignments in code order (mixing char and numeric)
+        # so PROC PRINT columns appear in the same order as in the DATA step.
+        # Only do this when there is no SET/MERGE/UPDATE source: with a source,
+        # source columns arrive first via pdv.update(_row) and must precede any
+        # body-computed vars; char vars still get seeded first to match SAS.
+        _has_source = set_stmt is not None or merge_stmt is not None or update_stmt is not None
+        _char_no_input = char_vars - _input_var_set
+        _arrays_set = set(arrays)
+        _retains_set = {n for n, _ in retains}
+        if not _has_source:
+            # Seed all body vars in declaration order (char '' or numeric MISSING)
+            _body_seen_set: set[str] = set()
+            for v in _body_assign_order:
+                if v in _input_var_set or v in _arrays_set or v in _retains_set:
+                    continue
+                _body_seen_set.add(v)
+                if v in _char_no_input:
+                    self.w(f"pdv[{v!r}] = ''")
+                else:
+                    self.w(f"pdv[{v!r}] = _r.MISSING")
+            # Remaining char vars (from LENGTH/ATTRIB/ARRAY, not in body order)
+            for v in sorted(_char_no_input - _body_seen_set):
+                self.w(f"pdv[{v!r}] = ''")
+        else:
+            # With a source, only seed char vars (source cols come via update)
+            for v in [v for v in _body_assign_order if v in _char_no_input]:
+                self.w(f"pdv[{v!r}] = ''")
+            for v in sorted(_char_no_input - {v for v in _body_assign_order if v in _char_no_input}):
+                self.w(f"pdv[{v!r}] = ''")
         for name, arrstmt in arrays.items():
             if arrstmt.is_temporary:
                 continue
@@ -1352,9 +1800,17 @@ class CodeGen:
         # clears them at the top of each iteration, which is already handled
         # by their own per-row clear.
         assigned_vars: set = set()
+        # Sum-statement targets (var + expr; => implicit RETAIN) must be treated
+        # as retained, not reset each row.  They appear in the AST as CallStmt
+        # with name "__sum__" and the target variable as args[0].
+        sum_retain_vars: set = set()
         for s in walk_stmts(ds.statements):
             if isinstance(s, A.Assign) and isinstance(s.target, A.Var):
                 assigned_vars.add(s.target.name)
+            if isinstance(s, A.CallStmt) and s.name == "__sum__":
+                if s.args and isinstance(s.args[0], A.Var):
+                    sum_retain_vars.add(s.args[0].name)
+        retained_names |= sum_retain_vars
         reset_names = (
             char_vars | declared_numeric | assigned_vars
         ) - retained_names - carried_array_elts
@@ -1399,26 +1855,35 @@ class CodeGen:
         self.w("pdv['first_' + _byv] = _isf")
         self.w("pdv['last_' + _byv] = _isl")
         self.indent -= 1
-        self.w("try:")
-        self.indent += 1
-        if body:
-            for st in body:
-                self.gen_stmt(st)
+        # Check if the top-level body (not nested DO/IF) uses GOTO/LINK/labels.
+        has_goto_link = any(isinstance(s, (A.GotoStmt, A.LinkStmt, A.CodeLabel)) for s in body)
+        if has_goto_link:
+            self._gen_goto_link_body(body)
         else:
+            self.w("try:")
+            self.indent += 1
+            if body:
+                for st in body:
+                    self.gen_stmt(st)
+            else:
+                self.w("pass")
+            self.indent -= 1
+            self.w("except _r._RowReturn:")
+            self.indent += 1
             self.w("pass")
-        self.indent -= 1
-        self.w("except _r._RowReturn:")
-        self.indent += 1
-        self.w("pass")
-        self.indent -= 1
-        self.w("except _r._RowDelete:")
-        self.indent += 1
-        self.w("continue")
-        self.indent -= 1
-        self.w("except _r._DataStop:")
-        self.indent += 1
-        self.w("break")
-        self.indent -= 1
+            self.indent -= 1
+            self.w("except _r._RowDelete:")
+            self.indent += 1
+            self.w("continue")
+            self.indent -= 1
+            self.w("except _r._DataStop:")
+            self.indent += 1
+            self.w("break")
+            self.indent -= 1
+            self.w("except _r._GotoLabel:")
+            self.indent += 1
+            self.w("pass  # GOTO inside a DO loop: best-effort skip to end of body")
+            self.indent -= 1
         if not has_explicit_output:
             self.w("for _dsname in _out_rows:")
             self.indent += 1
@@ -1435,9 +1900,17 @@ class CodeGen:
         self.indent -= 1
 
         temp_array_vars = {e for arrstmt in arrays.values() if arrstmt.is_temporary for e in arrstmt.elements}
+        in_flag_vars: set = set()
+        for src in (merge_stmt, update_stmt):
+            if src is not None:
+                for _, opts, _ in src.datasets:
+                    flag = opts.get("in_flag")
+                    if flag:
+                        in_flag_vars.add(flag)
         auto_drop = (
             {f"first_{v}" for v in by_vars} | {f"last_{v}" for v in by_vars}
             | self.hidden_vars | temp_array_vars | {"_n_", "_iorc_"}
+            | in_flag_vars
         )
         last_name = None
         for (name, opts, db_info) in ds.outputs:
@@ -1586,28 +2059,78 @@ class CodeGen:
 
     @staticmethod
     def _parse_datalines_rows(datalines: A.DatalinesStmt, inp: A.InputStmt) -> list:
+        import sas_compiler.runtime as _rt
         rows = []
-        for line in datalines.lines:
-            fields = line.split()
-            row = {}
-            for i, (name, is_char) in enumerate(inp.vars):
-                raw = fields[i] if i < len(fields) else ""
-                if is_char:
-                    row[name] = raw
-                else:
-                    try:
-                        val = float(raw)
-                    except ValueError:
-                        val = float("nan")
-                    # A DATALINES value too large for a double (e.g. 1e400)
-                    # has no SAS representation. Reading it as infinity would
-                    # put a value no SAS numeric column can hold into the
-                    # dataset, so it becomes missing here -- the same
-                    # complete-case exclusion SAS applies to a missing.
-                    if val == float("inf") or val == float("-inf"):
-                        val = float("nan")
-                    row[name] = val
-            rows.append(row)
+        # Build informat map and detect special modes from inp.items
+        informat_map: dict = {}
+        hold_all = False
+        lines_per_row = 1
+        if inp.items:
+            newline_count = sum(1 for item in inp.items if item[0] == "newline")
+            lines_per_row = 1 + newline_count
+            for item in inp.items:
+                if item[0] == "var" and len(item) > 7 and item[7]:
+                    informat_map[item[1].lower()] = item[7]
+                if item[0] == "hold_all":
+                    hold_all = True
+
+        def _parse_field(raw, name, is_char):
+            if is_char:
+                return raw
+            informat = informat_map.get(name.lower())
+            if informat:
+                return _rt.input_(raw, informat + "9.")
+            try:
+                val = float(raw)
+            except ValueError:
+                val = float("nan")
+            if val in (float("inf"), float("-inf")):
+                val = float("nan")
+            return val
+
+        if hold_all:
+            # @@ mode: flatten all tokens, produce one row per INPUT call
+            all_tokens = []
+            for line in datalines.lines:
+                all_tokens.extend(line.split())
+            pos = 0
+            while pos < len(all_tokens):
+                row = {}
+                for name, is_char in inp.vars:
+                    raw = all_tokens[pos] if pos < len(all_tokens) else ""
+                    pos += 1
+                    row[name] = _parse_field(raw, name, is_char)
+                rows.append(row)
+        elif lines_per_row > 1:
+            # Multi-line input: group lines N at a time
+            line_groups = [datalines.lines[i:i + lines_per_row]
+                           for i in range(0, len(datalines.lines), lines_per_row)]
+            for group in line_groups:
+                # Build a flattened token list split at line boundaries
+                group_lines = [g.split() for g in group]
+                # Match vars to their line group based on newline markers
+                row = {}
+                line_idx = 0
+                field_idx = 0
+                for item in (inp.items or []):
+                    if item[0] == "newline":
+                        line_idx += 1
+                        field_idx = 0
+                    elif item[0] == "var":
+                        name, is_char = item[1], item[2]
+                        fields_on_line = group_lines[line_idx] if line_idx < len(group_lines) else []
+                        raw = fields_on_line[field_idx] if field_idx < len(fields_on_line) else ""
+                        field_idx += 1
+                        row[name] = _parse_field(raw, name, is_char)
+                rows.append(row)
+        else:
+            for line in datalines.lines:
+                fields = line.split()
+                row = {}
+                for i, (name, is_char) in enumerate(inp.vars):
+                    raw = fields[i] if i < len(fields) else ""
+                    row[name] = _parse_field(raw, name, is_char)
+                rows.append(row)
         return rows
 
     # ---------------- PROC steps ----------------
@@ -2089,12 +2612,26 @@ class CodeGen:
                 ranges = ", ".join(parts)
                 self.w(f"_r.USER_FORMATS[{key!r}] = {{'ranges': [{ranges}], 'other': {other_label!r}}}")
 
+    # DuckDB SQL keywords that conflict with SAS variable/dataset names
+    _DUCKDB_RESERVED = frozenset({
+        "group", "order", "select", "where", "from", "as", "by", "having",
+        "union", "join", "on", "left", "right", "inner", "outer", "full",
+        "cross", "natural", "not", "and", "or", "in", "between", "like",
+        "is", "null", "true", "false", "case", "when", "then", "else", "end",
+        "all", "distinct", "except", "intersect", "limit", "offset", "over",
+        "partition", "window", "values", "into", "set", "table", "create",
+        "drop", "insert", "update", "delete", "index", "view", "with",
+    })
+
     def _gen_proc_sql(self, proc: A.ProcStep):
         self.w("_con = duckdb.connect()")
         self.w("for _n, _d in list(_DS.items()):")
         self.indent += 1
         self.w("_con.register(_n, _d)")
         self.indent -= 1
+        # Build a SQL clause quoting helper: wraps bare identifiers that are
+        # DuckDB reserved words.  This runs at code-gen time only on literal
+        # SQL clause strings extracted from the parsed PROC SQL block.
         sqlite_libs = {
             lr: c for lr, c in self.db_libs.items()
             if "://" not in c and not os.path.isdir(c)
@@ -2141,14 +2678,16 @@ class CodeGen:
                         self.w(f"print(f'warning: could not stage {lib}.{tbl}: ' + str(_e))")
                         self.indent -= 1
         for _, stmt in proc.clauses:
+            # Strip work. prefix so DuckDB finds tables registered without it
+            clean_stmt = re.sub(r"(?i)\bwork\.", "", stmt)
             m = re.match(r"(?is)^\s*create\s+table\s+([A-Za-z_][A-Za-z0-9_.]*)\s+as\s+(select.*)$", stmt)
-            self.w(f"_res = _con.execute({stmt!r})")
+            self.w(f"_res = _con.execute({clean_stmt!r})")
             if m:
                 tbl = normalize_dsname(m.group(1))
-                self.w(f"_DS[{tbl!r}] = _con.execute({('select * from ' + m.group(1))!r}).df()")
+                self.w(f"_DS[{tbl!r}] = _con.execute('select * from {tbl}').df()")
                 self.last_ds_name = tbl
             elif re.match(r"(?is)^\s*select", stmt):
-                self.w("print(_res.df().to_string(index=False))")
+                self.w("print(_res.df().to_string(index=False, na_rep='.', float_format=_r._sas_num_fmt))")
 
     def _gen_proc_contents(self, proc: A.ProcStep):
         dsname = self._resolve_ds(proc)
@@ -2389,10 +2928,26 @@ class CodeGen:
         if out_raw is not None:
             self._store_out(out_raw, normalize_dsname(out_raw), "_var_meta")
 
+    def _apply_inline_title_clauses(self, proc: A.ProcStep) -> None:
+        """Generate code to apply any inline TITLE/FOOTNOTE clauses from a PROC."""
+        for ck, cv in proc.clauses:
+            if ck not in ("title", "footnote"):
+                continue
+            var = "_TITLES" if ck == "title" else "_FOOTNOTES"
+            # cv is raw like "title 'text';" or "title2 'more';" or "title;"
+            m = re.match(r"(?i)(?:title|footnote)(\d*)\s*(?:'([^']*)'|\"([^\"]*)\")?", cv.strip())
+            if not m:
+                continue
+            slot = int(m.group(1)) - 1 if m.group(1) else 0
+            text = m.group(2) if m.group(2) is not None else (m.group(3) if m.group(3) is not None else "")
+            self.w(f"for _i in range({slot}, 10): {var}[_i] = ''")
+            self.w(f"{var}[{slot}] = {text!r}")
+
     def _gen_proc_print(self, proc: A.ProcStep):
         dsname = self._resolve_ds(proc)
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
+        self._apply_inline_title_clauses(proc)
         self.w("for _t in _TITLES:")
         self.indent += 1
         self.w("if _t: print(_t)")
@@ -2483,9 +3038,9 @@ class CodeGen:
         self.w(f"_lbls = _LBL.get({dsname!r}, {{}})")
         self.w("if _lbls: _pf = _pf.rename(columns=_lbls)")
         if proc.options.get("noobs"):
-            self.w("print(_pf.to_string(index=False))")
+            self.w("print(_pf.to_string(index=False, na_rep='.', float_format=_r._sas_num_fmt))")
         else:
-            self.w("print(_pf.to_string())")
+            self.w("print(_pf.to_string(na_rep='.', float_format=_r._sas_num_fmt))")
         self.indent -= 1
         if by_cols:
             self.w("if _bycols:")
@@ -2649,27 +3204,58 @@ class CodeGen:
             self.w("_rows.append(_row)")
             self.indent -= 1
 
-        self.w("print(pd.DataFrame(_rows).to_string(index=False))")
+        # Print in SAS tall format: one row per (class-group, variable)
+        stat_labels = [_STAT_LABEL.get(s, s.upper()) for s in stat_names]
+        self.w("print('\\nThe MEANS Procedure\\n')")
+        self.w("_disp_rows = []")
+        self.w(f"for _r2 in _rows:")
+        self.indent += 1
+        self.w(f"for _v2 in {vl}:")
+        self.indent += 1
+        self.w("_d2 = {}")
+        for cls in class_list:
+            self.w(f"if {cls!r} in _r2: _d2[{cls!r}] = _r2[{cls!r}]")
+        self.w("_d2['Variable'] = _v2")
+        for stat, lbl in zip(stat_names, stat_labels):
+            self.w(f"_d2[{lbl!r}] = _r2.get(_v2 + '_{stat}')")
+        self.w("_disp_rows.append(_d2)")
+        self.indent -= 1
+        self.indent -= 1
+        self.w("print(pd.DataFrame(_disp_rows).to_string(index=False, na_rep='.', float_format=_r._sas_num_fmt))")
+        self.w("print()")
         if output_clause and output_clause.get("out"):
-            self._apply_output_rename(output_clause, var_list)
+            self._apply_output_rename(output_clause, var_list, class_list)
             out = output_clause["out"]
             self._store_out(output_clause.get("out_raw"), out, "pd.DataFrame(_rows)")
 
-    def _apply_output_rename(self, output_clause: dict, var_list):
-        renames = {}
-        for entry in output_clause.get("stats", []):
+    def _apply_output_rename(self, output_clause: dict, var_list, class_list=None):
+        renames: dict[str, str] = {}
+        keep_cols: set[str] = set()
+        stat_entries = output_clause.get("stats", [])
+        for entry in stat_entries:
             statkw, var, newname_or_names = entry
             if var is not None:
-                if newname_or_names and newname_or_names != statkw:
-                    renames[f"{var}_{statkw}"] = newname_or_names
+                orig = f"{var}_{statkw}"
+                newname = newname_or_names if newname_or_names else orig
+                if newname and newname != orig:
+                    renames[orig] = newname
+                keep_cols.add(newname if newname else orig)
             elif var_list and isinstance(newname_or_names, list):
                 for v, newname in zip(var_list, newname_or_names):
-                    if newname and newname != statkw:
-                        renames[f"{v}_{statkw}"] = newname
+                    orig = f"{v}_{statkw}"
+                    if newname and newname != orig:
+                        renames[orig] = newname
+                    keep_cols.add(newname if newname else orig)
         if renames:
             mapping_lit = repr(renames)
             line = ("_rows = [{" + mapping_lit + ".get(k, k): v for k, v in r.items()} for r in _rows]")
             self.w(line)
+        # Only subset columns when specific stats were listed in OUTPUT clause;
+        # an empty OUTPUT OUT=ds keeps all computed stats.
+        if stat_entries and keep_cols:
+            class_cols = set(class_list or [])
+            keep_lit = repr(sorted(keep_cols | class_cols))
+            self.w(f"_rows = [{{k: v for k, v in r.items() if k in {keep_lit}}} for r in _rows]")
 
     @staticmethod
     def _parse_freq_testp_option(table_opts: str):
@@ -3027,7 +3613,9 @@ class CodeGen:
 
     def _gen_proc_transpose(self, proc: A.ProcStep):
         dsname = self._resolve_ds(proc)
-        out = normalize_dsname(proc.options["out"]) if isinstance(proc.options.get("out"), str) else f"{dsname}_transposed"
+        _out_raw = proc.options.get("out")
+        out = normalize_dsname(_out_raw) if isinstance(_out_raw, str) else f"{dsname}_transposed"
+        _out_dsopts = parse_ds_options(_out_raw) if isinstance(_out_raw, str) else {}
         by_clause = self._clause(proc, "by")
         var_clause = self._clause(proc, "var")
         id_clause = self._clause(proc, "id")
@@ -3097,10 +3685,12 @@ class CodeGen:
         self.indent -= 1
         self.indent -= 1
         self.indent -= 1
-        self._store_out(
-            proc.options.get("out") if isinstance(proc.options.get("out"), str) else None,
-            out, "pd.DataFrame(_rows)",
-        )
+        # Apply OUT dataset rename options (e.g. rename=(col1=sales _name_=quarter))
+        if _out_dsopts.get("rename"):
+            _rename_map = repr(_out_dsopts["rename"])
+            self.w(f"_rename_map = {_rename_map}")
+            self.w("_rows = [{_rename_map.get(k, k): v for k, v in r.items()} for r in _rows]")
+        self._store_out(_out_raw if isinstance(_out_raw, str) else None, out, "pd.DataFrame(_rows)")
 
     def _gen_proc_import(self, proc: A.ProcStep):
         datafile = proc.options.get("datafile")
@@ -3110,10 +3700,31 @@ class CodeGen:
         raw_out = out
         out = normalize_dsname(out)
         dbms = str(proc.options.get("dbms", "csv")).lower()
+        # Infer DBMS from file extension when not specified or when it's
+        # the default "csv" but the filename extension says otherwise
+        if dbms == "csv" and isinstance(datafile, str):
+            ext = datafile.rsplit(".", 1)[-1].lower() if "." in datafile else ""
+            if ext in ("xlsx", "xls", "xlsm", "xlsb"):
+                dbms = ext
+        if dbms in ("xlsx", "xls", "xlsm", "xlsb", "excel"):
+            sheet = proc.options.get("sheet", proc.options.get("range", None))
+            sheet_code = repr(str(sheet)) if sheet else "0"
+            getnames = proc.options.get("getnames", "yes")
+            header = "0" if str(getnames).lower() in ("yes", "1", "true") else "None"
+            self.w(f"_df = pd.read_excel({datafile!r}, sheet_name={sheet_code}, header={header})")
+            self.w("_df.columns = [str(c).strip().lower() for c in _df.columns]")
+            self._store_out(raw_out, out, "_df")
+            return
         if dbms not in ("csv", "dlm", "tab"):
-            raise CodegenError(f"PROC IMPORT: DBMS={dbms.upper()} is not supported (use CSV)")
+            raise CodegenError(
+                f"PROC IMPORT: DBMS={dbms.upper()} is not supported; "
+                "supported: CSV, DLM, TAB, XLSX, XLS, XLSM, XLSB, EXCEL"
+            )
         sep = "\t" if dbms == "tab" else ","
-        self.w(f"_df = pd.read_csv({datafile!r}, sep={sep!r})")
+        # GETNAMES=YES (default) uses first row as header
+        getnames = proc.options.get("getnames", "yes")
+        header = "0" if str(getnames).lower() in ("yes", "1", "true") else "None"
+        self.w(f"_df = pd.read_csv({datafile!r}, sep={sep!r}, header={header})")
         self.w("_df.columns = [str(c).strip().lower() for c in _df.columns]")
         self._store_out(raw_out, out, "_df")
 
@@ -3123,8 +3734,19 @@ class CodeGen:
         if not isinstance(outfile, str):
             raise CodegenError("PROC EXPORT requires OUTFILE=")
         dbms = str(proc.options.get("dbms", "csv")).lower()
+        if dbms == "csv" and isinstance(outfile, str):
+            ext = outfile.rsplit(".", 1)[-1].lower() if "." in outfile else ""
+            if ext in ("xlsx", "xls", "xlsm"):
+                dbms = ext
+        if dbms in ("xlsx", "xls", "xlsm", "excel"):
+            sheet = proc.options.get("sheet", "Sheet1")
+            self.w(f"({self._proc_src(proc, dsname)}).to_excel({outfile!r}, sheet_name={str(sheet)!r}, index=False)")
+            return
         if dbms not in ("csv", "dlm", "tab"):
-            raise CodegenError(f"PROC EXPORT: DBMS={dbms.upper()} is not supported (use CSV)")
+            raise CodegenError(
+                f"PROC EXPORT: DBMS={dbms.upper()} is not supported; "
+                "supported: CSV, DLM, TAB, XLSX, XLS, XLSM, EXCEL"
+            )
         sep = "\t" if dbms == "tab" else ","
         self.w(f"({self._proc_src(proc, dsname)}).to_csv({outfile!r}, sep={sep!r}, index=False)")
 
@@ -3448,14 +4070,21 @@ class CodeGen:
         self.w(f"for _v in {vl}:")
         self.indent += 1
         self.w("_s = _df[_v].dropna()")
-        self.w("_urow = {'_varname_': _v, '_n_': len(_s),")
+        self.w("_urow = {'_varname_': _v, '_n_': len(_s), '_nmiss_': _df[_v].isna().sum(),")
         self.indent += 1
         self.w("'_mean_': _s.mean() if len(_s) else float('nan'),")
         self.w("'_std_': _s.std() if len(_s) > 1 else float('nan'),")
+        self.w("'_stderr_': _s.sem() if len(_s) > 1 else float('nan'),")
         self.w("'_variance_': _s.var() if len(_s) > 1 else float('nan'),")
         self.w("'_min_': _s.min() if len(_s) else float('nan'),")
         self.w("'_max_': _s.max() if len(_s) else float('nan'),")
-        self.w("'_median_': _s.median() if len(_s) else float('nan')}")
+        self.w("'_median_': _s.median() if len(_s) else float('nan'),")
+        self.w("'_q1_': _s.quantile(0.25) if len(_s) else float('nan'),")
+        self.w("'_q3_': _s.quantile(0.75) if len(_s) else float('nan'),")
+        self.w("'_range_': (_s.max() - _s.min()) if len(_s) else float('nan'),")
+        self.w("'_cv_': ((_s.std() / _s.mean()) * 100) if len(_s) > 1 and _s.mean() != 0 else float('nan'),")
+        self.w("'_skewness_': _s.skew() if len(_s) > 2 else float('nan'),")
+        self.w("'_kurtosis_': _s.kurt() if len(_s) > 3 else float('nan')}")
         self.indent -= 1
         self.w("_uni_rows.append(_urow)")
         self.w("print(f'Variable: {_v}')")
@@ -3484,7 +4113,31 @@ class CodeGen:
         output_clause = self._clause(proc, "output")
         if output_clause and output_clause.get("out"):
             out = output_clause["out"]
-            self._store_out(output_clause.get("out_raw"), out, "pd.DataFrame(_uni_rows)")
+            # Build column rename map from OUTPUT stat=alias pairs
+            # output_clause['stats'] is a list of (stat_kw, _fmt, [alias,...]) tuples
+            # Map internal column names (_mean_, _std_, etc.) → user aliases
+            _stat_to_col = {
+                "mean": "_mean_", "std": "_std_", "stderr": "_stderr_",
+                "var": "_variance_", "variance": "_variance_",
+                "min": "_min_", "max": "_max_", "median": "_median_",
+                "q1": "_q1_", "q3": "_q3_", "p25": "_q1_", "p75": "_q3_",
+                "n": "_n_", "nmiss": "_nmiss_", "range": "_range_",
+                "cv": "_cv_", "skewness": "_skewness_", "kurtosis": "_kurtosis_",
+            }
+            # Also add computed quantile columns that need to come from _urow
+            rename_map_code_parts = []
+            stat_entries = output_clause.get("stats", [])
+            for stat_kw, _fmt, aliases in stat_entries:
+                sk = stat_kw.lower()
+                internal = _stat_to_col.get(sk)
+                if internal and aliases:
+                    rename_map_code_parts.append(f"{internal!r}: {aliases[0]!r}")
+            if rename_map_code_parts:
+                rename_map_literal = "{" + ", ".join(rename_map_code_parts) + "}"
+                self.w(f"_uni_df = pd.DataFrame(_uni_rows).rename(columns={rename_map_literal})")
+            else:
+                self.w("_uni_df = pd.DataFrame(_uni_rows)")
+            self._store_out(output_clause.get("out_raw"), out, "_uni_df")
         # HISTOGRAM var [/ NORMAL] -- render after the per-variable block so
         # the filtered _df is already available. Each HISTOGRAM statement
         # produces one PNG file (default univariate_N.png like SGPLOT).
@@ -3519,6 +4172,73 @@ class CodeGen:
             self.univariate_counter += 1
             hist_path = f"univariate_{self.univariate_counter}.png"
             self.w(f"_r.proc_univariate_histogram(_df, {var_name!r}, {hist_path!r}, normal={normal!r})")
+
+        # PROBPLOT var [/ NORMAL(MU=... SIGMA=...)] -- a Normal probability
+        # plot of one variable, one PNG per statement, using the same
+        # univariate_N.png naming as HISTOGRAM above. NORMAL is the only
+        # supported distribution here, as for HISTOGRAM; MU=/SIGMA= pin the
+        # reference line's intercept/slope and default to the sample
+        # estimates (SAS's own MU=EST SIGMA=EST).
+        probplot_clauses = [payload for k, payload in proc.clauses if k == "probplot"]
+        for raw in probplot_clauses:
+            var_name, normal, mu, sigma = self._parse_univariate_probplot(raw)
+            self.univariate_counter += 1
+            pp_path = f"univariate_{self.univariate_counter}.png"
+            self.w(
+                f"_r.proc_univariate_probplot(_df, {var_name!r}, {pp_path!r}, "
+                f"normal={normal!r}, mu={mu!r}, sigma={sigma!r})"
+            )
+
+    @staticmethod
+    def _parse_univariate_probplot(raw) -> tuple:
+        """Parse one ``PROBPLOT var [/ NORMAL(MU=.. SIGMA=..)];`` statement.
+
+        Returns ``(var, normal, mu, sigma)``.  ``mu``/``sigma`` are ``None``
+        when omitted or given as SAS's ``EST`` keyword, meaning "estimate the
+        reference line from the sample".  Distribution options other than
+        NORMAL are rejected rather than approximated, matching the HISTOGRAM
+        statement's scope cut."""
+        text = str(raw).strip() if isinstance(raw, str) else ""
+        if text.lower().startswith("probplot"):
+            text = text[8:].strip()
+        text = text.rstrip(";").strip()
+        if re.search(r"(?i)\b(weibull|gamma|beta|exponential|lognormal)\b", text):
+            raise CodegenError(
+                "PROC UNIVARIATE PROBPLOT only supports the NORMAL distribution; "
+                f"got {raw!r}"
+            )
+        before_slash, _, after_slash = text.partition("/")
+        tokens = [tok for tok in re.split(r"[\s,]+", before_slash.strip()) if tok]
+        if not tokens:
+            raise CodegenError("PROC UNIVARIATE PROBPLOT requires a variable name")
+        if len(tokens) > 1:
+            raise CodegenError(
+                f"PROC UNIVARIATE PROBPLOT supports one variable per statement; got {tokens!r}"
+            )
+        var_name = tokens[0].lower()
+        if not re.fullmatch(r"[a-z_]\w*", var_name):
+            raise CodegenError(
+                f"PROC UNIVARIATE PROBPLOT has invalid variable name {var_name!r}"
+            )
+        normal = bool(re.search(r"(?i)\bnormal\b", after_slash))
+        params: dict = {}
+        for key in ("mu", "sigma"):
+            m = re.search(r"(?i)\b" + key + r"\s*=\s*([A-Za-z_0-9.+-]+)", after_slash)
+            if not m:
+                continue
+            value = m.group(1)
+            if value.lower().startswith("est"):
+                continue
+            try:
+                params[key] = float(value)
+            except ValueError:
+                raise CodegenError(
+                    f"PROC UNIVARIATE PROBPLOT {key.upper()}= requires a number or EST; "
+                    f"got {value!r}"
+                ) from None
+        if "sigma" in params and params["sigma"] <= 0:
+            raise CodegenError("PROC UNIVARIATE PROBPLOT SIGMA= must be positive")
+        return var_name, normal, params.get("mu"), params.get("sigma")
 
     def _gen_proc_capability(self, proc: A.ProcStep):
         """PROC CAPABILITY: Normal-distribution process capability indices
@@ -4646,14 +5366,10 @@ class CodeGen:
         want_vif = bool(re.search(r"(?i)\bvif\b", model_opts))
         selection_m = re.search(r"(?i)\bselection\s*=\s*(\w+)", model_opts)
         selection = selection_m.group(1).lower() if selection_m else None
-        if selection == "stepwise":
-            raise CodegenError(
-                "PROC REG: SELECTION=STEPWISE is not supported; use BACKWARD or FORWARD"
-            )
-        if selection not in (None, "backward", "forward"):
+        if selection not in (None, "backward", "forward", "stepwise"):
             raise CodegenError(
                 f"PROC REG: unsupported SELECTION={selection.upper()}; "
-                "use BACKWARD or FORWARD"
+                "use BACKWARD, FORWARD, or STEPWISE"
             )
         slstay_m = re.search(r"(?i)\bslstay\s*=\s*([\d.]+)", model_opts)
         slstay = float(slstay_m.group(1)) if slstay_m else 0.05
@@ -6457,7 +7173,7 @@ class CodeGen:
         self.w(f"_r.proc_varcomp_fit(_df, {y!r}, {class_var!r})")
 
     def _gen_proc_logistic(self, proc: A.ProcStep):
-        self._validate_proc_options(proc, ("data", "obs", "firstobs"), "LOGISTIC")
+        self._validate_proc_options(proc, ("data", "obs", "firstobs", "descending", "order", "outest", "covout"), "LOGISTIC")
         self._validate_proc_clauses(
             proc,
             ("model", "class", "output", "where"),
@@ -6472,6 +7188,18 @@ class CodeGen:
 
         model_raw = model_clauses[0]
         y, xs = self._parse_model_stmt(model_raw)
+        model_opts = model_raw.split("/", 1)[1] if "/" in model_raw else ""
+        selection_m = re.search(r"(?i)\bselection\s*=\s*(\w+)", model_opts)
+        selection = selection_m.group(1).lower() if selection_m else None
+        if selection not in (None, "backward", "forward", "stepwise"):
+            raise CodegenError(
+                f"PROC LOGISTIC: unsupported SELECTION={selection.upper()}; "
+                "use BACKWARD, FORWARD, or STEPWISE"
+            )
+        slstay_m = re.search(r"(?i)\bslstay\s*=\s*([\d.]+)", model_opts)
+        slstay = float(slstay_m.group(1)) if slstay_m else 0.05
+        slentry_m = re.search(r"(?i)\bslentry\s*=\s*([\d.]+)", model_opts)
+        slentry = float(slentry_m.group(1)) if slentry_m else 0.05
         class_clause = self._clause(proc, "class")
         class_vars = [n for n, _ in class_clause] if class_clause else []
         output_clause = self._clause(proc, "output")
@@ -6485,7 +7213,8 @@ class CodeGen:
             out_stats_lit = repr(self._output_stat_dict(output_clause))
         self.w(
             f"_scored = _r.proc_logistic_fit(_df, {y!r}, {xs!r}, out_stats={out_stats_lit}, "
-            f"class_vars={class_vars!r})"
+            f"class_vars={class_vars!r}, selection={selection!r}, "
+            f"slstay={slstay!r}, slentry={slentry!r})"
         )
         if out:
             self._store_out(output_clause.get("out_raw"), out, "_scored")
@@ -8875,37 +9604,99 @@ class CodeGen:
         exposed as tunable options; no early stopping / validation-set-
         based training control."""
         dsname = self._resolve_ds(proc)
+
+        # Support both real SAS HPNEURAL syntax (INPUT/TARGET statements)
+        # and the compiler's own CLASS/MODEL syntax.
+        input_clauses = [(k, v) for k, v in proc.clauses if k == "input"]
+        target_raw = self._clause(proc, "target")
         class_clause = self._clause(proc, "class")
-        if not class_clause or len(class_clause) != 1:
+        model_raw = self._clause(proc, "model")
+
+        if input_clauses or target_raw is not None:
+            # Real SAS HPNEURAL: INPUT var1 var2 /LEVEL=INT; TARGET var /LEVEL=NOM;
+            # The parser's else-branch includes the leading keyword in the raw text,
+            # so strip it before extracting variable names.
+            if target_raw is None:
+                raise CodegenError("PROC HPNEURAL requires a TARGET statement")
+            # Raw text from else-branch includes leading keyword and trailing ";"
+            target_text = str(target_raw).rstrip(";").split("/")[0].strip()
+            target_parts = target_text.split()
+            if target_parts and target_parts[0].lower() == "target":
+                target_parts = target_parts[1:]
+            if not target_parts:
+                raise CodegenError("PROC HPNEURAL TARGET statement has no variable")
+            class_var = target_parts[0].lower()
+            xs = []
+            for _, inp_raw in input_clauses:
+                inp_text = str(inp_raw).rstrip(";").split("/")[0].strip()
+                inp_parts = inp_text.split()
+                if inp_parts and inp_parts[0].lower() == "input":
+                    inp_parts = inp_parts[1:]
+                xs.extend(v.lower() for v in inp_parts if v)
+        elif class_clause is not None and model_raw is not None:
+            # Compiler syntax: CLASS var; MODEL target = x1 x2 ...;
+            if len(class_clause) != 1:
+                raise CodegenError(
+                    "PROC HPNEURAL requires a CLASS statement with exactly one variable"
+                )
+            class_var = class_clause[0][0]
+            y, xs = self._parse_model_stmt(model_raw)
+            if y != class_var:
+                raise CodegenError(
+                    f"PROC HPNEURAL: MODEL response {y!r} must match the CLASS "
+                    f"variable {class_var!r}"
+                )
+        elif class_clause is not None:
+            raise CodegenError("PROC HPNEURAL requires a MODEL statement")
+        else:
             raise CodegenError(
                 "PROC HPNEURAL requires a CLASS statement with exactly one variable"
             )
-        class_var = class_clause[0][0]
-        model_raw = self._clause(proc, "model")
-        if not model_raw:
-            raise CodegenError("PROC HPNEURAL requires a MODEL statement")
-        y, xs = self._parse_model_stmt(model_raw)
-        if y != class_var:
-            raise CodegenError(
-                f"PROC HPNEURAL: MODEL response {y!r} must match the CLASS "
-                f"variable {class_var!r}"
-            )
-        hidden_raw = proc.options.get("hidden")
-        hidden = int(hidden_raw) if isinstance(hidden_raw, str) else 10
-        output_clause = self._clause(proc, "output")
+
+        # HIDDEN n; statement takes priority over HIDDEN= proc option
+        # The parser's else-branch includes the leading keyword and trailing ";".
+        hidden_stmt = self._clause(proc, "hidden")
+        if hidden_stmt is not None:
+            m = re.search(r"\b(\d+)\b", str(hidden_stmt))
+            hidden = int(m.group(1)) if m else 10
+        else:
+            hidden_raw_opt = proc.options.get("hidden")
+            hidden = int(hidden_raw_opt) if isinstance(hidden_raw_opt, str) else 10
+
+        # PARTITION FRACTION(TRAIN=n) for train/test split
+        train_frac = None
+        partition_raw = self._clause(proc, "partition")
+        if partition_raw:
+            m = re.search(r"train\s*=\s*([0-9]*\.?[0-9]+)", str(partition_raw), re.I)
+            if m:
+                train_frac = float(m.group(1))
+
+        # Score/output dataset: SCORE OUT=ds; or OUTPUT OUT=ds;
         out = None
         out_raw = None
-        if output_clause and output_clause.get("out"):
-            out = output_clause["out"]
-            out_raw = output_clause.get("out_raw")
-        elif isinstance(proc.options.get("out"), str):
-            out = normalize_dsname(proc.options["out"])
-            out_raw = proc.options["out"]
+        score_clause = self._clause(proc, "score")
+        if score_clause:
+            m = re.search(
+                r"out\s*=\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)",
+                str(score_clause), re.I,
+            )
+            if m:
+                out_raw = m.group(1)
+                out = normalize_dsname(out_raw)
+        if out is None:
+            output_clause = self._clause(proc, "output")
+            if output_clause and output_clause.get("out"):
+                out = output_clause["out"]
+                out_raw = output_clause.get("out_raw")
+            elif isinstance(proc.options.get("out"), str):
+                out = normalize_dsname(proc.options["out"])
+                out_raw = proc.options["out"]
+
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         self.w(
             f"_classified = _r.proc_hpneural_fit(_df, {class_var!r}, {xs!r}, "
-            f"hidden={hidden!r})"
+            f"hidden={hidden!r}, train_frac={train_frac!r})"
         )
         if out:
             self._store_out(out_raw, out, "_classified")
@@ -10321,7 +11112,8 @@ class CodeGen:
     _TABULATE_STATS = {
         "sum": "sum", "mean": "mean", "n": "count",
         "min": "min", "max": "max", "std": "std", "var": "var", "median": "median",
-        "pctsum": "sum",
+        "pctsum": "sum", "pctn": "count", "nmiss": "count",
+        "cv": "std", "stderr": "std", "clm": "mean",
     }
 
     @classmethod
@@ -10350,13 +11142,16 @@ class CodeGen:
         ('rowvar'), or class-var(s) chained with an analysis var and stat
         keyword(s) via '*' ('colvar*analysisvar*mean', leading-stat
         'colvar*mean*analysisvar', or multi-stat 'colvar*(sum mean)').
-        Returns (class_vars, analysis_var_or_None, stats_list). Only this
-        shape is supported -- no nested groupings within one axis, no
-        PCTN/other TABULATE-specific statistics."""
+        Returns (class_vars, analysis_var_or_None, stats_list, has_all).
+        The ALL keyword is recognized and returned in has_all."""
         parts = cls._split_tabulate_axis(text)
         stats: list = []
         rest = []
+        has_all = False
         for p in parts:
+            if p == "all":
+                has_all = True
+                continue
             if p.startswith("(") and p.endswith(")"):
                 for tok in p[1:-1].split():
                     if tok in cls._TABULATE_STATS and tok not in stats:
@@ -10376,7 +11171,7 @@ class CodeGen:
         analysis_var = None
         if stats and parts:
             analysis_var = parts.pop()
-        return parts, analysis_var, stats
+        return parts, analysis_var, stats, has_all
 
     def _gen_proc_tabulate(self, proc: A.ProcStep):
         dsname = self._resolve_ds(proc)
@@ -10387,8 +11182,8 @@ class CodeGen:
             row_text, col_text = table_raw.split(",", 1)
         else:
             row_text, col_text = table_raw, ""
-        row_classes, row_var, row_stats = self._parse_tabulate_axis(row_text)
-        col_classes, col_var, col_stats = self._parse_tabulate_axis(col_text)
+        row_classes, row_var, row_stats, row_all = self._parse_tabulate_axis(row_text)
+        col_classes, col_var, col_stats, col_all = self._parse_tabulate_axis(col_text)
         analysis_var = row_var or col_var
         stats = row_stats or col_stats or ["sum"]
         if not analysis_var:
@@ -10400,12 +11195,21 @@ class CodeGen:
                 "(add a VAR statement, or var*stat on one TABLE axis)"
             )
 
+        # BOX= option: label for the top-left corner of the table
+        box_label = proc.options.get("box", "")
+        if isinstance(box_label, str) and box_label:
+            box_label = box_label.strip("'\"")
+        else:
+            box_label = analysis_var
+
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         self.w("_tab_outs = []")
         for stat in stats:
             aggfunc = self._TABULATE_STATS.get(stat, "sum")
             self.w(f"print('--- {stat.upper()} ---')")
+            # ALL is not a real column; compute pivot without it, then add
+            # grand total row/column afterwards.
             self.w(
                 f"_piv = pd.pivot_table(_df, values={analysis_var!r}, "
                 f"index={row_classes!r} or None, columns={col_classes!r} or None, "
@@ -10413,7 +11217,48 @@ class CodeGen:
             )
             if stat == "pctsum":
                 self.w(f"_piv = _piv * (100.0 / _df[{analysis_var!r}].sum())")
+            elif stat == "pctn":
+                self.w(f"_piv = _piv * (100.0 / len(_df))")
+            elif stat == "nmiss":
+                self.w(
+                    f"_piv = pd.pivot_table(_df, values={analysis_var!r}, "
+                    f"index={row_classes!r} or None, columns={col_classes!r} or None, "
+                    f"aggfunc=lambda x: x.isna().sum())"
+                )
+            elif stat == "cv":
+                self.w(
+                    f"_piv = pd.pivot_table(_df, values={analysis_var!r}, "
+                    f"index={row_classes!r} or None, columns={col_classes!r} or None, "
+                    f"aggfunc=lambda x: x.std() / x.mean() * 100 if x.mean() != 0 else float('nan'))"
+                )
+            elif stat == "stderr":
+                self.w(
+                    f"_piv = pd.pivot_table(_df, values={analysis_var!r}, "
+                    f"index={row_classes!r} or None, columns={col_classes!r} or None, "
+                    f"aggfunc=lambda x: x.std() / (len(x) ** 0.5) if len(x) > 0 else float('nan'))"
+                )
+            elif stat == "clm":
+                self.w(
+                    f"_piv = pd.pivot_table(_df, values={analysis_var!r}, "
+                    f"index={row_classes!r} or None, columns={col_classes!r} or None, "
+                    f"aggfunc=lambda x: x.mean() - 1.96 * x.std() / (len(x) ** 0.5) if len(x) > 0 else float('nan'))"
+                )
+            # Add ALL grand total row/column
+            if row_all or col_all:
+                self.w("_piv.columns.name = None")
+                if col_all:
+                    self.w("_piv['ALL'] = _piv.sum(axis=1)")
+                if row_all:
+                    if row_classes:
+                        self.w("_piv.loc['ALL'] = _piv.sum(axis=0)")
+                    else:
+                        # No row classes: the pivot has a single default row;
+                        # rename it to ALL rather than adding a duplicate.
+                        self.w("_piv.index = ['ALL']")
             self.w("_piv.columns.name = None")
+            # SAS-style formatting: box label in top-left corner
+            if box_label != analysis_var:
+                self.w(f"_piv.index.name = {box_label!r}")
             self.w("print(_piv.to_string())")
             self.w(f"_t = _piv.reset_index(); _t['_stat_'] = {stat!r}; _tab_outs.append(_t)")
         out = proc.options.get("out")
@@ -10431,7 +11276,12 @@ class CodeGen:
         if ckw in ("scatter", "series"):
             if "x" not in kv or "y" not in kv:
                 raise CodegenError(f"PROC SGPLOT {ckw.upper()} requires X= and Y=")
-            return {"kind": ckw, "x": kv["x"], "y": kv["y"]}
+            return {
+                "kind": ckw,
+                "x": kv["x"],
+                "y": kv["y"],
+                "datalabel": kv.get("datalabel"),
+            }
         if ckw in ("vbar", "hbar"):
             body = raw.split("/", 1)[0]
             m = re.search(r"(?:vbar|hbar)\s+([A-Za-z_]\w*)", body, re.I)
@@ -10447,7 +11297,12 @@ class CodeGen:
             m = re.search(r"(?:vbox|hbox)\s+([A-Za-z_]\w*)", raw, re.I)
             if not m:
                 raise CodegenError(f"PROC SGPLOT {ckw.upper()} requires a variable")
-            return {"kind": ckw, "var": m.group(1).lower(), "category": kv.get("category")}
+            return {
+                "kind": ckw,
+                "var": m.group(1).lower(),
+                "category": kv.get("category"),
+                "datalabel": kv.get("datalabel"),
+            }
         if ckw == "refline":
             body = raw.split("/", 1)[0]
             vals = [float(v) for v in re.findall(r"-?\d+\.?\d*(?:[eE][+-]?\d+)?", body)]

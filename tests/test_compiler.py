@@ -1108,7 +1108,8 @@ def test_proc_reg_selection_forward_converges_to_sensible_model(capsys):
     assert "x4" not in summary
 
 
-def test_proc_reg_selection_stepwise_is_unsupported():
+def test_proc_reg_selection_stepwise_compiles():
+    """SELECTION=STEPWISE should now compile without error (bidirectional stepwise)."""
     src = """
     data src;
       input x1 x2 y;
@@ -1126,8 +1127,8 @@ def test_proc_reg_selection_stepwise_is_unsupported():
     """
     expanded = MacroProcessor().expand(src)
     prog = parse(expanded)
-    with pytest.raises(CodegenError, match=r"(?i)selection=stepwise"):
-        generate(prog)
+    code = generate(prog)
+    assert "stepwise" in code
 
 
 def test_proc_logistic_fits_and_scores():

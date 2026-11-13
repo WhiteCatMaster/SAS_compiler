@@ -69,8 +69,10 @@ def test_proc_hpbin_bucket_prints_expected_edges(capsys):
     run_sas(src)
     captured = capsys.readouterr().out
     assert "The HPBIN Procedure" in captured
-    for edge in ("1.0", "2.8", "4.6", "6.4", "8.2", "10.0"):
+    for edge in ("2.8", "4.6", "6.4", "8.2"):
         assert edge in captured
+    # integer-valued edges render without decimal (SAS BEST12. style)
+    assert "1" in captured and "10" in captured
 
 
 def test_proc_hpbin_quantile_more_balanced_than_bucket():

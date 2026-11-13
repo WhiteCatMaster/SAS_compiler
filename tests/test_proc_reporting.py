@@ -239,3 +239,108 @@ def test_proc_tabulate_pctsum_grand_total(capsys):
     assert df.loc["West", "amount"] == pytest.approx(64.0)
     # structural correctness: percentages across all cells sum to ~100
     assert df["amount"].sum() == pytest.approx(100.0)
+
+
+def test_proc_tabulate_pctn(capsys):
+    # PCTN: each cell's count as a percentage of total N (6 rows)
+    # East/Widget=2 -> 33.33%, East/Gadget=1 -> 16.67%, etc.
+    src = SALES_DATA + """
+    proc tabulate data=sales;
+      class region product;
+      var amount;
+      table region, product*amount*pctn;
+    run;
+    """
+    run_sas(src)
+    out = capsys.readouterr().out
+    assert "--- PCTN ---" in out
+    # 2/6 = 33.33%, 1/6 = 16.67% (pandas to_string default formatting)
+    assert "33.333333" in out or "33.3333" in out or "33.33" in out or "33.3" in out
+    assert "16.666667" in out or "16.6667" in out or "16.67" in out or "16.7" in out
+
+
+def test_proc_tabulate_nmiss(capsys):
+    # NMISS: count of missing values (none in this dataset)
+    src = SALES_DATA + """
+    proc tabulate data=sales;
+      class region product;
+      var amount;
+      table region, product*amount*nmiss;
+    run;
+    """
+    run_sas(src)
+    out = capsys.readouterr().out
+    assert "--- NMISS ---" in out
+    # No missing values, so all cells should be 0
+    assert "0" in out
+
+
+def test_proc_tabulate_cv(capsys):
+    # CV: coefficient of variation (std/mean * 100)
+    src = SALES_DATA + """
+    proc tabulate data=sales;
+      class region;
+      var amount;
+      table region, amount*cv;
+    run;
+    """
+    run_sas(src)
+    out = capsys.readouterr().out
+    assert "--- CV ---" in out
+    # East: mean=150, std=50 -> CV=33.33%
+    # West: mean=266.67, std=152.75 -> CV=57.28%
+    assert "33.3" in out
+    assert "57.2" in out or "57.3" in out
+
+
+def test_proc_tabulate_stderr(capsys):
+    # STDERR: standard error of the mean
+    src = SALES_DATA + """
+    proc tabulate data=sales;
+      class region;
+      var amount;
+      table region, amount*stderr;
+    run;
+    """
+    run_sas(src)
+    out = capsys.readouterr().out
+    assert "--- STDERR ---" in out
+    # East: std=50, n=3 -> SE=28.87
+    # West: std=152.75, n=3 -> SE=88.19
+    assert "28.8" in out
+    assert "88.1" in out or "88.2" in out
+
+
+def test_proc_tabulate_clm(capsys):
+    # CLM: 95% confidence limit for the mean (lower bound)
+    src = SALES_DATA + """
+    proc tabulate data=sales;
+      class region;
+      var amount;
+      table region, amount*clm;
+    run;
+    """
+    run_sas(src)
+    out = capsys.readouterr().out
+    assert "--- CLM ---" in out
+    # East: mean=150, SE=28.87 -> CLM=150-1.96*28.87=93.4
+    # West: mean=266.67, SE=88.19 -> CLM=266.67-1.96*88.19=93.8
+    assert "93." in out
+
+
+def test_proc_tabulate_all_keyword(capsys):
+    # ALL keyword: grand totals row/column
+    src = SALES_DATA + """
+    proc tabulate data=sales;
+      class region product;
+      var amount;
+      table ALL, product*amount*sum;
+    run;
+    """
+    run_sas(src)
+    out = capsys.readouterr().out
+    assert "--- SUM ---" in out
+    # ALL row shows product totals: Widget=550, Gadget=700
+    assert "ALL" in out
+    assert "550" in out
+    assert "700" in out

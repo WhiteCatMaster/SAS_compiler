@@ -56,8 +56,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         ap.error("the following arguments are required: input")
 
     try:
-        with open(args.input, encoding="utf-8", errors="strict") as f:
-            source = f.read()
+        try:
+            with open(args.input, encoding="utf-8") as f:
+                source = f.read()
+        except UnicodeDecodeError:
+            # SAS files from Windows are often saved in Windows-1252
+            with open(args.input, encoding="cp1252") as f:
+                source = f.read()
     except OSError as e:
         print(f"{args.input}: error: cannot read file: {e}", file=sys.stderr)
         return 1

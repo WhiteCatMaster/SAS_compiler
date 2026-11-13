@@ -12,6 +12,35 @@ class ParseError(Exception):
     pass
 
 
+def _expand_var_range(first: str, last: str) -> list[str]:
+    """Expand a SAS numbered variable range like x1-x5 to ['x1','x2','x3','x4','x5'].
+    Also handles 2D array shorthand like g11-g33 → g11,g12,g13,g21,g22,g23,g31,g32,g33.
+    If the range can't be parsed as numbered vars, return [first, last]."""
+    import re as _re
+    m1 = _re.match(r'^(.*?)(\d+)$', first)
+    m2 = _re.match(r'^(.*?)(\d+)$', last)
+    if m1 and m2 and m1.group(1) == m2.group(1):
+        prefix = m1.group(1)
+        s1, s2 = m1.group(2), m2.group(2)
+        # Detect 2D range: same digit count >= 2, first digits differ
+        # e.g. g11-g33: prefix=g, s1=11, s2=33, len=2
+        # Generates: g11,g12,g13,g21,g22,g23,g31,g32,g33
+        if len(s1) == len(s2) and len(s1) >= 2:
+            half = len(s1) // 2
+            row1, col1 = int(s1[:half]), int(s1[half:])
+            row2, col2 = int(s2[:half]), int(s2[half:])
+            if row1 != row2 and col1 <= col2:
+                result = []
+                for r in range(row1, row2 + 1):
+                    for c in range(col1, col2 + 1):
+                        result.append(f"{prefix}{r:0{half}d}{c:0{half}d}")
+                return result
+        lo, hi = int(s1), int(s2)
+        step = 1 if lo <= hi else -1
+        return [f"{prefix}{i}" for i in range(lo, hi + step, step)]
+    return [first, last]
+
+
 _CMP_WORDS = {"eq": "=", "ne": "^=", "lt": "<", "gt": ">", "le": "<=", "ge": ">="}
 
 # The parser is intentionally strict at the DATA-step boundary: an option
@@ -99,10 +128,32 @@ def parse_sas_datetime_literal(text: str) -> float | None:
 
 
 def normalize_dsname(name: str) -> str:
-    parts = name.split(".")
+    # Strip any dataset options like (rename=...) before normalizing.
+    base = re.sub(r"\(.*\)\s*$", "", name, flags=re.DOTALL).strip()
+    parts = base.split(".")
     if len(parts) == 2 and parts[0].lower() in ("work",):
         return parts[1].lower()
     return "_".join(p.lower() for p in parts)
+
+
+def parse_ds_options(name: str) -> dict:
+    """Extract dataset options from a name like 'work.ds(rename=(a=b) drop=c)'."""
+    opts: dict = {"rename": {}, "drop": [], "keep": []}
+    m = re.search(r"\((.*)\)\s*$", name, re.DOTALL)
+    if not m:
+        return opts
+    text = m.group(1)
+    # Parse rename=(old=new ...)
+    rm = re.search(r"\brename\s*=\s*\(([^)]*)\)", text, re.IGNORECASE)
+    if rm:
+        for pair in re.findall(r"(\w+)\s*=\s*(\w+)", rm.group(1)):
+            opts["rename"][pair[0].lower()] = pair[1].lower()
+    # Parse drop= and keep=
+    for key in ("drop", "keep"):
+        km = re.search(rf"\b{key}\s*=\s*([^)]+?)(?=\s+\w+=|\s*\))", text, re.IGNORECASE)
+        if km:
+            opts[key] = [v.lower() for v in km.group(1).split()]
+    return opts
 
 
 class Parser:
@@ -551,6 +602,7 @@ class Parser:
             "set": self._parse_set,
             "merge": self._parse_merge,
             "update": self._parse_update,
+            "modify": self._parse_update,  # MODIFY is semantically similar to UPDATE
             "by": self._parse_by,
             "array": self._parse_array,
             "retain": self._parse_retain,
@@ -559,6 +611,8 @@ class Parser:
             "length": self._parse_length,
             "format": self._parse_format,
             "label": self._parse_label,
+            "attrib": self._parse_attrib,
+            "attribute": self._parse_attrib,
             "output": self._parse_output,
             "if": self._parse_if,
             "do": self._parse_do,
@@ -578,9 +632,29 @@ class Parser:
             "delete": self._parse_delete,
             "return": self._parse_return,
             "declare": self._parse_declare_hash,
+            "goto": self._parse_goto,
+            "go": self._parse_goto_to,  # GO TO label
+            "link": self._parse_link,
         }
         if kw in dispatch:
+            # Disambiguate: if the next token after the keyword is `=`, this
+            # is an assignment to a variable whose name happens to be a keyword
+            # (e.g. `label = 'one'` or `format = x`). Fall through to
+            # assignment parsing instead of the keyword handler.
+            if (self.peek(1).type == TokType.OP and self.peek(1).value == "="
+                    and kw in ("label", "format", "input", "output", "length",
+                               "retain", "drop", "keep", "by", "where", "stop",
+                               "leave", "continue", "delete", "return",
+                               "goto", "link")):
+                return self._parse_assignment_or_sum()
             return dispatch[kw]()
+
+        # Detect bare label `name:` -- a code label for GOTO/LINK
+        if (self.peek(1).type == TokType.OP and self.peek(1).value == ":"
+                and not (self.peek(2).type == TokType.OP and self.peek(2).value == ":")):
+            label = self.advance().value.lower()
+            self.advance()  # consume ':'
+            return A.CodeLabel(name=label)
 
         return self._parse_assignment_or_sum()
 
@@ -931,9 +1005,8 @@ class Parser:
         m1 = re.match(r"^([a-zA-Z_]+)(\d+)$", elt)
         m2 = re.match(r"^([a-zA-Z_]+)(\d+)$", nxt)
         if m1 and m2 and m1.group(1) == m2.group(1):
-            prefix = m1.group(1)
-            lo, hi = int(m1.group(2)), int(m2.group(2))
-            return [f"{prefix}{k}" for k in range(lo, hi + 1)]
+            # Delegate to _expand_var_range which handles 2D names (g11-g33)
+            return _expand_var_range(elt, nxt)
         if len(elt) == 1 and len(nxt) == 1 and elt.isalpha() and nxt.isalpha():
             lo_c, hi_c = ord(elt), ord(nxt)
             step = 1 if hi_c >= lo_c else -1
@@ -1140,6 +1213,64 @@ class Parser:
             entries.append((name, label))
         self.skip_to_semi()
         return A.LabelStmt(entries=entries)
+
+    def _parse_attrib(self):
+        """ATTRIB var1 [var2 ...] LABEL='...' FORMAT=fmt. INFORMAT=ifmt. LENGTH=$n | n;"""
+        self.advance()
+        entries = []
+        while self.peek().type == TokType.IDENT and self.peek().value.lower() not in (
+            "label", "format", "informat", "length"
+        ):
+            var_names = []
+            while self.peek().type == TokType.IDENT and self.peek().value.lower() not in (
+                "label", "format", "informat", "length"
+            ):
+                var_names.append(self.advance().value.lower())
+                if self.peek().type == TokType.OP and self.peek().value == ";":
+                    break
+            attrs: dict = {}
+            while self.peek().type == TokType.IDENT and self.peek().value.lower() in (
+                "label", "format", "informat", "length"
+            ):
+                attr_kw = self.advance().value.lower()
+                if self.peek().type == TokType.OP and self.peek().value == "=":
+                    self.advance()
+                if attr_kw == "label":
+                    attrs["label"] = self.advance().value if self.peek().type == TokType.STRING else ""
+                elif attr_kw in ("format", "informat"):
+                    # read format name + optional width.dec
+                    if self.peek().type == TokType.IDENT:
+                        fmt = self.advance().value
+                        if self.peek().type == TokType.NUM:
+                            fmt += self.advance().value
+                        if self.peek().type == TokType.OP and self.peek().value == ".":
+                            self.advance()
+                            fmt += "."
+                            if self.peek().type == TokType.NUM:
+                                fmt += self.advance().value
+                        attrs[attr_kw] = fmt
+                    elif self.peek().type == TokType.OP and self.peek().value == "$":
+                        self.advance()
+                        fmt = "$"
+                        if self.peek().type == TokType.IDENT:
+                            fmt += self.advance().value
+                        if self.peek().type == TokType.NUM:
+                            fmt += self.advance().value
+                        if self.peek().type == TokType.OP and self.peek().value == ".":
+                            self.advance()
+                            fmt += "."
+                        attrs[attr_kw] = fmt
+                elif attr_kw == "length":
+                    is_char = False
+                    if self.peek().type == TokType.OP and self.peek().value == "$":
+                        self.advance()
+                        is_char = True
+                    n = self.advance().value if self.peek().type == TokType.NUM else "8"
+                    attrs["length"] = ("$" if is_char else "") + n
+            for vn in var_names:
+                entries.append((vn, dict(attrs)))
+        self.skip_to_semi()
+        return A.AttribStmt(entries=entries)
 
     def _parse_output(self):
         self.advance()
@@ -1582,12 +1713,17 @@ class Parser:
             tok = self.peek()
             if tok.type == TokType.OP and tok.value == "@":
                 self.advance()
-                if self.peek().type == TokType.NUMBER:
+                if self.peek().type == TokType.OP and self.peek().value == "@":
+                    # @@ — hold the input line across multiple OUTPUT iterations
+                    self.advance()
+                    items.append(("hold_all",))
+                    has_control = True
+                elif self.peek().type == TokType.NUMBER:
                     n = int(float(self.advance().value))
                     items.append(("ptr_abs", n))
                     has_control = True
-                # `@var`/trailing `@` (hold line for next INPUT) not
-                # supported; skip silently to avoid stalling the loop.
+                # `@var`/trailing single `@` (hold line for next INPUT) not
+                # fully supported; skip silently to avoid stalling the loop.
                 continue
             if tok.type == TokType.OP and tok.value == "+":
                 self.advance()
@@ -1619,7 +1755,35 @@ class Parser:
                 start = None
                 end = None
                 informat = None
-                if self.peek().type == TokType.NUMBER:
+                # Colon-modified informat: `var :informat.` — reads a free-form
+                # token (like a date literal) and converts via the informat.
+                if self.peek().type == TokType.OP and self.peek().value == ":":
+                    self.advance()  # consume ':'
+                    if (
+                        self.peek().type == TokType.IDENT
+                        and (
+                            (self.peek(1).type == TokType.OP and self.peek(1).value == ".")
+                            or (
+                                self.peek(1).type == TokType.NUMBER
+                                and self.peek(1).value.startswith(".")
+                            )
+                        )
+                    ):
+                        raw_name = self.advance().value
+                        full = self._consume_format_suffix(raw_name)
+                        base, _, dec_part = full.partition(".")
+                        m = re.match(r"^([a-zA-Z]+)(\d*)$", base)
+                        if m:
+                            informat = m.group(1).lower()
+                            if m.group(2):
+                                width = int(m.group(2))
+                        else:
+                            informat = base.lower()
+                        if dec_part:
+                            decimals = int(dec_part)
+                        has_control = True
+                    # else: lone ':' with no informat — ignore
+                elif self.peek().type == TokType.NUMBER:
                     nxt1 = self.peek(1)
                     if nxt1.type == TokType.OP and nxt1.value == "-":
                         # column range: var start-end
@@ -1839,6 +2003,40 @@ class Parser:
         self.skip_to_semi()
         return A.DeleteStmt()
 
+    def _parse_goto(self):
+        self.advance()  # consume 'goto'
+        t = self.peek()
+        if t.type == TokType.IDENT:
+            label = self.advance().value.lower()
+        else:
+            label = "unknown"
+        self.skip_to_semi()
+        return A.GotoStmt(label=label)
+
+    def _parse_goto_to(self):
+        """Handle 'GO TO label' (two-word form)."""
+        self.advance()  # consume 'go'
+        t = self.peek()
+        if t.type == TokType.IDENT and t.value.lower() == "to":
+            self.advance()  # consume 'to'
+        t = self.peek()
+        if t.type == TokType.IDENT:
+            label = self.advance().value.lower()
+        else:
+            label = "unknown"
+        self.skip_to_semi()
+        return A.GotoStmt(label=label)
+
+    def _parse_link(self):
+        self.advance()  # consume 'link'
+        t = self.peek()
+        if t.type == TokType.IDENT:
+            label = self.advance().value.lower()
+        else:
+            label = "unknown"
+        self.skip_to_semi()
+        return A.LinkStmt(label=label)
+
     def _parse_return(self):
         self.advance()
         if self.peek().type == TokType.LPAREN:
@@ -1873,6 +2071,16 @@ class Parser:
 
     def _parse_lvalue(self):
         name = self.advance().value.lower()
+        if name == "substr" and self.peek().type == TokType.OP and self.peek().value == "(":
+            # SUBSTR(var, pos [, len]) = value -- substring replacement target
+            self.advance()  # consume '('
+            args = [self.parse_expr()]
+            while self.peek().type == TokType.COMMA:
+                self.advance()
+                args.append(self.parse_expr())
+            if self.peek().type == TokType.OP and self.peek().value == ")":
+                self.advance()
+            return A.Call(name="substr", args=args)
         if self.peek().type == TokType.OP and self.peek().value in ("{", "["):
             self.advance()
             indices = [self.parse_expr()]
@@ -2267,6 +2475,18 @@ class Parser:
                     return A.Call(name=name_l, args=args, pos=t.pos)
                 args = []
                 while self.peek().type != TokType.RPAREN and self.peek().type != TokType.EOF:
+                    # Handle SAS `OF varlist` syntax inside function calls:
+                    # sum(of x1-x3) = sum(x1, x2, x3)
+                    # sum(of x:) = sum(all vars starting with x)
+                    if (self.peek().type == TokType.IDENT
+                            and self.peek().value.lower() == "of"
+                            and self.peek(1).type == TokType.IDENT):
+                        self.advance()  # consume 'of'
+                        of_vars = self._parse_of_varlist()
+                        args.extend(of_vars)
+                        if self.peek().type == TokType.COMMA:
+                            self.advance()
+                        continue
                     args.append(self.parse_expr())
                     if self.peek().type == TokType.COMMA:
                         self.advance()
@@ -2288,6 +2508,45 @@ class Parser:
         # fallback: consume token, return missing
         self.advance()
         return A.Missing()
+
+    def _parse_of_varlist(self) -> list:
+        """Parse an `OF varlist` after the OF keyword has been consumed.
+        Returns a list of Var or ArrayRef AST nodes.
+        Supported forms:
+          x1-x3    => Var(x1), Var(x2), Var(x3)
+          x1--x3   => Var(x1), Var(x2), Var(x3)  (double dash = numbered range)
+          x:       => kept as Var(x:) but noted for special handling
+          x1, x2   => Var(x1), Var(x2)
+        """
+        result = []
+        while True:
+            if self.peek().type != TokType.IDENT:
+                break
+            first_name = self.advance().value.lower()
+            # x: prefix expansion: collect all vars starting with the prefix
+            # (we can't expand at parse time, record as a special Call node)
+            if self.peek().type == TokType.OP and self.peek().value == ":":
+                self.advance()  # consume ':'
+                prefix = first_name
+                result.append(A.Call(name="__of_prefix__", args=[A.Str(prefix)]))
+            elif (self.peek().type == TokType.OP and self.peek().value in ("-", "--")):
+                self.advance()  # consume '-' or '--'
+                if self.peek().type == TokType.IDENT:
+                    last_name = self.advance().value.lower()
+                    # Expand numbered range: x1-x5 → x1, x2, x3, x4, x5
+                    vars_in_range = _expand_var_range(first_name, last_name)
+                    result.extend(A.Var(v) for v in vars_in_range)
+                else:
+                    result.append(A.Var(first_name))
+            else:
+                result.append(A.Var(first_name))
+            if self.peek().type == TokType.COMMA:
+                # consume comma only if next is another var (not ')' or end)
+                if self.peek(1).type == TokType.IDENT:
+                    self.advance()
+                    continue
+            break
+        return result
 
     def _parse_format_spec(self) -> str:
         if self.peek().type == TokType.STRING:
@@ -2493,6 +2752,21 @@ class Parser:
         raw = raw.rstrip(";").rstrip()
         if not raw:
             return ""
+        # If the value starts a parenthesized dataset-options block
+        # (e.g. out=work.long(rename=(x=y))) the first \S+ stops at the first
+        # space inside the parens.  Extend to the matching close paren.
+        if "(" in raw:
+            depth = raw.count("(") - raw.count(")")
+            if depth > 0:
+                pos = m.start() + len(raw)
+                while pos < len(self.source) and depth > 0:
+                    ch = self.source[pos]
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                    pos += 1
+                raw = self.source[m.start():pos].rstrip(";").rstrip()
         # Resync past the consumed value, but never past the terminator: the
         # caller's loop relies on still seeing the ';'.
         target = m.start() + len(raw)

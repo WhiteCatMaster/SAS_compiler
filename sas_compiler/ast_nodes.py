@@ -181,6 +181,13 @@ class LabelStmt(Stmt):
 
 
 @dataclass
+class AttribStmt(Stmt):
+    """ATTRIB var1 ... varn LABEL='...' FORMAT=fmt. INFORMAT=ifmt. LENGTH=$n;
+    Each entry is (varname, {label, format, informat, length})."""
+    entries: list  # [(varname, {attr: value, ...})]
+
+
+@dataclass
 class PutStmt(Stmt):
     """A DATA-step ``PUT`` statement.
 
@@ -238,6 +245,24 @@ class DatalinesStmt(Stmt):
 @dataclass
 class RawStmt(Stmt):
     text: str
+
+
+@dataclass
+class GotoStmt(Stmt):
+    """GOTO label_name; — unconditional jump to a DATA step label."""
+    label: str
+
+
+@dataclass
+class LinkStmt(Stmt):
+    """LINK label_name; — call a labeled subroutine; RETURN; pops back."""
+    label: str
+
+
+@dataclass
+class CodeLabel(Stmt):
+    """label_name: — a code label for GOTO/LINK targets."""
+    name: str
 
 
 @dataclass
