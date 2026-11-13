@@ -481,6 +481,7 @@ class CodeGen:
             self.w("_DS = {}")
             self.w("_FMT = {}")
             self.w("_LBL = {}")
+            self.w("_LEN = {}")
             self.w("_TITLES = [''] * 10")
             self.w("_FOOTNOTES = [''] * 10")
             # Reset the per-program LOG step counter.  Runtime log file
@@ -1953,6 +1954,14 @@ class CodeGen:
                     self.w("_var_lbl_meta = {k: v for k, v in _var_lbl_meta.items() if k in _df.columns}")
                     self.w(f"if _var_fmt_meta: _FMT[{name!r}] = _var_fmt_meta")
                     self.w(f"if _var_lbl_meta: _LBL[{name!r}] = _var_lbl_meta")
+                # Store declared variable lengths from LENGTH/ATTRIB statements
+                _len_meta = {
+                    rename_map.get(n, n): lv
+                    for n, (_, lv) in lengths.items()
+                    if rename_map.get(n, n) is not None
+                }
+                if _len_meta:
+                    self.w(f"_LEN[{name!r}] = {_len_meta!r}")
                 if db_info:
                     libref, table = db_info
                     self.w(f"_r.db_write_table({libref!r}, {table!r}, _df)")
@@ -2705,6 +2714,7 @@ class CodeGen:
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self.w(f"_cont_fmts = _FMT.get({dsname!r}, {{}})")
         self.w(f"_cont_lbls = _LBL.get({dsname!r}, {{}})")
+        self.w(f"_cont_lens = _LEN.get({dsname!r}, {{}})")
         self.w(f"print()")
         self.w(f"print('The CONTENTS Procedure')")
         self.w(f"print()")
@@ -2717,7 +2727,18 @@ class CodeGen:
         self.indent += 1
         self.w("_dt = _df[_c].dtype")
         self.w("_typ = 'Char' if (_dt == object or str(_dt) in ('string','str')) else 'Num'")
-        self.w("_dlen = int(_df[_c].dropna().astype(str).str.len().max()) if _typ == 'Char' and len(_df) > 0 else 8")
+        self.w("if _c in _cont_lens:")
+        self.indent += 1
+        self.w("_dlen = _cont_lens[_c]")
+        self.indent -= 1
+        self.w("elif _typ == 'Char' and len(_df) > 0:")
+        self.indent += 1
+        self.w("_dlen = int(_df[_c].dropna().astype(str).str.len().max()) if _df[_c].dropna().shape[0] > 0 else 1")
+        self.indent -= 1
+        self.w("else:")
+        self.indent += 1
+        self.w("_dlen = 8")
+        self.indent -= 1
         self.w("_fmt = _cont_fmts.get(_c, '')")
         self.w("_lbl = _cont_lbls.get(_c, '')")
         self.w("print(f'  {_i:<3} {_c:<10} {_typ:<6} {_dlen:<5} {_fmt:<8} {_lbl}')")
