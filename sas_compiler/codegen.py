@@ -3300,6 +3300,11 @@ class CodeGen:
 
         # Print in SAS tall format: one row per (class-group, variable)
         noprint = bool(proc.options.get("noprint"))
+        maxdec_raw = proc.options.get("maxdec")
+        try:
+            maxdec = int(maxdec_raw) if maxdec_raw is not None else None
+        except (TypeError, ValueError):
+            maxdec = None
         stat_labels = [_STAT_LABEL.get(s, s.upper()) for s in stat_names]
         if not noprint:
             self._apply_inline_title_clauses(proc)
@@ -3322,7 +3327,10 @@ class CodeGen:
             self.w("_disp_rows.append(_d2)")
             self.indent -= 1
             self.indent -= 1
-            self.w("print(pd.DataFrame(_disp_rows).to_string(index=False, na_rep='.', float_format=_r._sas_num_fmt))")
+            if maxdec is not None:
+                self.w(f"print(pd.DataFrame(_disp_rows).to_string(index=False, na_rep='.', float_format=lambda v: f'{{v:.{maxdec}f}}'))")
+            else:
+                self.w("print(pd.DataFrame(_disp_rows).to_string(index=False, na_rep='.', float_format=_r._sas_num_fmt))")
             self.w("print()")
         if output_clause and output_clause.get("out"):
             self._apply_output_rename(output_clause, var_list, class_list)
