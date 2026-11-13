@@ -392,6 +392,7 @@ class CodeGen:
         self.last_ds_name: str | None = None
         self.current_arrays: dict = {}
         self.hidden_vars: set = set()
+        self._step_var_formats: dict = {}  # format-stmt assignments for current DATA step
         self.db_libs: dict = {}  # libref -> conn string, in program order
         self.sgplot_counter = 0  # for default OUT= filenames (sgplot_1.png, ...)
         self.shewhart_counter = 0  # for default OUT= filenames (shewhart_1.png, ...)
@@ -1285,7 +1286,19 @@ class CodeGen:
                 # treating an empty string as a missing value.
                 parts.append(repr(expr.value))
             else:
-                parts.append(f"_r.sas_str({expr_code})")
+                # If this variable has an assigned FORMAT statement, apply it
+                # (real SAS PUT uses the variable's current format when none
+                # is given inline).
+                var_name = None
+                if isinstance(expr, A.Var):
+                    var_name = expr.name.lower()
+                elif isinstance(expr, A.ArrayRef):
+                    var_name = expr.name.lower()
+                var_fmt = self._step_var_formats.get(var_name) if var_name else None
+                if var_fmt:
+                    parts.append(f"_r.apply_format({expr_code}, {var_fmt!r})")
+                else:
+                    parts.append(f"_r.sas_str({expr_code})")
 
         no_space_after = tuple(
             i for i, separated in enumerate(separators) if separated and i < len(s.args) - 1
@@ -1628,6 +1641,9 @@ class CodeGen:
                 body.append(A.If(cond=A.UnaryOp("not", s.cond), then=[A.DeleteStmt()], orelse=[]))
             else:
                 body.append(s)
+
+        # Expose per-variable formats to _gen_put (used when no inline format given)
+        self._step_var_formats = formats
 
         char_vars = set()
         for n, (is_char, _) in lengths.items():
