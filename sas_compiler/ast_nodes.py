@@ -176,6 +176,11 @@ class FormatStmt(Stmt):
 
 
 @dataclass
+class InformatStmt(Stmt):
+    entries: list  # [(var, informat)]
+
+
+@dataclass
 class LabelStmt(Stmt):
     entries: list  # [(var, label)]
 

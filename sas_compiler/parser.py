@@ -610,6 +610,7 @@ class Parser:
             "keep": self._parse_keep,
             "length": self._parse_length,
             "format": self._parse_format,
+            "informat": self._parse_informat,
             "label": self._parse_label,
             "attrib": self._parse_attrib,
             "attribute": self._parse_attrib,
@@ -1136,6 +1137,12 @@ class Parser:
         entries = self._parse_format_entries()
         self.skip_to_semi()
         return A.FormatStmt(entries=entries)
+
+    def _parse_informat(self):
+        self.advance()
+        entries = self._parse_format_entries()
+        self.skip_to_semi()
+        return A.InformatStmt(entries=entries)
 
     def _parse_format_entries(self):
         """Parse `var [var ...] fmt. [var ... fmt. ...]` where several

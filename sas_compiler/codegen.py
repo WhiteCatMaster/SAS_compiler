@@ -932,7 +932,8 @@ class CodeGen:
         elif isinstance(s, A.SetStmt):
             self._gen_nested_set(s)
         elif isinstance(s, (A.ArrayStmt, A.RetainStmt, A.DropStmt, A.KeepStmt,
-                             A.LengthStmt, A.FormatStmt, A.LabelStmt, A.AttribStmt, A.ByStmt)):
+                             A.LengthStmt, A.FormatStmt, A.InformatStmt, A.LabelStmt,
+                             A.AttribStmt, A.ByStmt)):
             pass  # declarative; only meaningful at top level, already handled there
         elif isinstance(s, A.GotoStmt):
             self.w(f"raise _r._GotoLabel({s.label!r})")
@@ -1517,6 +1518,7 @@ class CodeGen:
         lengths: dict = {}
         formats: dict = {}
         labels: dict = {}
+        informats: dict = {}  # from INFORMAT statement
         body = []
 
         for s in ds.statements:
@@ -1541,6 +1543,8 @@ class CodeGen:
                     lengths[n] = (is_char, ln)
             elif isinstance(s, A.FormatStmt):
                 formats.update(dict(s.entries))
+            elif isinstance(s, A.InformatStmt):
+                informats.update(dict(s.entries))
             elif isinstance(s, A.LabelStmt):
                 labels.update(dict(s.entries))
             elif isinstance(s, A.AttribStmt):
@@ -1749,7 +1753,7 @@ class CodeGen:
             else:
                 self.w("_iter = _r.iter_concat(_s_dfs)")
         elif datalines_stmt is not None and input_stmt is not None:
-            rows = self._parse_datalines_rows(datalines_stmt, input_stmt)
+            rows = self._parse_datalines_rows(datalines_stmt, input_stmt, informats)
             rows_src = "[" + ", ".join(self._dict_literal(r) for r in rows) + "]"
             self.w(f"_iter = [(row, {{}}) for row in {rows_src}]")
         elif infile_stmt is not None and input_stmt is not None:
@@ -2069,11 +2073,12 @@ class CodeGen:
         return "{" + ", ".join(f"{k!r}: {lit(v)}" for k, v in row.items()) + "}"
 
     @staticmethod
-    def _parse_datalines_rows(datalines: A.DatalinesStmt, inp: A.InputStmt) -> list:
+    def _parse_datalines_rows(datalines: A.DatalinesStmt, inp: A.InputStmt,
+                               extra_informats: dict | None = None) -> list:
         import sas_compiler.runtime as _rt
         rows = []
         # Build informat map and detect special modes from inp.items
-        informat_map: dict = {}
+        informat_map: dict = dict(extra_informats or {})
         hold_all = False
         lines_per_row = 1
         if inp.items:
