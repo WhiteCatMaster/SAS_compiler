@@ -3564,6 +3564,34 @@ def seed_char_defaults(pdv: dict, skip, *dfs):
                 pdv[col] = ""
 
 
+def seed_merge_pdv(pdv: dict, skip, by_vars, *dfs):
+    """Establish SAS-correct PDV column order for MERGE/UPDATE steps.
+
+    In SAS, the PDV for a MERGE step is ordered: BY variables first, then
+    all other variables from each source dataset in declaration order.
+    We seed every column here (char='' and numeric=MISSING) so that
+    pdv.update(_row) later only updates values without changing insertion
+    order."""
+    # BY vars first
+    for v in by_vars:
+        if v not in pdv:
+            pdv[v] = MISSING  # will be overwritten by first row
+    # Then all source columns in source-dataset order
+    for df in dfs:
+        if df is None:
+            continue
+        for col in df.columns:
+            if col in pdv:
+                continue  # already inserted (e.g. it's a BY var or prior source)
+            if col in skip:
+                continue
+            dt = df[col].dtype
+            if dt == object or pd.api.types.is_string_dtype(dt):
+                pdv[col] = ""
+            else:
+                pdv[col] = MISSING
+
+
 def _by_key(row, by_vars):
     return tuple(row.get(v, MISSING) for v in by_vars)
 

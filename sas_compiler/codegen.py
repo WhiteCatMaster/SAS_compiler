@@ -1715,11 +1715,12 @@ class CodeGen:
                 inflag = opts.get("in_flag")
                 inflag_lit = repr(inflag) if inflag else "None"
                 self.w(f"_m_sources.append(({name!r}, {dfcode}, {inflag_lit}))")
-            self.w(f"_r.seed_char_defaults(pdv, {char_skip!r}, *[_s for _, _s, _f in _m_sources])")
             if by_vars:
                 byvars_lit = ", ".join(repr(v) for v in by_vars)
+                self.w(f"_r.seed_merge_pdv(pdv, {char_skip!r}, [{byvars_lit}], *[_s for _, _s, _f in _m_sources])")
                 self.w(f"_iter = _r.iter_merge_by(_m_sources, [{byvars_lit}])")
             else:
+                self.w(f"_r.seed_char_defaults(pdv, {char_skip!r}, *[_s for _, _s, _f in _m_sources])")
                 self.w("_iter = _r.iter_merge_positional([_s for _, _s, _f in _m_sources])")
         elif update_stmt is not None:
             self.w("_m_sources = []")
@@ -1728,11 +1729,12 @@ class CodeGen:
                 inflag = opts.get("in_flag")
                 inflag_lit = repr(inflag) if inflag else "None"
                 self.w(f"_m_sources.append(({name!r}, {dfcode}, {inflag_lit}))")
-            self.w(f"_r.seed_char_defaults(pdv, {char_skip!r}, *[_s for _, _s, _f in _m_sources])")
             if by_vars:
                 byvars_lit = ", ".join(repr(v) for v in by_vars)
+                self.w(f"_r.seed_merge_pdv(pdv, {char_skip!r}, [{byvars_lit}], *[_s for _, _s, _f in _m_sources])")
                 self.w(f"_iter = _r.iter_update_by(_m_sources, [{byvars_lit}])")
             else:
+                self.w(f"_r.seed_char_defaults(pdv, {char_skip!r}, *[_s for _, _s, _f in _m_sources])")
                 self.w("_iter = _r.iter_merge_positional([_s for _, _s, _f in _m_sources])")
         elif set_stmt is not None:
             self.w("_s_dfs = []")
