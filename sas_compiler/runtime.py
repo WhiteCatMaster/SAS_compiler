@@ -3482,11 +3482,81 @@ def intck(interval, start, end):
     return float(n)
 
 
+def _intnx_period_start(interval: str, d: date):
+    """Return the first day of the interval period containing d."""
+    if interval == "day":
+        return d
+    if interval == "week":
+        return _sas_sunday(d)
+    if interval == "month":
+        return date(d.year, d.month, 1)
+    if interval == "year":
+        return date(d.year, 1, 1)
+    if interval in ("qtr", "quarter"):
+        q_start_month = ((d.month - 1) // 3) * 3 + 1
+        return date(d.year, q_start_month, 1)
+    if interval in ("semiyear", "halfyear"):
+        h_start_month = ((d.month - 1) // 6) * 6 + 1
+        return date(d.year, h_start_month, 1)
+    return d
+
+
+def _intnx_period_end(interval: str, d: date):
+    """Return the last day of the interval period containing d."""
+    import calendar
+    if interval == "day":
+        return d
+    if interval == "week":
+        return _sas_sunday(d) + timedelta(days=6)
+    if interval == "month":
+        last = calendar.monthrange(d.year, d.month)[1]
+        return date(d.year, d.month, last)
+    if interval == "year":
+        return date(d.year, 12, 31)
+    if interval in ("qtr", "quarter"):
+        q_end_month = ((d.month - 1) // 3) * 3 + 3
+        last = calendar.monthrange(d.year, q_end_month)[1]
+        return date(d.year, q_end_month, last)
+    if interval in ("semiyear", "halfyear"):
+        h_end_month = ((d.month - 1) // 6) * 6 + 6
+        last = calendar.monthrange(d.year, h_end_month)[1]
+        return date(d.year, h_end_month, last)
+    return d
+
+
 def intnx(interval, start, n, alignment=None):
     d = _to_date(start)
     if not d:
         return MISSING
     interval = sas_text(interval).strip().lower()
+    al = sas_text(alignment).strip().lower() if alignment else "s"
+    # With "beginning" alignment: advance to start of the nth period
+    if al in ("b", "beginning"):
+        period_start = _intnx_period_start(interval, d)
+        d2 = _intnx_date(interval, period_start, int(n))
+        if d2 is None:
+            return MISSING
+        result = _intnx_period_start(interval, d2)
+        return float((result - SAS_EPOCH).days)
+    # With "end" alignment: advance to end of the nth period
+    if al in ("e", "end"):
+        period_start = _intnx_period_start(interval, d)
+        d2 = _intnx_date(interval, period_start, int(n))
+        if d2 is None:
+            return MISSING
+        result = _intnx_period_end(interval, d2)
+        return float((result - SAS_EPOCH).days)
+    # With "middle" alignment: advance to middle of the nth period
+    if al in ("m", "middle"):
+        period_start = _intnx_period_start(interval, d)
+        d2 = _intnx_date(interval, period_start, int(n))
+        if d2 is None:
+            return MISSING
+        p_start = _intnx_period_start(interval, d2)
+        p_end = _intnx_period_end(interval, d2)
+        mid = p_start + (p_end - p_start) // 2
+        return float((mid - SAS_EPOCH).days)
+    # Default "same" alignment: keep the same day-of-period
     d2 = _intnx_date(interval, d, int(n))
     if d2 is None:
         return MISSING
