@@ -2930,17 +2930,17 @@ class CodeGen:
                         self.w(f"_into_res = _con.execute({clean_stmt!r}).fetchall()")
                         self.w(f"for _into_i, _into_row in zip({range_code}, _into_res):")
                         self.indent += 1
-                        self.w(f"_MACRO_SESSION.set_var({prefix!r} + str(_into_i), str(_into_row[0]).strip())")
+                        self.w(f"_MACRO_SESSION.set_var({prefix!r} + str(_into_i), _r.sas_str(_into_row[0]).strip())")
                         self.indent -= 1
                         self.w("_res = None")
                     else:
                         self.w(f"_into_res = _con.execute({clean_stmt!r}).fetchone()")
-                        self.w(f"if _into_res: _MACRO_SESSION.set_var({var1!r}, str(_into_res[0]).strip())")
+                        self.w(f"if _into_res: _MACRO_SESSION.set_var({var1!r}, _r.sas_str(_into_res[0]).strip())")
                         self.w("_res = None")
                 else:
                     # Single value
                     self.w(f"_into_res = _con.execute({clean_stmt!r}).fetchone()")
-                    self.w(f"if _into_res: _MACRO_SESSION.set_var({var1!r}, str(_into_res[0]).strip())")
+                    self.w(f"if _into_res: _MACRO_SESSION.set_var({var1!r}, _r.sas_str(_into_res[0]).strip())")
                     self.w("_res = None")
                 continue  # skip the default _res = _con.execute(...)
             m = re.match(r"(?is)^\s*create\s+table\s+([A-Za-z_][A-Za-z0-9_.]*)\s+as\s+(select.*)$", stmt)
