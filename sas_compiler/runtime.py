@@ -26,11 +26,30 @@ import pandas as pd
 MISSING = float("nan")
 
 
-def _sas_num_fmt(v: float) -> str:
-    """BEST12.-style: integer-valued floats show no decimal point."""
-    if isinstance(v, float) and v == v and abs(v) < 1e15 and v == int(v):
+def _sas_num_fmt(v: float, width: int = 12) -> str:
+    """BEST12.-style: fit the most precise representation in `width` chars."""
+    if isinstance(v, float) and v != v:  # NaN
+        return "."
+    if isinstance(v, float) and v == int(v) and abs(v) < 1e15:
         return str(int(v))
-    return f"{v:g}"
+    # Try increasing decimal places until the string exceeds width
+    s = repr(v)  # full precision
+    # Try fixed-point with decreasing decimal places
+    for dec in range(10, -1, -1):
+        try:
+            candidate = f"{v:.{dec}f}"
+        except (ValueError, OverflowError):
+            break
+        # Remove trailing zeros but keep at least one decimal digit
+        candidate = candidate.rstrip("0").rstrip(".")
+        if len(candidate) <= width:
+            return candidate
+    # Fall back to scientific notation
+    sci = f"{v:.6E}"
+    # SAS uses capital E; remove extra zeros in exponent: E+008 → E+8
+    import re as _re
+    sci = _re.sub(r'E([+-])0+(\d)', r'E\1\2', sci)
+    return sci
 
 
 # Patch pd.DataFrame.to_string globally so all proc output uses SAS defaults:
@@ -5748,7 +5767,8 @@ def proc_freq_table(df: pd.DataFrame, variables, *, include_missing: bool = Fals
         print()
 
         def print_matrix(title: str, values, *, integer: bool = False,
-                         total_values=None, grand_total=None):
+                         total_values=None, grand_total=None,
+                         row_total_values=None):
             print(title)
             headers = [""] + [_freq_text(value) for value, _count in col_levels] + ["Total"]
             rows = []
@@ -5759,7 +5779,10 @@ def proc_freq_table(df: pd.DataFrame, variables, *, include_missing: bool = Fals
                         str(int(round(value))) if integer
                         else f"{float(value):.2f}"
                     )
-                if integer:
+                if row_total_values is not None:
+                    row_tot = row_total_values[ri]
+                    row.append(str(int(round(row_tot))) if integer else f"{float(row_tot):.2f}")
+                elif integer:
                     row.append(str(int(round(sum(values[ri])))))
                 else:
                     row.append(f"{float(sum(values[ri])):.2f}")
@@ -5814,11 +5837,17 @@ def proc_freq_table(df: pd.DataFrame, variables, *, include_missing: bool = Fals
                      for ci in range(len(col_levels))]
                     for ri in range(len(row_levels))
                 ]
+                # Row "Total" for Column Percent = row_total/n*100 (not sum of col percents)
+                col_pct_row_totals = [
+                    100.0 * row_totals[ri] / n if n else 0.0
+                    for ri in range(len(row_levels))
+                ]
                 print_matrix(
                     "Column Percent", col_percent,
                     total_values=[100.0 if col_totals[ci] else 0.0
                                   for ci in range(len(col_levels))],
                     grand_total=100.0 if n else 0.0,
+                    row_total_values=col_pct_row_totals,
                 )
         if expected:
             print_matrix(

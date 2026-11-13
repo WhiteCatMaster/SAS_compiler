@@ -254,9 +254,9 @@ def test_proc_tabulate_pctn(capsys):
     run_sas(src)
     out = capsys.readouterr().out
     assert "--- PCTN ---" in out
-    # 2/6 = 33.33%, 1/6 = 16.67% (pandas to_string default formatting)
-    assert "33.333333" in out or "33.3333" in out or "33.33" in out or "33.3" in out
-    assert "16.666667" in out or "16.6667" in out or "16.67" in out or "16.7" in out
+    # 2/6 = 33.33%, 1/6 = 16.67% — accept any reasonable precision
+    assert any(s in out for s in ("33.333333333", "33.333333", "33.3333", "33.33", "33.3"))
+    assert any(s in out for s in ("16.666666667", "16.666667", "16.6667", "16.67", "16.7"))
 
 
 def test_proc_tabulate_nmiss(capsys):
