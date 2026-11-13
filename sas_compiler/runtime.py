@@ -1211,6 +1211,16 @@ def cats(*args):
     return "".join(sas_text(a).strip() for a in args if not is_missing(a))
 
 
+def cat(*args):
+    """CAT: concatenate without stripping."""
+    return "".join(sas_text(a) for a in args if not is_missing(a))
+
+
+def catt(*args):
+    """CATT: concatenate with trailing blanks stripped from each arg."""
+    return "".join(sas_text(a).rstrip() for a in args if not is_missing(a))
+
+
 def tranwrd(s, target, repl):
     # Replacing with an empty needle would insert `repl` between every
     # character, so a missing/blank target leaves the source unchanged.

@@ -39,7 +39,7 @@ _DISTANCE_STD_METHODS = {"std"}
 
 CHAR_FUNCS = {
     "upcase", "lowcase", "propcase", "substr", "substrn", "scan", "put", "strip", "trim",
-    "left", "compress", "cats", "catx", "cat", "tranwrd", "ifc", "coalescec",
+    "left", "compress", "cats", "catx", "cat", "catt", "tranwrd", "ifc", "coalescec",
     "lpad", "rpad", "strtok", "translate_table", "tran_table",
 }
 
@@ -102,7 +102,7 @@ _FUNC_MAP = {
 
 _DIRECT_FUNCS = {
     "substr", "substrn", "upcase", "lowcase", "propcase", "trim", "strip", "left",
-    "compress", "length", "lengthn", "lengthc", "scan", "countw", "countc", "cat", "catx",
+    "compress", "length", "lengthn", "lengthc", "scan", "countw", "countc", "cat", "catt", "catx",
     "cats", "tranwrd", "translate", "translate_table", "tran_table", "verify", "prxmatch",
     "compbl", "findc", "findw", "dequote",
     "indexc", "indexw", "lpad", "rpad", "strtok", "today", "intck",
@@ -126,7 +126,7 @@ _FUNC_ARITY = {
     "propcase": (1, 1), "trim": (1, 1), "strip": (1, 1), "left": (1, 1),
     "compress": (1, 2), "length": (1, 1), "lengthn": (1, 1), "lengthc": (1, 1),
     "scan": (2, 3), "countw": (1, 3), "countc": (2, 3), "count": (2, 3),
-    "cat": (1, None), "cats": (1, None), "catx": (2, None), "dequote": (1, 1),
+    "cat": (1, None), "catt": (1, None), "cats": (1, None), "catx": (2, None), "dequote": (1, 1),
     "tranwrd": (3, 3), "translate": (2, 3), "translate_table": (2, 2),
     "tran_table": (2, 2), "verify": (2, None), "index": (2, None),
     "indexc": (2, None), "indexw": (2, 3), "quote": (1, 2),

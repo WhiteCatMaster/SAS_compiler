@@ -4408,11 +4408,17 @@ class Parser:
                     continue
                 if is_char:
                     if self.peek().type == TokType.STRING:
-                        val = self.advance().value
+                        # Collect all comma-separated values before '='
+                        vals = [self.advance().value]
+                        while (self.peek().type == TokType.COMMA
+                               and self.peek(1).type == TokType.STRING):
+                            self.advance()  # consume ','
+                            vals.append(self.advance().value)
                         if self.peek().type == TokType.OP and self.peek().value == "=":
                             self.advance()
                         label = self.advance().value if self.peek().type == TokType.STRING else ""
-                        entries.append((val, label))
+                        for val in vals:
+                            entries.append((val, label))
                     else:
                         self.advance()
                 else:
