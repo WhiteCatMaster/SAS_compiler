@@ -3849,16 +3849,17 @@ class CodeGen:
         self.indent -= 1
         self.w("if _idvar:")
         self.indent += 1
+        self.w("for _v in _vlist:")
+        self.indent += 1
         self.w("_row = dict(zip(_byvars, _key))")
+        self.w("_row['_name_'] = _v")
         self.w("for _rec in _recs:")
         self.indent += 1
         self.w("_colname = _r.sas_text(_rec.get(_idvar))")
-        self.w("for _v in _vlist:")
-        self.indent += 1
         self.w("_row[_colname] = _rec.get(_v)")
         self.indent -= 1
-        self.indent -= 1
         self.w("_rows.append(_row)")
+        self.indent -= 1
         self.indent -= 1
         self.w("else:")
         self.indent += 1
