@@ -3725,7 +3725,10 @@ class CodeGen:
         self.w("for _v in _vlist:")
         self.indent += 1
         self.w("_row = dict(zip(_byvars, _key))")
-        self.w("_row['_name_'] = _v")
+        name_col = proc.options.get("name", "_name_")
+        if not isinstance(name_col, str):
+            name_col = "_name_"
+        self.w(f"_row[{name_col!r}] = _v")
         self.w("for _i, _rec in enumerate(_recs):")
         self.indent += 1
         stem = proc.options.get("prefix")
