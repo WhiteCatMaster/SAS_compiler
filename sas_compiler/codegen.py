@@ -101,7 +101,7 @@ _FUNC_MAP = {
 }
 
 _DIRECT_FUNCS = {
-    "substr", "substrn", "upcase", "lowcase", "propcase", "trim", "strip", "left",
+    "substr", "substrn", "upcase", "lowcase", "propcase", "trim", "strip", "left", "right",
     "compress", "length", "lengthn", "lengthc", "scan", "countw", "countc", "cat", "catt", "catx",
     "cats", "tranwrd", "translate", "translate_table", "tran_table", "verify", "prxmatch",
     "compbl", "findc", "findw", "dequote",
@@ -123,7 +123,7 @@ _DIRECT_FUNCS = {
 _FUNC_ARITY = {
     # character
     "substr": (2, 3), "substrn": (2, 3), "upcase": (1, 1), "lowcase": (1, 1),
-    "propcase": (1, 1), "trim": (1, 1), "strip": (1, 1), "left": (1, 1),
+    "propcase": (1, 1), "trim": (1, 1), "strip": (1, 1), "left": (1, 1), "right": (1, 1),
     "compress": (1, 2), "length": (1, 1), "lengthn": (1, 1), "lengthc": (1, 1),
     "scan": (2, 3), "countw": (1, 3), "countc": (2, 3), "count": (2, 3),
     "cat": (1, None), "catt": (1, None), "cats": (1, None), "catx": (2, None), "dequote": (1, 1),

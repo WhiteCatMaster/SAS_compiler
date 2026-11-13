@@ -1005,6 +1005,13 @@ def left(s):
     return _char_arg(s).lstrip()
 
 
+def right(s):
+    """SAS RIGHT: right-justify by moving trailing blanks to the front."""
+    sv = _char_arg(s)
+    stripped = sv.rstrip()
+    return ' ' * (len(sv) - len(stripped)) + stripped
+
+
 def compress(s, chars=None):
     s = _char_arg(s)
     if chars is None:
