@@ -3196,8 +3196,9 @@ def apply_format(value, fmt: str) -> str:
         w = width or (dec + 2)
         return f"{v:0{w}.{dec}f}"
     if name in ("best", "", "f"):
-        s = f"{v:.{dec}f}" if dec else sas_str(v)
-        return s
+        if dec:
+            return f"{v:.{dec}f}"
+        return _sas_num_fmt(v, width or 12)
 
     if name in ("e", "scientific"):
         # SAS Ew.d: scientific notation, e.g. E12.4 → "1.2345E+06"
