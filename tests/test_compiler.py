@@ -1470,9 +1470,9 @@ def test_proc_print_id_not_in_var_list(capsys):
     # treats id specially (as the row label instead of a data column)
     assert list(ds["a"].columns) == ["id", "name", "score"]
     out = capsys.readouterr().out
-    # the id values (1.0/2.0) become the row label; "id" isn't a second,
-    # duplicate data column in the printed table
-    assert "1.0" in out and "2.0" in out
+    # the id values become the row label (shown as integers via _sas_num_fmt);
+    # "id" isn't a second, duplicate data column in the printed table
+    assert "1" in out and "2" in out
     header_line = out.splitlines()[0]
     assert "id" not in header_line.split()
 

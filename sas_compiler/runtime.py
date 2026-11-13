@@ -105,7 +105,12 @@ def sas_print_df(df, **kwargs):
     data_lines = data_text.split("\n")
 
     # Compute the Obs column width: max of index name and widest index value
-    idx_vals = [str(v) for v in df.index]
+    # Use _sas_num_fmt for numeric values (avoids "101.0" for integer floats)
+    def _fmt_idx(v):
+        if isinstance(v, float):
+            return _sas_num_fmt(v)
+        return str(v)
+    idx_vals = [_fmt_idx(v) for v in df.index]
     idx_width = max(len(idx_name), max((len(v) for v in idx_vals), default=0))
 
     # The header line from to_string(index=False) may have a leading space
