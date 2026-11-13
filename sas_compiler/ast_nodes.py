@@ -114,6 +114,7 @@ class DoBlock(Stmt):
     cond: Expr | None
     body: list
     over_array: str | None = None
+    values: list | None = None  # discrete value list: DO i = 1, 2, 5;
 
 
 @dataclass

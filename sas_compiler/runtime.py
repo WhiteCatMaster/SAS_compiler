@@ -711,7 +711,23 @@ def _num_rank(v):
 
 
 def _cmp(a, b):
-    if isinstance(a, str) or isinstance(b, str):
+    # SAS mixed char/num: when one operand is char and the other is numeric,
+    # attempt to convert the char to numeric and compare numerically.
+    a_str = isinstance(a, str)
+    b_str = isinstance(b, str)
+    if a_str and not b_str:
+        try:
+            a = float(a.strip())
+            a_str = False
+        except (ValueError, AttributeError):
+            pass
+    elif b_str and not a_str:
+        try:
+            b = float(b.strip())
+            b_str = False
+        except (ValueError, AttributeError):
+            pass
+    if a_str or b_str:
         sa = "" if is_missing(a) else str(a)
         sb = "" if is_missing(b) else str(b)
         # SAS compares character values as if both were blank-padded to the

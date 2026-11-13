@@ -1233,6 +1233,21 @@ class CodeGen:
             self.indent -= 1
             return
         if s.kind == "iterative":
+            if s.values is not None:
+                # Discrete value list: DO i = 1, 2, 5;
+                vals_code = ", ".join(self.gen_expr(val) for val in s.values)
+                v = self.newtmp("v")
+                self.w(f"for {v} in [{vals_code}]:")
+                self.indent += 1
+                self.w(f"pdv[{s.var!r}] = {v}")
+                self.loop_stack.append({"kind": "iterative_list"})
+                try:
+                    for st in s.body:
+                        self.gen_stmt(st)
+                finally:
+                    self.loop_stack.pop()
+                self.indent -= 1
+                return
             lo, hi, by, v = (self.newtmp(p) for p in ("lo", "hi", "by", "v"))
             self.w(f"{lo} = {self.gen_expr(s.start)}")
             self.w(f"{hi} = {self.gen_expr(s.stop)}")

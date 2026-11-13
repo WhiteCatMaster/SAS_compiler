@@ -1410,6 +1410,19 @@ class Parser:
             var = self.advance().value.lower()
             self.advance()  # '='
             start = self.parse_expr()
+            # Check for discrete value list: DO i = 1, 2, 5;
+            if self.peek().type == TokType.COMMA:
+                values = [start]
+                while self.peek().type == TokType.COMMA:
+                    self.advance()  # ','
+                    values.append(self.parse_expr())
+                self.skip_to_semi()
+                body = self._parse_stmt_list(stop_kws={"end"})
+                if self.is_kw("end"):
+                    self.advance()
+                    self.skip_to_semi()
+                return A.DoBlock(kind="iterative", var=var, start=None, stop=None, by=None, cond=None,
+                                 body=body, values=values)
             self.eat_kw("to")
             stop = self.parse_expr()
             by = None
