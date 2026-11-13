@@ -3183,13 +3183,16 @@ def apply_format(value, fmt: str) -> str:
             return s
 
     if name == "comma":
-        return f"{v:,.{dec}f}"
+        s = f"{v:,.{dec}f}"
+        return '*' * width if (width and len(s) > width) else s
     if name in ("commax", "commaX".lower()):
         # COMMAXw.d: European style ('.' thousands, ',' decimals).
         s = f"{v:,.{dec}f}"
-        return s.replace(",", "\x00").replace(".", ",").replace("\x00", ".")
+        s = s.replace(",", "\x00").replace(".", ",").replace("\x00", ".")
+        return '*' * width if (width and len(s) > width) else s
     if name == "dollar":
-        return f"${v:,.{dec}f}"
+        s = f"${v:,.{dec}f}"
+        return '*' * width if (width and len(s) > width) else s
     if name == "percent":
         return f"{v * 100:.{dec}f}%"
     if name == "z":
