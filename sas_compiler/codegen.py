@@ -2964,7 +2964,7 @@ class CodeGen:
                 tbl = normalize_dsname(m.group(1))
                 self.w(f"_DS[{tbl!r}] = _con.execute('select * from \"{tbl}\"').df()")
                 self.last_ds_name = tbl
-            elif re.match(r"(?is)^\s*select", stmt):
+            elif re.match(r"(?is)^\s*(select|with\s)", stmt):
                 self.w("if _res is not None: print(_res.df().to_string(index=False, na_rep='.', float_format=_r._sas_num_fmt))")
         # Write back any tables mutated by DML
         self.w("for _dml_tbl in _dml_tables:")
@@ -5184,6 +5184,9 @@ class CodeGen:
         return f"_DS[{flat!r}]", flat
 
     def _gen_proc_compare(self, proc: A.ProcStep):
+        # DATA= is a synonym for BASE= in PROC COMPARE
+        if "data" in proc.options and "base" not in proc.options:
+            proc.options["base"] = proc.options["data"]
         base_expr, _ = self._src_for_option(proc, "base")
         compare_expr, _ = self._src_for_option(proc, "compare")
         id_clause = self._clause(proc, "id")
