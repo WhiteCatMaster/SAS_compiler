@@ -2820,6 +2820,9 @@ class CodeGen:
             m2 = re.match(r"(?is)^\s*delete\s+from\s+(?:work\.)?([A-Za-z_]\w*)", stmt)
             if m2:
                 dml_tables.add(m2.group(1).lower())
+            m2 = re.match(r"(?is)^\s*alter\s+table\s+(?:work\.)?([A-Za-z_]\w*)", stmt)
+            if m2:
+                dml_tables.add(m2.group(1).lower())
         self.w("_con = duckdb.connect()")
         self.w("_dml_tables = " + repr(dml_tables))
         # Register all DataFrames under a private name, then expose them either
@@ -2887,14 +2890,34 @@ class CodeGen:
         for _, stmt in proc.clauses:
             # Strip work. prefix so DuckDB finds tables registered without it
             clean_stmt = re.sub(r"(?i)\bwork\.", "", stmt)
+            # Translate SAS type names to DuckDB types in ALTER TABLE ADD
+            clean_stmt = re.sub(r"(?i)\bnum\b", "DOUBLE", clean_stmt)
+            clean_stmt = re.sub(r"(?i)\bchar\b(?!\s*\()", "VARCHAR", clean_stmt)
             m = re.match(r"(?is)^\s*create\s+table\s+([A-Za-z_][A-Za-z0-9_.]*)\s+as\s+(select.*)$", stmt)
-            self.w(f"_res = _con.execute({clean_stmt!r})")
+            # DROP TABLE: our non-DML tables are DuckDB views, so try both
+            m_drop = re.match(r"(?is)^\s*drop\s+table\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;?$", stmt)
+            if m_drop:
+                tbl = normalize_dsname(m_drop.group(1))
+                self.w("try:")
+                self.indent += 1
+                self.w(f"_con.execute('DROP TABLE IF EXISTS \"{tbl}\"')")
+                self.indent -= 1
+                self.w("except Exception: pass")
+                self.w("try:")
+                self.indent += 1
+                self.w(f"_con.execute('DROP VIEW IF EXISTS \"{tbl}\"')")
+                self.indent -= 1
+                self.w("except Exception: pass")
+                self.w(f"_DS.pop({tbl!r}, None)")
+                self.w("_res = None")
+            else:
+                self.w(f"_res = _con.execute({clean_stmt!r})")
             if m:
                 tbl = normalize_dsname(m.group(1))
                 self.w(f"_DS[{tbl!r}] = _con.execute('select * from \"{tbl}\"').df()")
                 self.last_ds_name = tbl
             elif re.match(r"(?is)^\s*select", stmt):
-                self.w("print(_res.df().to_string(index=False, na_rep='.', float_format=_r._sas_num_fmt))")
+                self.w("if _res is not None: print(_res.df().to_string(index=False, na_rep='.', float_format=_r._sas_num_fmt))")
         # Write back any tables mutated by DML
         self.w("for _dml_tbl in _dml_tables:")
         self.indent += 1
