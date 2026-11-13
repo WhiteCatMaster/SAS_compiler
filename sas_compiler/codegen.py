@@ -3250,6 +3250,11 @@ class CodeGen:
         var_clause = self._clause(proc, "var")
         output_clause = self._clause(proc, "output")
         stat_names = self._requested_stats(proc)
+        # Also compute any stats needed by the OUTPUT clause
+        if output_clause:
+            for statkw, _var, _newname in output_clause.get("stats", []):
+                if statkw in _STAT_EXPR and statkw not in stat_names:
+                    stat_names = list(stat_names) + [statkw]
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         if var_clause:
