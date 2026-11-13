@@ -717,27 +717,27 @@ def _cmp(a, b):
 
 
 def eq(a, b):
-    return _cmp(a, b) == 0
+    return 1 if _cmp(a, b) == 0 else 0
 
 
 def ne(a, b):
-    return _cmp(a, b) != 0
+    return 1 if _cmp(a, b) != 0 else 0
 
 
 def lt(a, b):
-    return _cmp(a, b) < 0
+    return 1 if _cmp(a, b) < 0 else 0
 
 
 def gt(a, b):
-    return _cmp(a, b) > 0
+    return 1 if _cmp(a, b) > 0 else 0
 
 
 def le(a, b):
-    return _cmp(a, b) <= 0
+    return 1 if _cmp(a, b) <= 0 else 0
 
 
 def ge(a, b):
-    return _cmp(a, b) >= 0
+    return 1 if _cmp(a, b) >= 0 else 0
 
 
 def _colon_cmp(a, b):
@@ -782,10 +782,10 @@ def ge_colon(a, b):
     return _colon_cmp(a, b) >= 0
 
 
-def sas_between(value, low, high) -> bool:
+def sas_between(value, low, high):
     """SAS BETWEEN: value between low and high inclusive, using SAS comparison
     semantics (missing sorts lowest)."""
-    return ge(value, low) and le(value, high)
+    return 1 if (ge(value, low) and le(value, high)) else 0
 
 
 def _in_character_text(v) -> str:
@@ -818,15 +818,15 @@ def _in_equal(a, b) -> bool:
     return eq(a, b)
 
 
-def sas_in(v, items) -> bool:
-    return any(_in_equal(v, it) for it in items)
+def sas_in(v, items):
+    return 1 if any(_in_equal(v, it) for it in items) else 0
 
 
-def contains(haystack, needle) -> bool:
+def contains(haystack, needle):
     """SAS CONTAINS (and `?`) operator: case-sensitive substring test."""
     if is_missing(haystack) or is_missing(needle):
-        return False
-    return sas_text(needle) in sas_text(haystack)
+        return 0
+    return 1 if sas_text(needle) in sas_text(haystack) else 0
 
 
 def sas_like(value, pattern) -> bool:
