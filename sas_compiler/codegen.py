@@ -3283,29 +3283,31 @@ class CodeGen:
             self.indent -= 1
 
         # Print in SAS tall format: one row per (class-group, variable)
+        noprint = bool(proc.options.get("noprint"))
         stat_labels = [_STAT_LABEL.get(s, s.upper()) for s in stat_names]
-        self._apply_inline_title_clauses(proc)
-        self.w("for _t in _TITLES:")
-        self.indent += 1
-        self.w("if _t: print(_t)")
-        self.indent -= 1
-        self.w("print('\\nThe MEANS Procedure\\n')")
-        self.w("_disp_rows = []")
-        self.w(f"for _r2 in _rows:")
-        self.indent += 1
-        self.w(f"for _v2 in {vl}:")
-        self.indent += 1
-        self.w("_d2 = {}")
-        for cls in class_list:
-            self.w(f"if {cls!r} in _r2: _d2[{cls!r}] = _r2[{cls!r}]")
-        self.w("_d2['Variable'] = _v2")
-        for stat, lbl in zip(stat_names, stat_labels):
-            self.w(f"_d2[{lbl!r}] = _r2.get(_v2 + '_{stat}')")
-        self.w("_disp_rows.append(_d2)")
-        self.indent -= 1
-        self.indent -= 1
-        self.w("print(pd.DataFrame(_disp_rows).to_string(index=False, na_rep='.', float_format=_r._sas_num_fmt))")
-        self.w("print()")
+        if not noprint:
+            self._apply_inline_title_clauses(proc)
+            self.w("for _t in _TITLES:")
+            self.indent += 1
+            self.w("if _t: print(_t)")
+            self.indent -= 1
+            self.w("print('\\nThe MEANS Procedure\\n')")
+            self.w("_disp_rows = []")
+            self.w(f"for _r2 in _rows:")
+            self.indent += 1
+            self.w(f"for _v2 in {vl}:")
+            self.indent += 1
+            self.w("_d2 = {}")
+            for cls in class_list:
+                self.w(f"if {cls!r} in _r2: _d2[{cls!r}] = _r2[{cls!r}]")
+            self.w("_d2['Variable'] = _v2")
+            for stat, lbl in zip(stat_names, stat_labels):
+                self.w(f"_d2[{lbl!r}] = _r2.get(_v2 + '_{stat}')")
+            self.w("_disp_rows.append(_d2)")
+            self.indent -= 1
+            self.indent -= 1
+            self.w("print(pd.DataFrame(_disp_rows).to_string(index=False, na_rep='.', float_format=_r._sas_num_fmt))")
+            self.w("print()")
         if output_clause and output_clause.get("out"):
             self._apply_output_rename(output_clause, var_list, class_list)
             out = output_clause["out"]
