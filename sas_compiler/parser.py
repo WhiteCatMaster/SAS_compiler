@@ -2071,14 +2071,18 @@ class Parser:
 
     def _parse_lvalue(self):
         name = self.advance().value.lower()
-        if name == "substr" and self.peek().type == TokType.OP and self.peek().value == "(":
+        _next = self.peek()
+        _is_lparen = (_next.type == TokType.LPAREN or
+                      (_next.type == TokType.OP and _next.value == "("))
+        if name == "substr" and _is_lparen:
             # SUBSTR(var, pos [, len]) = value -- substring replacement target
             self.advance()  # consume '('
             args = [self.parse_expr()]
             while self.peek().type == TokType.COMMA:
                 self.advance()
                 args.append(self.parse_expr())
-            if self.peek().type == TokType.OP and self.peek().value == ")":
+            _rp = self.peek()
+            if _rp.type == TokType.RPAREN or (_rp.type == TokType.OP and _rp.value == ")"):
                 self.advance()
             return A.Call(name="substr", args=args)
         if self.peek().type == TokType.OP and self.peek().value in ("{", "["):

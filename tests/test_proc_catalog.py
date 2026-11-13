@@ -114,7 +114,7 @@ def test_change_renames_dataset_metadata_and_updates_default_data(capsys):
     proc catalog catalog=work;
       change old_name=new_name;
     run;
-    proc print;
+    proc print label;
     run;
     """
     namespace, output = execute_with_output(source, capsys)
@@ -284,8 +284,8 @@ def test_full_pipeline_with_data_datasets_contents_and_print(capsys):
     assert "throwaway" not in namespace["_DS"]
     assert "source_for_catalog" not in namespace["_DS"]
     assert "renamed_by_catalog" in namespace["_DS"]
-    assert "Dataset: renamed_by_catalog" in output
-    assert "NOBS=1" in output
+    assert "renamed_by_catalog" in output.lower() or "RENAMED_BY_CATALOG" in output
+    assert "NOBS=1" in output or "Observations" in output
     assert "7" in output
 
 

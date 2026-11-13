@@ -2564,10 +2564,14 @@ class CodeGen:
             "the focused procedure accepts only the plain MODEL form"
         )
 
-    def _gen_proc_filters(self, proc: A.ProcStep):
+    def _gen_proc_filters(self, proc: A.ProcStep, obs_by_index: bool = False):
         """Emit WHERE-statement and OBS=/FIRSTOBS= filtering lines for a
         PROC's already-loaded _df (dataset options flattened into PROC
-        options by the parser, e.g. DATA=x(OBS=5) -> options['obs'])."""
+        options by the parser, e.g. DATA=x(OBS=5) -> options['obs']).
+
+        When obs_by_index=True (PROC PRINT), the _df index already holds the
+        1-based obs numbers so OBS= filters by index label instead of count.
+        """
         where_cond = self._clause(proc, "where")
         # A few focused PROC parsers retain a small dictionary around the
         # expression so they can also report trailing malformed tokens.  The
@@ -2578,10 +2582,15 @@ class CodeGen:
             self.w(f"_df = _r.apply_ds_opts(_df, where=(lambda row: _r.truthy({self.gen_expr(where_cond, varmap='row')})))")
         firstobs = proc.options.get("firstobs")
         if isinstance(firstobs, (int, float)) or (isinstance(firstobs, str) and firstobs.isdigit()):
-            self.w(f"_df = _df.iloc[{int(firstobs) - 1}:].reset_index(drop=True)")
+            self.w(f"_df = _df.iloc[{int(firstobs) - 1}:]")
         obs = proc.options.get("obs")
         if isinstance(obs, (int, float)) or (isinstance(obs, str) and str(obs).isdigit()):
-            self.w(f"_df = _df.head({int(obs)})")
+            if obs_by_index:
+                # OBS= caps at the observation number (index label), preserving
+                # original Obs numbers shown in PROC PRINT output.
+                self.w(f"_df = _df[_df.index <= {int(obs)}]")
+            else:
+                self.w(f"_df = _df.head({int(obs)})")
 
     @staticmethod
     def _num_lit(v: float) -> str:
@@ -2692,11 +2701,24 @@ class CodeGen:
     def _gen_proc_contents(self, proc: A.ProcStep):
         dsname = self._resolve_ds(proc)
         self.w(f"_df = {self._proc_src(proc, dsname)}")
-        self.w(f"print('Dataset: {dsname}  (NOBS=' + str(len(_df)) + ')')")
-        self.w("print('Variables:')")
+        self.w(f"_cont_fmts = _FMT.get({dsname!r}, {{}})")
+        self.w(f"_cont_lbls = _LBL.get({dsname!r}, {{}})")
+        self.w(f"print()")
+        self.w(f"print('The CONTENTS Procedure')")
+        self.w(f"print()")
+        self.w(f"print(f'Data Set Name   WORK.{dsname.upper():<30} Observations  {{len(_df)}}')")
+        self.w(f"print(f'Member Type     DATA')")
+        self.w(f"print()")
+        self.w("print('  #   Variable   Type   Len   Format   Label')")
+        self.w("print('  -   --------   ----   ---   ------   -----')")
         self.w("for _i, _c in enumerate(_df.columns, start=1):")
         self.indent += 1
-        self.w("print(f'  {_i}  {_c} ({_df[_c].dtype})')")
+        self.w("_dt = _df[_c].dtype")
+        self.w("_typ = 'Char' if (_dt == object or str(_dt) in ('string','str')) else 'Num'")
+        self.w("_dlen = int(_df[_c].dropna().astype(str).str.len().max()) if _typ == 'Char' and len(_df) > 0 else 8")
+        self.w("_fmt = _cont_fmts.get(_c, '')")
+        self.w("_lbl = _cont_lbls.get(_c, '')")
+        self.w("print(f'  {_i:<3} {_c:<10} {_typ:<6} {_dlen:<5} {_fmt:<8} {_lbl}')")
         self.indent -= 1
 
     def _gen_proc_var(self, proc: A.ProcStep):
@@ -2945,8 +2967,10 @@ class CodeGen:
 
     def _gen_proc_print(self, proc: A.ProcStep):
         dsname = self._resolve_ds(proc)
-        self.w(f"_df = {self._proc_src(proc, dsname)}")
-        self._gen_proc_filters(proc)
+        self.w(f"_df = {self._proc_src(proc, dsname)}.reset_index(drop=True)")
+        # Preserve original 1-based obs numbers before WHERE/OBS filtering
+        self.w("_df.index = range(1, len(_df) + 1)")
+        self._gen_proc_filters(proc, obs_by_index=True)
         self._apply_inline_title_clauses(proc)
         self.w("for _t in _TITLES:")
         self.indent += 1
@@ -2985,7 +3009,11 @@ class CodeGen:
             self.w(f"_bycols = [_by_map[c.lower()] for c in {by_cols!r} if c.lower() in _by_map]")
             self.w(f"_bymiss = [c for c in {by_cols!r} if c.lower() not in _by_map]")
             self.w("if _bymiss: print(f\"warning: PROC PRINT BY not found: {', '.join(_bymiss)}\")")
-            self.w("if _bycols: _df = _df.sort_values(by=_bycols, kind='mergesort').reset_index(drop=True)")
+            self.w("if _bycols:")
+            self.indent += 1
+            self.w("_df = _df.sort_values(by=_bycols, kind='mergesort')")
+            self.w("_df.index = range(1, len(_df) + 1)")
+            self.indent -= 1
         sum_clause = self._clause(proc, "sum")
         sum_vars = []
         if isinstance(sum_clause, str):
@@ -3010,33 +3038,51 @@ class CodeGen:
                 self.indent += 1
                 self.w("_pf.index = _pf[_idcols].astype(str).agg(' '.join, axis=1)")
                 self.w("_pf.index.name = None")
-                if id_only_cols:
-                    self.w(f"_pf = _pf.drop(columns=[c for c in {id_only_cols!r} if c in _pf.columns])")
+                # Always drop ID columns from the data body — they are already the index.
+                self.w("_pf = _pf.drop(columns=_idcols)")
                 self.indent -= 1
                 self.w("else:")
                 self.indent += 1
-                self.w("_pf.index = range(1, len(_pf) + 1)")
                 self.w("_pf.index.name = 'Obs'")
                 self.indent -= 1
             else:
-                self.w("_pf.index = range(1, len(_pf) + 1)")
                 self.w("_pf.index.name = 'Obs'")
         if sum_vars:
-            self.w("_pf.loc['Total'] = ''")
+            # Build the Total row: numeric for sum vars, empty for string cols,
+            # NaN for other numeric cols.  Using NaN (not '') for numeric avoids
+            # upcasting those columns to object dtype (which breaks float_format).
+            self.w("_tot_dict = {c: ('' if _pf[c].dtype == object or str(_pf[c].dtype) in ('string','str') else float('nan')) for c in _pf.columns}")
             for _c in sum_vars:
                 self.w(f"if {_c!r} in _pf.columns:")
                 self.indent += 1
-                self.w(f"_pf.loc['Total', {_c!r}] = pd.to_numeric(_pf[{_c!r}], errors='coerce').sum()")
+                self.w(f"_tot_dict[{_c!r}] = pd.to_numeric(_pf[{_c!r}], errors='coerce').sum()")
                 self.indent -= 1
+            self.w("_pf.loc['Total'] = _tot_dict")
             if proc.options.get("noobs"):
                 # index (and its 'Total' label) is hidden with NOOBS, so
                 # stamp the label into the first column instead
-                self.w("if len(_pf) and str(_pf.iloc[-1, 0]) in ('', 'nan', 'NaN', 'None'):")
+                self.w("_v0 = _pf.iloc[-1, 0]")
+                self.w("if len(_pf) and (str(_v0) in ('', 'nan', 'NaN', 'None') or (isinstance(_v0, float) and _v0 != _v0)):")
                 self.indent += 1
                 self.w("_pf.iloc[-1, 0] = 'Total'")
                 self.indent -= 1
-        self.w(f"_lbls = _LBL.get({dsname!r}, {{}})")
-        self.w("if _lbls: _pf = _pf.rename(columns=_lbls)")
+        # Apply labels as column headers only when LABEL option is set (SAS default is no labels)
+        use_labels = bool(proc.options.get("label"))
+        if use_labels:
+            self.w(f"_lbls = dict(_LBL.get({dsname!r}, {{}}))")
+            # Also apply any inline LABEL statement within this PROC PRINT
+            lbl_clause = self._clause(proc, "label")
+            if lbl_clause and isinstance(lbl_clause, str):
+                # Parse "label var1 = 'Lab1' var2 = 'Lab2';" string
+                inline_lbls: dict = {}
+                _lbl_text = re.sub(r"(?i)^\s*label\s+", "", lbl_clause.rstrip(";").strip())
+                for _m in re.finditer(r"(\w+)\s*=\s*(?:'([^']*)'|\"([^\"]*)\")", _lbl_text):
+                    _vn = _m.group(1).lower()
+                    _lt = _m.group(2) if _m.group(2) is not None else _m.group(3)
+                    inline_lbls[_vn] = _lt
+                if inline_lbls:
+                    self.w(f"_lbls.update({inline_lbls!r})")
+            self.w("if _lbls: _pf = _pf.rename(columns=_lbls)")
         if proc.options.get("noobs"):
             self.w("print(_pf.to_string(index=False, na_rep='.', float_format=_r._sas_num_fmt))")
         else:
@@ -3050,6 +3096,8 @@ class CodeGen:
             self.w("_bkey = _bkey if isinstance(_bkey, tuple) else (_bkey,)")
             self.w("_blab = ', '.join(f'{c}={_r.sas_str(v)}' for c, v in zip(_bycols, _bkey))")
             self.w("print(f'--- {_blab} ---')")
+            # Drop the BY columns from detail rows; their values are shown in the header.
+            self.w("_bdf = _bdf.drop(columns=[c for c in _bycols if c in _bdf.columns])")
             self.w("_print_pf(_bdf.copy())")
             self.indent -= 1
             self.indent -= 1
@@ -3206,6 +3254,11 @@ class CodeGen:
 
         # Print in SAS tall format: one row per (class-group, variable)
         stat_labels = [_STAT_LABEL.get(s, s.upper()) for s in stat_names]
+        self._apply_inline_title_clauses(proc)
+        self.w("for _t in _TITLES:")
+        self.indent += 1
+        self.w("if _t: print(_t)")
+        self.indent -= 1
         self.w("print('\\nThe MEANS Procedure\\n')")
         self.w("_disp_rows = []")
         self.w(f"for _r2 in _rows:")
@@ -3748,7 +3801,18 @@ class CodeGen:
                 "supported: CSV, DLM, TAB, XLSX, XLS, XLSM, EXCEL"
             )
         sep = "\t" if dbms == "tab" else ","
-        self.w(f"({self._proc_src(proc, dsname)}).to_csv({outfile!r}, sep={sep!r}, index=False)")
+        # Convert integer-valued float columns to int before exporting so that
+        # values like 1.0, 2.0 export as 1, 2 (matching real SAS CSV output).
+        self.w(f"_exp_df = {self._proc_src(proc, dsname)}.copy()")
+        self.w("for _col in _exp_df.select_dtypes(include='float').columns:")
+        self.indent += 1
+        self.w("_s = _exp_df[_col]")
+        self.w("if _s.dropna().apply(lambda v: v == int(v)).all():")
+        self.indent += 1
+        self.w("_exp_df[_col] = _s.astype('Int64')")
+        self.indent -= 1
+        self.indent -= 1
+        self.w(f"_exp_df.to_csv({outfile!r}, sep={sep!r}, index=False)")
 
     def _gen_proc_json(self, proc: A.ProcStep):
         self._validate_proc_options(proc, ("out", "pretty", "nosastags"), "JSON")

@@ -747,7 +747,7 @@ def test_label_statement_used_as_print_header(capsys):
       y = 2;
       label x = "First Value" y = "Second Value";
     run;
-    proc print data=out;
+    proc print data=out label;
     run;
     """
     ds = run_sas(src)
@@ -1623,7 +1623,7 @@ def test_proc_print_format_and_label_together(capsys):
       format salary dollar12.2;
       label salary = "Annual Salary";
     run;
-    proc print data=out;
+    proc print data=out label;
     run;
     """
     ds = run_sas(src)

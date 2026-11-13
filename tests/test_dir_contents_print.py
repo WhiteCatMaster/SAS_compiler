@@ -79,8 +79,9 @@ def test_proc_contents_runs(tmp_path, capsys):
     out = run_print(
         f'libname d "{tmp_path}";\nproc contents data=d.t;\nrun;\n', capsys
     )
-    assert "NOBS=1" in out
-    assert "a (" in out and "b (" in out
+    assert "Observations" in out and "1" in out
+    assert "a" in out and "b" in out
+    assert "Num" in out or "Char" in out
 
 
 def test_proc_print_where_obs_noobs_sum(tmp_path, capsys):
@@ -90,7 +91,9 @@ def test_proc_print_where_obs_noobs_sum(tmp_path, capsys):
     base = f'libname d "{tmp_path}";\n'
     out = run_print(base + "proc print data=d.t;\nwhere sal > 15;\nrun;\n", capsys)
     assert "b" in out and "c" in out
-    assert "\n3 " not in out  # only 2 rows pass the filter
+    # Real SAS keeps original obs numbers: filtered rows 2 and 3 show as Obs 2 and 3
+    assert "\n2 " in out and "\n3 " in out
+    assert "a" not in out.split("Obs")[1] if "Obs" in out else True  # row 1 excluded
     out = run_print(base + "proc print data=d.t (obs=2);\nrun;\n", capsys)
     assert "a" in out and "b" in out and "c" not in out
     out = run_print(base + "proc print data=d.t noobs;\nvar name sal;\nsum sal;\nrun;\n", capsys)

@@ -3511,8 +3511,10 @@ def unsupported(name, *args):
 
 def apply_ds_opts(df, keep=None, drop=None, rename=None, where=None):
     if where is not None:
-        rows = [r for r in _records(df) if where(r)]
-        df = pd.DataFrame(rows) if rows else pd.DataFrame(columns=list(df.columns))
+        # Build mask row-by-row but preserve the original index so PROC PRINT
+        # can show real SAS observation numbers after WHERE filtering.
+        mask = [where(r) for r in _records(df)]
+        df = df[mask]
     if keep:
         present = [c for c in keep if c in df.columns]
         df = df[present]
