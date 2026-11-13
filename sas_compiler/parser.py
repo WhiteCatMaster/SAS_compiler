@@ -1151,9 +1151,44 @@ class Parser:
         with a suffix); otherwise it is a variable name."""
         entries = []
         pending: list[str] = []
+        def _is_numeric_fmt_start() -> bool:
+            """Return True when current token is a NUMBER that starts a numeric w[.d] format."""
+            if not pending:
+                return False  # no variables waiting for a format
+            tok = self.peek()
+            if tok.type != TokType.NUMBER:
+                return False
+            # '6.2' is a single NUMBER token with embedded decimal
+            if '.' in tok.value:
+                return True
+            # '8.' is NUMBER '8' followed by OP '.'
+            if self.peek(1).type == TokType.OP and self.peek(1).value == '.':
+                return True
+            return False
         while self.peek().type == TokType.IDENT or (
             self.peek().type == TokType.OP and self.peek().value == "$"
-        ):
+        ) or _is_numeric_fmt_start():
+            if _is_numeric_fmt_start():
+                # Numeric w.d format token(s): consume and apply to pending vars
+                num_val = self.advance().value  # e.g. '6.2' or '8'
+                if '.' not in num_val:
+                    # consume trailing '.'
+                    if self.peek().type == TokType.OP and self.peek().value == '.':
+                        self.advance()
+                        # optional decimal digits fused onto next NUMBER
+                        if self.peek().type == TokType.NUMBER and not self.peek().value.startswith('.'):
+                            dec = self.advance().value
+                            fmt = f"{num_val}.{dec}"
+                        else:
+                            fmt = f"{num_val}."
+                    else:
+                        fmt = num_val
+                else:
+                    fmt = num_val  # already includes decimal, e.g. '6.2'
+                for v in pending:
+                    entries.append((v, fmt))
+                pending = []
+                continue
             if self.peek().type == TokType.OP and self.peek().value == "$":
                 # `$fmt.` applying to all pending vars (e.g. `a b $fmt.`).
                 self.advance()
