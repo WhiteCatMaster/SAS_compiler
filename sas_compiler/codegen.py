@@ -3088,7 +3088,9 @@ class CodeGen:
         if proc.options.get("noobs"):
             self.w("print(_pf.to_string(index=False, na_rep='.', float_format=_r._sas_num_fmt))")
         else:
-            self.w("print(_pf.to_string(na_rep='.', float_format=_r._sas_num_fmt))")
+            # sas_print_df merges the named index line onto the header line
+            # so "Obs" appears as the first column header (SAS format).
+            self.w("_r.sas_print_df(_pf, na_rep='.', float_format=_r._sas_num_fmt)")
         self.indent -= 1
         if by_cols:
             self.w("if _bycols:")

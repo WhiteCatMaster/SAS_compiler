@@ -84,6 +84,50 @@ def _sas_to_string(self, *args, **kwargs):
 
 
 pd.DataFrame.to_string = _sas_to_string
+
+
+def sas_print_df(df, **kwargs):
+    """Print a DataFrame with SAS-style obs column on the header line.
+
+    When the DataFrame has a named index (e.g. index.name='Obs'), render
+    the index as the first visible column so the header shows:
+        Obs   x   y
+          1  10   1
+    rather than the pandas default which puts the index name on its own line.
+    """
+    idx_name = df.index.name
+    if not idx_name:
+        print(df.to_string(**kwargs))
+        return
+
+    # Render the data columns WITHOUT the index
+    data_text = df.to_string(index=False, **kwargs)
+    data_lines = data_text.split("\n")
+
+    # Compute the Obs column width: max of index name and widest index value
+    idx_vals = [str(v) for v in df.index]
+    idx_width = max(len(idx_name), max((len(v) for v in idx_vals), default=0))
+
+    # The header line from to_string(index=False) may have a leading space
+    # (pandas right-aligns the first column header); data lines may not.
+    # Detect how many leading spaces the header has vs. the first data line.
+    hdr = data_lines[0] if data_lines else ""
+    first_data = data_lines[1] if len(data_lines) > 1 else ""
+    hdr_lead = len(hdr) - len(hdr.lstrip(" "))
+    data_lead = len(first_data) - len(first_data.lstrip(" ")) if first_data else 0
+    # extra = leading spaces in header that are NOT in data lines (right-align offset)
+    extra = max(0, hdr_lead - data_lead)
+
+    # Always add 1 separator space between Obs column and data columns
+    # (matches real SAS format; also ensures no columns run together)
+    sep = " "
+    result_lines = [idx_name.rjust(idx_width) + sep + hdr.lstrip()]
+    for i, val in enumerate(idx_vals):
+        if i + 1 < len(data_lines):
+            result_lines.append(val.rjust(idx_width) + sep + data_lines[i + 1].lstrip())
+    print("\n".join(result_lines))
+
+
 SAS_EPOCH = date(1960, 1, 1)
 
 # Default word delimiters for the functions that split a string into words
@@ -17773,8 +17817,41 @@ def _ods_try_parse_table(chunk: str):
     def split_fields(ln):
         return [f for f in re.split(r"\s{2,}", ln.strip()) if f != ""]
 
-    header = split_fields(lines[0])
+    def _col_boundaries(hdr_line: str) -> list[int]:
+        """Find column split points (right boundary of each col) from header.
+        Returns a list of indices where one column ends and the next begins,
+        based on runs of 2+ spaces in the header."""
+        boundaries = []
+        i = 0
+        in_space_run = False
+        run_start = 0
+        while i < len(hdr_line):
+            if hdr_line[i] == " ":
+                if not in_space_run:
+                    in_space_run = True
+                    run_start = i
+            else:
+                if in_space_run and (i - run_start) >= 2:
+                    # 2+ space run = column boundary; split at the last space
+                    boundaries.append(i)
+                in_space_run = False
+            i += 1
+        return boundaries
+
+    def _extract_by_boundaries(ln: str, boundaries: list[int]) -> list[str]:
+        """Extract fields by column boundaries (each boundary is a column split)."""
+        fields = []
+        prev = 0
+        for b in boundaries:
+            fields.append(ln[prev:b].strip())
+            prev = b
+        fields.append(ln[prev:].strip())
+        return [f for f in fields if True]  # keep empty fields for alignment
+
+    header_line = lines[0]
+    header = split_fields(header_line)
     data_start = 1
+
     # pandas prints a DataFrame's named index (e.g. PROC PRINT's "Obs")
     # on its own line right after the header rather than folding it into
     # the header line; fold it back in as the header's first column.
@@ -17787,10 +17864,20 @@ def _ods_try_parse_table(chunk: str):
     data_lines = lines[data_start:]
     if not data_lines:
         return None
-    rows = [split_fields(ln) for ln in data_lines]
     ncols = len(header)
     if ncols < _ODS_MIN_TABLE_COLS:
         return None
+
+    # Try simple 2+-space split first
+    rows = [split_fields(ln) for ln in data_lines]
+    if all(len(r) == ncols for r in rows):
+        return header, rows
+
+    # Fall back to boundary-based extraction using header 2+-space gaps
+    boundaries = _col_boundaries(header_line)
+    if len(boundaries) != ncols - 1:
+        return None
+    rows = [_extract_by_boundaries(ln, boundaries) for ln in data_lines]
     if any(len(r) != ncols for r in rows):
         return None
     return header, rows

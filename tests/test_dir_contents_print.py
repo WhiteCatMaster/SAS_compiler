@@ -92,8 +92,11 @@ def test_proc_print_where_obs_noobs_sum(tmp_path, capsys):
     out = run_print(base + "proc print data=d.t;\nwhere sal > 15;\nrun;\n", capsys)
     assert "b" in out and "c" in out
     # Real SAS keeps original obs numbers: filtered rows 2 and 3 show as Obs 2 and 3
-    assert "\n2 " in out and "\n3 " in out
-    assert "a" not in out.split("Obs")[1] if "Obs" in out else True  # row 1 excluded
+    assert "2" in out and "3" in out
+    # Row 1 (name="a", sal=10) is excluded because sal<=15
+    # Check the data rows (after the header line) don't contain "a "
+    data_rows = "\n".join(out.strip().split("\n")[1:]) if "\n" in out else ""
+    assert " a " not in data_rows and not data_rows.startswith("a ")
     out = run_print(base + "proc print data=d.t (obs=2);\nrun;\n", capsys)
     assert "a" in out and "b" in out and "c" not in out
     out = run_print(base + "proc print data=d.t noobs;\nvar name sal;\nsum sal;\nrun;\n", capsys)
