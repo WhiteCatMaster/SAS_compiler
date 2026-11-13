@@ -11243,16 +11243,21 @@ class CodeGen:
 
     # ---- PROC TABULATE ----
     _TABULATE_STATS = {
+        "sum", "mean", "n", "min", "max", "std", "var", "median",
+        "pctsum", "pctn", "nmiss", "cv", "stderr", "clm", "uclm", "lclm",
+        "range", "mode", "skewness", "kurtosis", "css", "uss", "probt",
+    }
+    _TABULATE_AGGFUNCS = {
         "sum": "sum", "mean": "mean", "n": "count",
         "min": "min", "max": "max", "std": "std", "var": "var", "median": "median",
         "pctsum": "sum", "pctn": "count", "nmiss": "count",
-        "cv": "std", "stderr": "std", "clm": "mean",
+        "cv": "std", "stderr": "std", "clm": "mean", "lclm": "mean", "uclm": "mean",
+        "range": "max", "mode": lambda x: x.mode().iloc[0] if len(x) > 0 else float('nan'),
     }
 
     @classmethod
     def _split_tabulate_axis(cls, text: str) -> list:
-        """Split a TABLE axis on '*' but keep parenthesized stat groups
-        ('sales*(sum mean)') together as single parts."""
+        """Split a TABLE axis on '*' but keep parenthesized groups together."""
         parts, buf, depth = [], "", 0
         for c in text:
             if c == "(":
@@ -11270,135 +11275,388 @@ class CodeGen:
         return parts
 
     @classmethod
-    def _parse_tabulate_axis(cls, text: str) -> tuple:
-        """Parse one side of a TABLE row, col statement: a plain class var
-        ('rowvar'), or class-var(s) chained with an analysis var and stat
-        keyword(s) via '*' ('colvar*analysisvar*mean', leading-stat
-        'colvar*mean*analysisvar', or multi-stat 'colvar*(sum mean)').
-        Returns (class_vars, analysis_var_or_None, stats_list, has_all).
-        The ALL keyword is recognized and returned in has_all."""
-        parts = cls._split_tabulate_axis(text)
-        stats: list = []
-        rest = []
-        has_all = False
-        for p in parts:
-            if p == "all":
-                has_all = True
-                continue
-            if p.startswith("(") and p.endswith(")"):
-                for tok in p[1:-1].split():
-                    if tok in cls._TABULATE_STATS and tok not in stats:
-                        stats.append(tok)
+    def _tabulate_tokenize(cls, text: str) -> list:
+        """Tokenize a TABULATE expression into tokens: identifiers, '*', '(', ')'."""
+        tokens, buf = [], ""
+        for c in text:
+            if c in "*()" :
+                if buf.strip():
+                    tokens.append(buf.strip().lower())
+                    buf = ""
+                tokens.append(c)
+            elif c in " \t\n":
+                if buf.strip():
+                    tokens.append(buf.strip().lower())
+                    buf = ""
             else:
-                rest.append(p)
-        parts = rest
-        if parts and parts[-1] in cls._TABULATE_STATS:
-            stat = parts.pop()
-            if stat not in stats:
-                stats.append(stat)
-        elif len(parts) >= 2 and parts[-2] in cls._TABULATE_STATS:
-            # leading-stat form: class*stat*analysis
-            stat = parts.pop(-2)
-            if stat not in stats:
-                stats.append(stat)
-        analysis_var = None
-        if stats and parts:
-            analysis_var = parts.pop()
-        return parts, analysis_var, stats, has_all
+                buf += c
+        if buf.strip():
+            tokens.append(buf.strip().lower())
+        return tokens
+
+    @classmethod
+    def _tabulate_parse_group(cls, tokens: list, pos: int) -> tuple:
+        """Parse a parenthesized group, returning (items, new_pos).
+        items is a list of token strings (identifiers) inside the group."""
+        # pos points past the '('
+        items = []
+        while pos < len(tokens) and tokens[pos] != ")":
+            if tokens[pos] not in ("(", "*"):
+                items.append(tokens[pos])
+            pos += 1
+        return items, pos + 1  # skip ')'
+
+    @classmethod
+    def _tabulate_expand(cls, text: str, known_stats: set, known_vars: set,
+                         declared_avars: set | None = None) -> list:
+        """Expand a TABULATE axis expression into a list of tuples.
+
+        Returns tuples of (var, stat) or ('_COL_CLASS_', col_class, analysis_var, stat)
+        for 3-way crossed terms (class_var × analysis_var × stat).
+
+        declared_avars: the set of analysis variables from the VAR statement.
+        When given, it's used to distinguish analysis vars from class vars in
+        3-way crossings. Without it, any non-stat token is treated as an analysis var.
+        """
+        toks = cls._tabulate_tokenize(text)
+        avars_set = declared_avars if declared_avars is not None else known_vars
+        result = []
+
+        def parse_factor(pos):
+            """Parse one factor (identifier or parenthesized group); returns (items, new_pos)."""
+            if pos >= len(toks):
+                return [], pos
+            if toks[pos] == "(":
+                items, npos = cls._tabulate_parse_group(toks, pos + 1)
+                return items, npos
+            else:
+                return [toks[pos]], pos + 1
+
+        def parse_term(pos):
+            """Parse one crossed term: factor(*factor)*. Returns (pairs, new_pos) where
+            pairs is a list of (var_or_None, stat_or_None)."""
+            lhs, pos = parse_factor(pos)
+            while pos < len(toks) and toks[pos] == "*":
+                pos += 1  # skip '*'
+                rhs, pos = parse_factor(pos)
+                # Cross lhs × rhs
+                new_lhs = []
+                for a in lhs:
+                    for b in rhs:
+                        new_lhs.append((a, b))
+                lhs = new_lhs
+            # At this point lhs is either a list of strings (single factor, no crossing)
+            # or a list of (a, b) tuples from crossing.
+            if lhs and isinstance(lhs[0], tuple):
+                return lhs, pos
+            else:
+                # Single factor - return as (item, None) since we don't know yet if it's
+                # a var or stat - caller resolves
+                return [(item,) for item in lhs], pos
+
+        # Parse space-separated terms at the top level
+        terms = []
+        pos = 0
+        while pos < len(toks):
+            if toks[pos] == "*":
+                pos += 1
+                continue
+            term_pairs, pos = parse_term(pos)
+            terms.extend(term_pairs)
+
+        def flatten_tuple(t):
+            """Recursively flatten a nested tuple of strings into a flat list."""
+            if isinstance(t, str):
+                return [t]
+            result_flat = []
+            for item in t:
+                result_flat.extend(flatten_tuple(item))
+            return result_flat
+
+        # Resolve each term into (col_class_or_None, var_or_None, stat_or_None)
+        for term in terms:
+            # Flatten nested tuples to get a list of all tokens in this term
+            flat = flatten_tuple(term)
+            # Classify each token
+            stats_in = [t for t in flat if t in known_stats]
+            non_stats = [t for t in flat if t not in known_stats and t != "all"]
+            has_all_tok = "all" in flat
+
+            if has_all_tok:
+                result.append(("_ALL_", None))
+                continue
+
+            if not non_stats and stats_in:
+                # All tokens are stats
+                for s in stats_in:
+                    result.append((None, s))
+                continue
+
+            # Classify non-stat tokens into analysis_vars vs class_vars
+            avars = [v for v in non_stats if v in avars_set]
+            cvars = [v for v in non_stats if v not in avars_set]
+
+            if not stats_in:
+                # No stat: could be a plain class var or analysis var
+                for v in non_stats:
+                    result.append((v, None))
+                continue
+
+            # We have at least one stat and at least one var
+            if len(avars) == 1 and not cvars:
+                # Simple: one analysis var, one or more stats
+                for s in stats_in:
+                    result.append((avars[0], s))
+            elif len(cvars) == 1 and len(avars) == 1:
+                # col_class × analysis_var × stat pattern
+                for s in stats_in:
+                    result.append(("_COL_CLASS_", cvars[0], avars[0], s))
+            elif avars and stats_in:
+                # Multiple analysis vars × stats
+                for av in avars:
+                    for s in stats_in:
+                        result.append((av, s))
+            else:
+                # Fallback
+                for v in non_stats:
+                    result.append((v, stats_in[0] if stats_in else None))
+
+        return result
 
     def _gen_proc_tabulate(self, proc: A.ProcStep):
         dsname = self._resolve_ds(proc)
         table_raw = self._clause(proc, "table")
         if not table_raw:
             raise CodegenError("PROC TABULATE requires a TABLE statement")
+
+        # Gather declared var/class variables from clause structures
+        def _extract_varnames(clause_val) -> set:
+            if not clause_val:
+                return set()
+            if isinstance(clause_val, str):
+                return {v.strip().lower() for v in clause_val.split()}
+            result = set()
+            for item in clause_val:
+                if isinstance(item, (list, tuple)):
+                    result.add(str(item[0]).strip().lower())
+                else:
+                    result.add(str(item).strip().lower())
+            return result
+
+        declared_vars = _extract_varnames(self._clause(proc, "var"))
+        declared_class = _extract_varnames(self._clause(proc, "class"))
+        all_known = declared_vars | declared_class
+
+        # Split row vs column dimension
         if "," in table_raw:
             row_text, col_text = table_raw.split(",", 1)
         else:
-            row_text, col_text = table_raw, ""
-        row_classes, row_var, row_stats, row_all = self._parse_tabulate_axis(row_text)
-        col_classes, col_var, col_stats, col_all = self._parse_tabulate_axis(col_text)
-        analysis_var = row_var or col_var
-        stats = row_stats or col_stats or ["sum"]
-        if not analysis_var:
-            var_clause = self._clause(proc, "var")
-            analysis_var = var_clause[0][0] if var_clause else None
-        if not analysis_var:
-            raise CodegenError(
-                "PROC TABULATE: could not determine the analysis variable "
-                "(add a VAR statement, or var*stat on one TABLE axis)"
-            )
+            row_text, col_text = "", table_raw.strip()
 
-        # BOX= option: label for the top-left corner of the table
-        box_label = proc.options.get("box", "")
-        if isinstance(box_label, str) and box_label:
-            box_label = box_label.strip("'\"")
+        # --- Parse the two axes ---
+        # The column axis may have:
+        #   A) class_var * analysis_var * stat  → pivot: class_var values become columns
+        #   B) analysis_var * stat(s)            → old per-stat block behavior
+        #   C) (var1 var2) * (stat1 stat2)       → multi-var side-by-side
+
+        # Use old split-based parse for the row axis (always class vars)
+        row_parts = self._split_tabulate_axis(row_text.strip()) if row_text.strip() else []
+        row_classes = [p for p in row_parts if p not in self._TABULATE_STATS and p != "all"]
+
+        # Parse column axis with the full expander (pass declared_vars to distinguish avars from class vars)
+        col_items = self._tabulate_expand(col_text.strip(), self._TABULATE_STATS, all_known, declared_vars) if col_text.strip() else []
+
+        # Identify 3-way crossed items: ('_COL_CLASS_', col_class, analysis_var, stat)
+        col_class_triplets = [t for t in col_items if isinstance(t, tuple) and len(t) == 4 and t[0] == "_COL_CLASS_"]
+        # Regular (var, stat) pairs from col_items
+        col_items_2 = [t for t in col_items if isinstance(t, tuple) and len(t) == 2]
+
+        # Identify col_classes from triplets: the unique class vars in col dimension
+        col_class_vars_from_triplets = list(dict.fromkeys(t[1] for t in col_class_triplets))
+        # Also check 2-tuples: class vars that appear without being analysis vars in col_items
+        col_class_vars_from_2 = [v for v, s in col_items_2 if v and v in declared_class and v not in declared_vars and s is None]
+        col_class_vars = col_class_vars_from_triplets or col_class_vars_from_2
+        # Remove col_class_vars from row_classes if they snuck in
+        row_classes = [v for v in row_classes if v not in col_class_vars]
+
+        # Collect analysis var * stat pairs from triplets or 2-tuples
+        if col_class_triplets:
+            # For triplets, the analysis var and stat are items [2] and [3]
+            col_var_stats = list(dict.fromkeys((t[2], t[3]) for t in col_class_triplets))
         else:
-            box_label = analysis_var
+            col_var_stats = [(v, s) for v, s in col_items_2 if v and v in declared_vars and s]
+            col_var_stats += [(v, "sum") for v, s in col_items_2 if v and v in declared_vars and not s]
+
+        # If no col var*stat, check the row dimension for var*stat (no-comma form)
+        if not col_var_stats:
+            row_items2 = self._tabulate_expand(row_text.strip(), self._TABULATE_STATS, all_known, declared_vars) if row_text.strip() else []
+            row_triplets = [t for t in row_items2 if isinstance(t, tuple) and len(t) == 4 and t[0] == "_COL_CLASS_"]
+            row_items_2 = [t for t in row_items2 if isinstance(t, tuple) and len(t) == 2]
+            if row_triplets:
+                # In a no-comma form like region*amount*sum: region is the class var, amount is analysis var
+                col_class_vars = list(dict.fromkeys(t[1] for t in row_triplets))
+                col_var_stats = list(dict.fromkeys((t[2], t[3]) for t in row_triplets))
+                row_classes = [v for v in row_classes if v not in col_class_vars]
+            else:
+                row_var_stats = [(v, s) for v, s in row_items_2 if v and v in declared_vars and s]
+                row_var_stats += [(v, "sum") for v, s in row_items_2 if v and v in declared_vars and not s]
+                if row_var_stats:
+                    col_var_stats = row_var_stats
+                    row_classes = []
+
+        # Fallback: use first declared var with 'sum'
+        if not col_var_stats and declared_vars:
+            col_var_stats = [(sorted(declared_vars)[0], "sum")]
+
+        has_all = "all" in row_parts or any(
+            tok.strip().lower() == "all"
+            for tok in self._split_tabulate_axis(col_text.strip())
+        )
+
+        # Determine the distinct analysis variable(s)
+        col_analysis_vars = list(dict.fromkeys(v for v, _ in col_var_stats))
 
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         self.w("_tab_outs = []")
-        for stat in stats:
-            aggfunc = self._TABULATE_STATS.get(stat, "sum")
-            self.w(f"print('--- {stat.upper()} ---')")
-            # ALL is not a real column; compute pivot without it, then add
-            # grand total row/column afterwards.
-            self.w(
-                f"_piv = pd.pivot_table(_df, values={analysis_var!r}, "
-                f"index={row_classes!r} or None, columns={col_classes!r} or None, "
-                f"aggfunc={aggfunc!r})"
-            )
-            if stat == "pctsum":
-                self.w(f"_piv = _piv * (100.0 / _df[{analysis_var!r}].sum())")
-            elif stat == "pctn":
-                self.w(f"_piv = _piv * (100.0 / len(_df))")
-            elif stat == "nmiss":
+
+        # ---- CASE A: col_class_vars present → pivot table ----
+        if col_class_vars:
+            analysis_var = col_analysis_vars[0] if col_analysis_vars else sorted(declared_vars)[0]
+            stats = list(dict.fromkeys(s for _, s in col_var_stats))
+            if not stats:
+                stats = ["sum"]
+            for stat in stats:
+                aggfunc = self._tabulate_aggfunc_expr(stat)
+                self.w(f"print('--- {stat.upper()} ---')")
                 self.w(
                     f"_piv = pd.pivot_table(_df, values={analysis_var!r}, "
-                    f"index={row_classes!r} or None, columns={col_classes!r} or None, "
-                    f"aggfunc=lambda x: x.isna().sum())"
+                    f"index={row_classes!r} or None, columns={col_class_vars!r}, "
+                    f"aggfunc={aggfunc})"
                 )
-            elif stat == "cv":
-                self.w(
-                    f"_piv = pd.pivot_table(_df, values={analysis_var!r}, "
-                    f"index={row_classes!r} or None, columns={col_classes!r} or None, "
-                    f"aggfunc=lambda x: x.std() / x.mean() * 100 if x.mean() != 0 else float('nan'))"
-                )
-            elif stat == "stderr":
-                self.w(
-                    f"_piv = pd.pivot_table(_df, values={analysis_var!r}, "
-                    f"index={row_classes!r} or None, columns={col_classes!r} or None, "
-                    f"aggfunc=lambda x: x.std() / (len(x) ** 0.5) if len(x) > 0 else float('nan'))"
-                )
-            elif stat == "clm":
-                self.w(
-                    f"_piv = pd.pivot_table(_df, values={analysis_var!r}, "
-                    f"index={row_classes!r} or None, columns={col_classes!r} or None, "
-                    f"aggfunc=lambda x: x.mean() - 1.96 * x.std() / (len(x) ** 0.5) if len(x) > 0 else float('nan'))"
-                )
-            # Add ALL grand total row/column
-            if row_all or col_all:
-                self.w("_piv.columns.name = None")
-                if col_all:
+                if stat == "pctsum":
+                    self.w(f"_piv = _piv * (100.0 / pd.to_numeric(_df.get({analysis_var!r}, pd.Series(dtype=float)), errors='coerce').sum())")
+                elif stat == "pctn":
+                    self.w(f"_piv = _piv * (100.0 / len(_df))")
+                if has_all:
+                    self.w("_piv.columns.name = None")
                     self.w("_piv['ALL'] = _piv.sum(axis=1)")
-                if row_all:
                     if row_classes:
                         self.w("_piv.loc['ALL'] = _piv.sum(axis=0)")
                     else:
-                        # No row classes: the pivot has a single default row;
-                        # rename it to ALL rather than adding a duplicate.
                         self.w("_piv.index = ['ALL']")
-            self.w("_piv.columns.name = None")
-            # SAS-style formatting: box label in top-left corner
-            if box_label != analysis_var:
-                self.w(f"_piv.index.name = {box_label!r}")
-            self.w("print(_piv.to_string())")
-            self.w(f"_t = _piv.reset_index(); _t['_stat_'] = {stat!r}; _tab_outs.append(_t)")
+                self.w("_piv.columns.name = None")
+                self.w("print(_piv.to_string())")
+                self.w(f"_t = _piv.reset_index(); _t['_stat_'] = {stat!r}; _tab_outs.append(_t)")
+
+        # ---- CASE B: single analysis var, one or more stats → per-stat headers ----
+        elif len(col_analysis_vars) == 1:
+            analysis_var = col_analysis_vars[0]
+            stats = list(dict.fromkeys(s for _, s in col_var_stats))
+            for stat in stats:
+                aggfunc = self._tabulate_aggfunc_expr(stat)
+                self.w(f"print('--- {stat.upper()} ---')")
+                if row_classes:
+                    self.w(
+                        f"_piv = pd.pivot_table(_df, values={analysis_var!r}, "
+                        f"index={row_classes!r} or None, columns=None, "
+                        f"aggfunc={aggfunc})"
+                    )
+                    if stat == "pctsum":
+                        self.w(f"_piv = _piv * (100.0 / pd.to_numeric(_df.get({analysis_var!r}, pd.Series(dtype=float)), errors='coerce').sum())")
+                    elif stat == "pctn":
+                        self.w(f"_piv = _piv * (100.0 / len(_df))")
+                    if has_all:
+                        self.w("_piv.columns.name = None")
+                        self.w("_piv.loc['ALL'] = _piv.sum(axis=0)")
+                    self.w("_piv.columns.name = None")
+                    self.w("print(_piv.to_string())")
+                    self.w(f"_t = _piv.reset_index(); _t['_stat_'] = {stat!r}; _tab_outs.append(_t)")
+                else:
+                    # No row classes: single scalar
+                    self.w(f"_av = pd.to_numeric(_df.get({analysis_var!r}, pd.Series(dtype=float)), errors='coerce')")
+                    self.w(f"_val = _av.agg({aggfunc})")
+                    self.w(f"print(pd.DataFrame({{'{analysis_var}': [_val]}}).to_string(index=False))")
+                    self.w(f"_tab_outs.append(pd.DataFrame({{'{analysis_var}': [_val], '_stat_': [{stat!r}]}}))")
+
+        # ---- CASE C: multiple analysis vars → side-by-side columns ----
+        else:
+            if row_classes:
+                self.w("_tab_parts = []")
+                for av, stat in col_var_stats:
+                    aggfunc = self._tabulate_aggfunc_expr(stat)
+                    col_name = f"{av}_{stat}"
+                    self.w(f"if {av!r} in _df.columns:")
+                    self.indent += 1
+                    self.w(f"_av = pd.to_numeric(_df[{av!r}], errors='coerce')")
+                    self.w(f"_tmp = _df[{row_classes!r}].copy(); _tmp[{av!r}] = _av")
+                    self.w(f"_grp = _tmp.groupby({row_classes!r})[{av!r}].agg({aggfunc}).reset_index()")
+                    if stat == "pctsum":
+                        self.w(f"_grp[{av!r}] = _grp[{av!r}] * 100.0 / _av.sum()")
+                    elif stat == "pctn":
+                        self.w(f"_grp[{av!r}] = _grp[{av!r}] * 100.0 / len(_df)")
+                    self.w(f"_grp = _grp.rename(columns={{{av!r}: {col_name!r}}})")
+                    self.w(f"_tab_parts.append(_grp)")
+                    self.indent -= 1
+                self.w("if _tab_parts:")
+                self.indent += 1
+                self.w(f"_result = _tab_parts[0]")
+                self.w(f"for _p in _tab_parts[1:]:")
+                self.indent += 1
+                self.w(f"_result = _result.merge(_p, on={row_classes!r}, how='outer')")
+                self.indent -= 1
+                self.w("print(_result.to_string(index=False))")
+                self.w("_tab_outs.append(_result)")
+                self.indent -= 1
+            else:
+                self.w("_tab_parts = []")
+                for av, stat in col_var_stats:
+                    aggfunc = self._tabulate_aggfunc_expr(stat)
+                    col_name = f"{av}_{stat}"
+                    self.w(f"if {av!r} in _df.columns:")
+                    self.indent += 1
+                    self.w(f"_av = pd.to_numeric(_df[{av!r}], errors='coerce')")
+                    self.w(f"_val = _av.agg({aggfunc})")
+                    self.w(f"_tab_parts.append(pd.DataFrame({{'{col_name}': [_val]}}))")
+                    self.indent -= 1
+                self.w("if _tab_parts:")
+                self.indent += 1
+                self.w("_result = pd.concat(_tab_parts, axis=1)")
+                self.w("print(_result.to_string(index=False))")
+                self.w("_tab_outs.append(_result)")
+                self.indent -= 1
+
         out = proc.options.get("out")
         if isinstance(out, str):
             out_name = normalize_dsname(out)
+            self.w("if _tab_outs:")
+            self.indent += 1
             self.w("_piv_out = pd.concat(_tab_outs, ignore_index=True)")
+            self.indent -= 1
             self._store_out(out, out_name, "_piv_out")
+
+    @staticmethod
+    def _tabulate_aggfunc_expr(stat: str) -> str:
+        """Return the aggfunc expression string (suitable for passing to pivot_table or agg)."""
+        if stat == "n":
+            return "'count'"
+        if stat == "nmiss":
+            return "lambda x: float(x.isna().sum())"
+        if stat == "cv":
+            return "lambda x: x.std() / x.mean() * 100 if x.mean() != 0 else float('nan')"
+        if stat == "stderr":
+            return "lambda x: x.std() / (len(x) ** 0.5) if len(x) > 0 else float('nan')"
+        if stat in ("clm", "lclm"):
+            return "lambda x: x.mean() - 1.96 * x.std() / (len(x) ** 0.5) if len(x) > 0 else float('nan')"
+        if stat == "uclm":
+            return "lambda x: x.mean() + 1.96 * x.std() / (len(x) ** 0.5) if len(x) > 0 else float('nan')"
+        if stat == "range":
+            return "lambda x: x.max() - x.min()"
+        if stat == "pctsum":
+            return "'sum'"  # percentage is computed after
+        if stat == "pctn":
+            return "'count'"  # count then scale by 100/N
+        return repr(stat)
 
     # ---- PROC SGPLOT ----
     _SGPLOT_KV_RE = re.compile(r"([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)")
