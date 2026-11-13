@@ -555,6 +555,9 @@ class CodeGen:
             elif isinstance(step, A.OdsStmt):
                 fname = self.gen_ods_step(step)
                 runnable_steps.append((fname, "ODS", f"ODS {step.destination.upper()}", ()))
+            elif isinstance(step, A.MacroPutStep):
+                fname = self._gen_macro_put_step(step)
+                runnable_steps.append((fname, "PUT", "%PUT", ()))
         self.w("")
         for fname, step_type, label, outputs in runnable_steps:
             self.w(
@@ -1565,6 +1568,15 @@ class CodeGen:
         )
 
     # ---------------- DATA step ----------------
+    def _gen_macro_put_step(self, stmt: A.MacroPutStep) -> str:
+        self.step_idx += 1
+        fname = f"_step_{self.step_idx}"
+        self.w(f"def {fname}():")
+        self.indent += 1
+        self.w(f"print(_MACRO_SESSION.expand_vars({stmt.raw_text!r}))")
+        self.indent -= 1
+        return fname
+
     def gen_title_step(self, stmt: A.TitleStmt) -> str:
         self.step_idx += 1
         fname = f"_step_{self.step_idx}"
@@ -2893,6 +2905,42 @@ class CodeGen:
             # Translate SAS type names to DuckDB types in ALTER TABLE ADD
             clean_stmt = re.sub(r"(?i)\bnum\b", "DOUBLE", clean_stmt)
             clean_stmt = re.sub(r"(?i)\bchar\b(?!\s*\()", "VARCHAR", clean_stmt)
+            # Detect SELECT ... INTO :var or SELECT ... INTO :v1 - :vN
+            m_into = re.match(
+                r"(?is)^(\s*select\s+.+?)\s+into\s+:([A-Za-z_]\w*)\s*(?:-\s*:([A-Za-z_]\w*))?\s+(from\s+.*)$",
+                clean_stmt,
+            )
+            if m_into:
+                select_part = m_into.group(1)
+                var1 = m_into.group(2).lower()
+                var2 = m_into.group(3)
+                from_part = m_into.group(4)
+                clean_stmt = f"{select_part} {from_part}"
+                if var2:
+                    var2 = var2.lower()
+                    # Range: n1 - n5 → one macro var per row
+                    # derive start/end numbers from names
+                    num1 = re.search(r"\d+$", var1)
+                    num2 = re.search(r"\d+$", var2)
+                    if num1 and num2:
+                        prefix = var1[:num1.start()]
+                        range_code = f"range({num1.group()}, {int(num2.group()) + 1})"
+                        self.w(f"_into_res = _con.execute({clean_stmt!r}).fetchall()")
+                        self.w(f"for _into_i, _into_row in zip({range_code}, _into_res):")
+                        self.indent += 1
+                        self.w(f"_MACRO_SESSION.set_var({prefix!r} + str(_into_i), str(_into_row[0]).strip())")
+                        self.indent -= 1
+                        self.w("_res = None")
+                    else:
+                        self.w(f"_into_res = _con.execute({clean_stmt!r}).fetchone()")
+                        self.w(f"if _into_res: _MACRO_SESSION.set_var({var1!r}, str(_into_res[0]).strip())")
+                        self.w("_res = None")
+                else:
+                    # Single value
+                    self.w(f"_into_res = _con.execute({clean_stmt!r}).fetchone()")
+                    self.w(f"if _into_res: _MACRO_SESSION.set_var({var1!r}, str(_into_res[0]).strip())")
+                    self.w("_res = None")
+                continue  # skip the default _res = _con.execute(...)
             m = re.match(r"(?is)^\s*create\s+table\s+([A-Za-z_][A-Za-z0-9_.]*)\s+as\s+(select.*)$", stmt)
             # DROP TABLE: our non-DML tables are DuckDB views, so try both
             m_drop = re.match(r"(?is)^\s*drop\s+table\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;?$", stmt)

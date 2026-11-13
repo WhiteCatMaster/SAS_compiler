@@ -1157,15 +1157,51 @@ class MacroProcessor:
     def _do_put(self, sc: Scanner):
         raw, _ = self._find_top_level(sc, [";"])
         # Handle &=varname syntax: `%put &=myval` → `MYVAL=Hello World`
-        # Also handle multiple items separated by spaces.
         import re as _re
-        # Replace &=name with NAME=<value>
         def _expand_eq_ref(m):
             vname = m.group(1)
             val = self.get_var(vname)
             return f"{vname.upper()}={val}"
         raw_expanded = _re.sub(r'&=([A-Za-z_]\w*)', _expand_eq_ref, raw)
         resolved = self._parse_program(Scanner(raw_expanded), stop_at_mend=False, fragment=True)
+        # Check whether the ORIGINAL text (raw, before expansion) has any bare
+        # &varname references that are NOT inside a quoting function (%str,
+        # %nrstr, %quote, etc.) AND the var is not defined in the current
+        # macro session.  If so, the var might be set at runtime (e.g. PROC
+        # SQL INTO) and we defer the print step.
+        # We deliberately check `raw` (the original un-expanded text) rather
+        # than `resolved` (the post-expansion text), because %str(&inner)
+        # intentionally leaves &inner in the resolved text as literal text —
+        # that should still print immediately.
+        def _has_bare_undefined_ref(text):
+            # Quick scan: skip over %str/nrstr/quote/bquote parenthesised blocks
+            i = 0
+            while i < len(text):
+                ch = text[i]
+                if ch == '%' and i + 1 < len(text):
+                    # Check for quoting function
+                    m_q = _re.match(r'(?i)%(str|nrstr|quote|bquote|nrquote|nrbquote)\s*\(', text[i:])
+                    if m_q:
+                        # skip to matching closing paren
+                        depth = 1
+                        i += m_q.end()
+                        while i < len(text) and depth > 0:
+                            if text[i] == '(':
+                                depth += 1
+                            elif text[i] == ')':
+                                depth -= 1
+                            i += 1
+                        continue
+                if ch == '&':
+                    m_v = _re.match(r'&([A-Za-z_]\w*)\.?', text[i:])
+                    if m_v and not self.has_var(m_v.group(1).lower()):
+                        return True
+                    i += 1
+                    continue
+                i += 1
+            return False
+        if _has_bare_undefined_ref(raw):
+            return f" __MACROPUT__ {repr(raw_expanded)} ;\n"
         print(resolved)
         return ""
 
@@ -2457,6 +2493,23 @@ class MacroSession:
 
     def expand(self, text: str) -> str:
         return self.processor.expand(text)
+
+    def expand_vars(self, text: str) -> str:
+        """Lightweight substitution: replace &varname and &&varname with
+        their current values only (no macro statement processing).  Used by
+        deferred %put steps so they can see runtime-set macro variables."""
+        import re as _re
+        def _sub(m):
+            double = m.group(1)  # '&' or ''
+            name = m.group(2).lower()
+            val = self.processor.get_var(name)
+            return val if not double else '&' + val
+        # Handle &&var (delayed resolution) first, then &var
+        result = _re.sub(r'(&&?)([A-Za-z_]\w*)\.?', lambda m: (
+            self.processor.get_var(m.group(2).lower()) if m.group(1) == '&' else
+            '&' + self.processor.get_var(m.group(2).lower())
+        ), text)
+        return result
 
     def get_var(self, name: str) -> str:
         return self.processor.get_var(str(name).strip().lower())

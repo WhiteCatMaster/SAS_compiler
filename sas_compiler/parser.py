@@ -262,6 +262,16 @@ class Parser:
                         self.peek().pos,
                     )
                 self.skip_to_semi()
+            elif self.peek().type == TokType.IDENT and self.peek().value == "__MACROPUT__":
+                # Deferred %put emitted by the macro processor; the token
+                # after __MACROPUT__ is a quoted string holding the raw text
+                # with &varname references still intact; skip the final semicolon.
+                self.advance()  # consume __MACROPUT__
+                raw_text = ""
+                if self.peek().type == TokType.STRING:
+                    raw_text = self.advance().value
+                self.skip_to_semi()
+                steps.append(A.MacroPutStep(raw_text=raw_text))
             elif self.peek().type == TokType.IDENT and re.match(
                 r"^(title|footnote)\d*$", self.peek().value.lower()
             ):

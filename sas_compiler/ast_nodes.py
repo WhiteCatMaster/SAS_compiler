@@ -467,6 +467,13 @@ class OdsStmt:
 
 
 @dataclass
+class MacroPutStep:
+    """A %put statement deferred to runtime so it can see macro variables
+    set by preceding PROC SQL INTO or CALL EXECUTE statements."""
+    raw_text: str  # original text with &varname references intact
+
+
+@dataclass
 class Program:
     steps: list
     # The macro-expanded source is retained for source-aware diagnostics
