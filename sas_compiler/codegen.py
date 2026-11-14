@@ -3614,7 +3614,16 @@ class CodeGen:
         return alpha
 
     def _requested_stats(self, proc: A.ProcStep) -> list:
-        requested = [s for s in _STAT_EXPR if proc.options.get(s) is True]
+        requested = []
+        for s in list(_STAT_EXPR) + ["clm"]:
+            if proc.options.get(s) is True:
+                if s == "clm":
+                    if "lclm" not in requested:
+                        requested.append("lclm")
+                    if "uclm" not in requested:
+                        requested.append("uclm")
+                elif s not in requested:
+                    requested.append(s)
         return requested or list(_DEFAULT_MEANS_STATS)
 
     @staticmethod
