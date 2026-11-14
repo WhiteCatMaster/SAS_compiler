@@ -4614,6 +4614,16 @@ class Parser:
                 is_char = True
                 self.advance()
             fmtname = self.advance().value.lower()
+            # Skip format options in parentheses: (multilabel), (notsorted), etc.
+            if self.peek().type == TokType.LPAREN:
+                depth = 1
+                self.advance()  # consume '('
+                while depth > 0 and self.peek().type != TokType.EOF:
+                    if self.peek().type == TokType.LPAREN:
+                        depth += 1
+                    elif self.peek().type == TokType.RPAREN:
+                        depth -= 1
+                    self.advance()
             entries = []
             other_label = None
             while self.peek().type not in (TokType.SEMI, TokType.EOF):
