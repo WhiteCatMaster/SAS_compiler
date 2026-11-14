@@ -5040,6 +5040,28 @@ class CodeGen:
         output_clause = self._clause(proc, "output")
         if output_clause and output_clause.get("out"):
             out = output_clause["out"]
+            stat_entries = output_clause.get("stats", [])
+            # Detect requested p1-p99 percentiles so they can be added to _urow
+            import re as _re
+            _pct_re = _re.compile(r'^p(\d+)$')
+            needed_pcts = []
+            for stat_kw, _fmt2, aliases in stat_entries:
+                m = _pct_re.match(stat_kw.lower())
+                if m:
+                    p = int(m.group(1))
+                    if 1 <= p <= 99:
+                        needed_pcts.append(p)
+            # Inject percentile computation into _urow (re-opened with update)
+            if needed_pcts:
+                pct_lines = ", ".join(
+                    f"'_p{p}_': _s.quantile({p / 100}) if len(_s) else float('nan')"
+                    for p in needed_pcts
+                )
+                self.w(f"for _urow in _uni_rows:")
+                self.indent += 1
+                self.w(f"_s = _df[_urow['_varname_']].dropna()")
+                self.w(f"_urow.update({{{pct_lines}}})")
+                self.indent -= 1
             # Build column rename map from OUTPUT stat=alias pairs
             # output_clause['stats'] is a list of (stat_kw, _fmt, [alias,...]) tuples
             # Map internal column names (_mean_, _std_, etc.) → user aliases
@@ -5051,9 +5073,11 @@ class CodeGen:
                 "n": "_n_", "nmiss": "_nmiss_", "range": "_range_",
                 "cv": "_cv_", "skewness": "_skewness_", "kurtosis": "_kurtosis_",
             }
-            # Also add computed quantile columns that need to come from _urow
+            # Add p1-p99 mappings
+            for _p in range(1, 100):
+                _stat_to_col[f"p{_p}"] = f"_p{_p}_"
+            # Build rename map and kept columns
             rename_map_code_parts = []
-            stat_entries = output_clause.get("stats", [])
             for stat_kw, _fmt, aliases in stat_entries:
                 sk = stat_kw.lower()
                 internal = _stat_to_col.get(sk)
