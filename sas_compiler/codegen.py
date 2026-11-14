@@ -111,6 +111,7 @@ _DIRECT_FUNCS = {
     "intnx", "coalesce", "coalescec", "ifn", "ifc", "put", "sas_date",
     "sas_time", "sas_datetime", "datepart", "timepart", "dhms", "hms",
     "pi", "constant", "rand", "cmiss", "yrdif", "datdif",
+    "fmtinfo",
 }
 
 # Argument counts the supported function surface accepts, as (min, max) with
@@ -173,7 +174,7 @@ _FUNC_ARITY = {
     # PRX regex extras
     "prxchange": (3, 3), "prxsubstr": (2, 2), "prxposn": (3, 3),
     # utility stubs
-    "getoption": (1, 2), "varfmt": (2, 2), "varname": (2, 2),
+    "getoption": (1, 2), "varfmt": (2, 2), "varname": (2, 2), "fmtinfo": (2, 2),
     # date extras
     "qtr": (1, 1), "juldate": (1, 1), "juldate7": (1, 1), "datejul": (1, 1), "week": (1, 2),
     # math extras

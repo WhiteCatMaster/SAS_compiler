@@ -621,6 +621,42 @@ def _lookup_user_format(fmt_name: str, value):
     return entry.get("other")
 
 
+def fmtinfo(fmt_name: str, item: str) -> str:
+    """Return metadata about a user-defined format (SAS FMTINFO function)."""
+    if not isinstance(fmt_name, str):
+        return MISSING
+    name = fmt_name.lower().rstrip(".")
+    item_lc = item.lower() if isinstance(item, str) else ""
+    entry = USER_FORMATS.get(name)
+    if entry is None:
+        # Unknown format — return empty / missing per SAS behavior
+        if item_lc == "fmtexist":
+            return "0"
+        return ""
+    if item_lc == "fmtexist":
+        return "1"
+    if item_lc == "fmttype":
+        # 'N' for numeric, 'C' for character (character formats have 'values' key)
+        return "C" if "values" in entry else "N"
+    if item_lc == "nobs":
+        # Number of format range/value entries (excluding OTHER)
+        if "values" in entry:
+            return str(len(entry["values"]) + len(entry.get("char_ranges", [])))
+        return str(len(entry.get("ranges", [])))
+    if item_lc in ("min", "low"):
+        ranges = entry.get("ranges", [])
+        if not ranges:
+            return ""
+        return str(ranges[0][0])
+    if item_lc in ("max", "high"):
+        ranges = entry.get("ranges", [])
+        if not ranges:
+            return ""
+        return str(ranges[-1][1])
+    # Unknown item — return empty string
+    return ""
+
+
 class _RowDelete(Exception):
     pass
 
