@@ -3970,6 +3970,202 @@ def unsupported(name, *args):
     raise NotImplementedError(f"SAS function {name!r} is not supported by this compiler")
 
 
+# ---------------------------------------------------------------------------
+# Dataset I/O functions: OPEN, CLOSE, ATTRN, ATTRC, FETCH, FETCHOBS,
+# GETVARN, GETVARC, VARNAME, VARNUM, VARTYPE, VARLABEL
+# ---------------------------------------------------------------------------
+
+_DS_HANDLES: dict = {}   # dsid -> {"df": DataFrame, "pos": int, "name": str}
+_DS_NEXT_ID: list = [1]  # mutable int
+_DS_CTX: list = [None]   # current _DS reference set at start of each DATA step
+_LBL_CTX: list = [None]  # current _LBL reference set at start of each DATA step
+
+
+def open_(dsname, *_mode_args) -> float:
+    """OPEN(dsname [, mode]) — open a dataset and return a dataset ID."""
+    if not isinstance(dsname, str):
+        return 0.0
+    DS = _DS_CTX[0]
+    if DS is None:
+        return 0.0
+    name = dsname.strip().lower().replace(".", "_")
+    if name.startswith("work."):
+        name = name[5:]
+    df = DS.get(name)
+    if df is None:
+        for k in DS:
+            if k.lower() == name or k.lower().endswith("_" + name):
+                df = DS[k]
+                name = k.lower()
+                break
+    if df is None:
+        return 0.0
+    import pandas as _pd
+    if not isinstance(df, _pd.DataFrame):
+        return 0.0
+    dsid = float(_DS_NEXT_ID[0])
+    _DS_HANDLES[dsid] = {"df": df, "pos": 0, "name": name}
+    _DS_NEXT_ID[0] += 1
+    return dsid
+
+
+def close_(dsid) -> float:
+    """CLOSE(dsid) — close an open dataset handle. Returns 0."""
+    _DS_HANDLES.pop(float(dsid) if dsid is not None else None, None)
+    return 0.0
+
+
+def attrn(dsid, attr) -> float:
+    """ATTRN(dsid, attr) — numeric attribute of an open dataset."""
+    handle = _DS_HANDLES.get(float(dsid) if dsid is not None else None)
+    if handle is None:
+        return MISSING
+    df = handle["df"]
+    attr_lc = str(attr).lower().strip()
+    if attr_lc in ("nobs", "nlobs", "nlobsf"):
+        return float(len(df))
+    if attr_lc == "nvars":
+        return float(len(df.columns))
+    if attr_lc == "crdte":
+        return 0.0
+    return MISSING
+
+
+def attrc(dsid, attr) -> str:
+    """ATTRC(dsid, attr) — character attribute of an open dataset."""
+    handle = _DS_HANDLES.get(float(dsid) if dsid is not None else None)
+    if handle is None:
+        return ""
+    df = handle["df"]
+    attr_lc = str(attr).lower().strip()
+    if attr_lc in ("dsname", "mem"):
+        return handle["name"].upper()
+    if attr_lc == "lib":
+        return "WORK"
+    if attr_lc == "mode":
+        return "IN"
+    if attr_lc == "type":
+        return "DATA"
+    return ""
+
+
+def fetch_(dsid) -> float:
+    """FETCH(dsid) — fetch the next observation. Returns 0 (ok) or -1 (EOF)."""
+    handle = _DS_HANDLES.get(float(dsid) if dsid is not None else None)
+    if handle is None:
+        return -1.0
+    pos = handle["pos"]
+    df = handle["df"]
+    if pos >= len(df):
+        return -1.0
+    handle["pos"] = pos + 1
+    handle["current_row"] = df.iloc[pos].to_dict()
+    return 0.0
+
+
+def fetchobs_(dsid, obs) -> float:
+    """FETCHOBS(dsid, obs) — fetch a specific observation (1-based)."""
+    handle = _DS_HANDLES.get(float(dsid) if dsid is not None else None)
+    if handle is None:
+        return -1.0
+    df = handle["df"]
+    idx = int(obs) - 1
+    if idx < 0 or idx >= len(df):
+        return -1.0
+    handle["pos"] = idx + 1
+    handle["current_row"] = df.iloc[idx].to_dict()
+    return 0.0
+
+
+def getvarn(dsid, varnum) -> float:
+    """GETVARN(dsid, varnum) — get numeric value of variable varnum (1-based)."""
+    handle = _DS_HANDLES.get(float(dsid) if dsid is not None else None)
+    if handle is None:
+        return MISSING
+    row = handle.get("current_row", {})
+    df = handle["df"]
+    idx = int(varnum) - 1
+    if idx < 0 or idx >= len(df.columns):
+        return MISSING
+    varname = df.columns[idx]
+    val = row.get(varname, MISSING)
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return MISSING
+
+
+def getvarc(dsid, varnum) -> str:
+    """GETVARC(dsid, varnum) — get char value of variable varnum (1-based)."""
+    handle = _DS_HANDLES.get(float(dsid) if dsid is not None else None)
+    if handle is None:
+        return ""
+    row = handle.get("current_row", {})
+    df = handle["df"]
+    idx = int(varnum) - 1
+    if idx < 0 or idx >= len(df.columns):
+        return ""
+    varname = df.columns[idx]
+    val = row.get(varname, "")
+    return sas_text(val) if val is not None else ""
+
+
+def varname_(dsid, varnum) -> str:
+    """VARNAME(dsid, varnum) — name of variable varnum (1-based)."""
+    handle = _DS_HANDLES.get(float(dsid) if dsid is not None else None)
+    if handle is None:
+        return ""
+    df = handle["df"]
+    idx = int(varnum) - 1
+    if idx < 0 or idx >= len(df.columns):
+        return ""
+    return str(df.columns[idx]).upper()
+
+
+def varnum_(dsid, varname) -> float:
+    """VARNUM(dsid, varname) — 1-based position of a variable."""
+    handle = _DS_HANDLES.get(float(dsid) if dsid is not None else None)
+    if handle is None:
+        return 0.0
+    df = handle["df"]
+    name_lc = str(varname).lower().strip()
+    for i, col in enumerate(df.columns):
+        if col.lower() == name_lc:
+            return float(i + 1)
+    return 0.0
+
+
+def vartype_(dsid, varnum) -> str:
+    """VARTYPE(dsid, varnum) — 'C' or 'N' for the variable type."""
+    import pandas as _pd
+    handle = _DS_HANDLES.get(float(dsid) if dsid is not None else None)
+    if handle is None:
+        return ""
+    df = handle["df"]
+    idx = int(varnum) - 1
+    if idx < 0 or idx >= len(df.columns):
+        return ""
+    dtype = df.dtypes.iloc[idx]
+    return "C" if dtype == object else "N"
+
+
+def varlabel_(dsid, varnum) -> str:
+    """VARLABEL(dsid, varnum) — label of variable varnum."""
+    handle = _DS_HANDLES.get(float(dsid) if dsid is not None else None)
+    if handle is None:
+        return ""
+    df = handle["df"]
+    idx = int(varnum) - 1
+    if idx < 0 or idx >= len(df.columns):
+        return ""
+    name = str(df.columns[idx]).lower()
+    ds_name = handle["name"]
+    lbl = _LBL_CTX[0]
+    if lbl is None:
+        return ""
+    return lbl.get(ds_name, {}).get(name, "")
+
+
 def apply_ds_opts(df, keep=None, drop=None, rename=None, where=None):
     if where is not None:
         # Build mask row-by-row but preserve the original index so PROC PRINT

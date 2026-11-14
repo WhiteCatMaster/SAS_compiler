@@ -99,6 +99,11 @@ _FUNC_MAP = {
     "prxchange": "prxchange_", "prxsubstr": "prxsubstr_", "prxposn": "prxposn_",
     # utility stubs
     "getoption": "getoption_", "varfmt": "varfmt_", "varname": "varname_",
+    # dataset I/O
+    "open": "open_", "close": "close_",
+    "fetch": "fetch_", "fetchobs": "fetchobs_",
+    "getvarn": "getvarn", "getvarc": "getvarc",
+    "varnum": "varnum_", "vartype": "vartype_", "varlabel": "varlabel_",
 }
 
 _DIRECT_FUNCS = {
@@ -111,7 +116,7 @@ _DIRECT_FUNCS = {
     "intnx", "coalesce", "coalescec", "ifn", "ifc", "put", "sas_date",
     "sas_time", "sas_datetime", "datepart", "timepart", "dhms", "hms",
     "pi", "constant", "rand", "cmiss", "yrdif", "datdif",
-    "fmtinfo",
+    "fmtinfo", "attrn", "attrc",
 }
 
 # Argument counts the supported function surface accepts, as (min, max) with
@@ -175,6 +180,11 @@ _FUNC_ARITY = {
     "prxchange": (3, 3), "prxsubstr": (2, 2), "prxposn": (3, 3),
     # utility stubs
     "getoption": (1, 2), "varfmt": (2, 2), "varname": (2, 2), "fmtinfo": (2, 2),
+    # dataset I/O
+    "open": (1, 2), "close": (1, 1), "fetch": (1, 1), "fetchobs": (2, 2),
+    "attrn": (2, 2), "attrc": (2, 2),
+    "getvarn": (2, 2), "getvarc": (2, 2),
+    "varnum": (2, 2), "vartype": (2, 2), "varlabel": (2, 2),
     # date extras
     "qtr": (1, 1), "juldate": (1, 1), "juldate7": (1, 1), "datejul": (1, 1), "week": (1, 2),
     # math extras
@@ -1911,6 +1921,8 @@ class CodeGen:
 
         out_init = ", ".join(f"{name!r}: []" for name, _, _ in ds.outputs)
         self.w(f"_out_rows = {{{out_init}}}")
+        self.w("_r._DS_CTX[0] = _DS")
+        self.w("_r._LBL_CTX[0] = _LBL")
 
         by_vars = [v for v, _ in (by_stmt.vars if by_stmt else [])]
         char_skip = char_vars | declared_numeric
