@@ -24,8 +24,13 @@ def run_sas(source: str) -> dict:
 
 
 def _extract_coef(output: str, name: str) -> float:
-    """Pull a coefficient value out of a printed statsmodels WLS/OLS
-    summary table row, e.g. 'x              1.9326      0.033 ...'."""
+    """Pull a coefficient value out of either a statsmodels WLS/OLS summary
+    row ('x   1.9326  0.033 ...') or a SAS-style REG parameter row
+    ('x   1   1.97000  0.03785 ...')."""
+    # SAS-style: variable DF estimate (DF is always 1)
+    m = re.search(rf"^{re.escape(name)}\s+1\s+([-\d.]+)", output, re.M)
+    if m:
+        return float(m.group(1))
     m = re.search(rf"^{re.escape(name)}\s+([-\d.]+)", output, re.M)
     assert m, f"could not find coefficient {name!r} in output:\n{output}"
     return float(m.group(1))
@@ -52,7 +57,9 @@ def test_surveyreg_weighted_matches_frequency_replicated_ols(capsys):
     expanded = df.loc[df.index.repeat(df["w"])].reset_index(drop=True)
     _r.proc_reg_fit(expanded, "y", ["x"])
     ols_out = capsys.readouterr().out
-    ols_const = _extract_coef(ols_out, "const")
+    # SAS-style labels the intercept "Intercept"; statsmodels uses "const"
+    ols_const_name = "Intercept" if "Intercept" in ols_out else "const"
+    ols_const = _extract_coef(ols_out, ols_const_name)
     ols_slope = _extract_coef(ols_out, "x")
 
     assert w_const == pytest.approx(ols_const, abs=1e-6)
@@ -96,8 +103,10 @@ def test_surveyreg_unweighted_matches_plain_ols(capsys):
     reg_slope = _extract_coef(reg_out, "x")
 
     # With no WEIGHT statement every row gets weight 1, so SURVEYREG's WLS
-    # fit should exactly match REG's plain OLS fit.
-    assert sr_slope == pytest.approx(reg_slope, abs=1e-9)
+    # fit should exactly match REG's plain OLS fit (tolerance is 1e-4 because
+    # SURVEYREG still uses statsmodels 4-decimal formatting while REG uses SAS
+    # 5-decimal formatting, so the parsed-from-output values differ by rounding).
+    assert sr_slope == pytest.approx(reg_slope, abs=1e-4)
 
 
 # ---------------- OUTPUT OUT= P=/R= ----------------

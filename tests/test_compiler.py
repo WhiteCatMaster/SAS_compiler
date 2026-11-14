@@ -1079,7 +1079,7 @@ def test_proc_reg_selection_backward_drops_noise_predictors(capsys):
     assert "removed" in out
     # The final summary (last occurrence, after any step-removal logs)
     # should retain x1/x2 and drop the noise predictors x3/x4.
-    summary = out.rsplit("OLS Regression Results", 1)[1]
+    summary = out.rsplit("Parameter Estimates", 1)[1]
     assert "x1" in summary
     assert "x2" in summary
     assert "x3" not in summary
@@ -1102,7 +1102,7 @@ def test_proc_reg_selection_forward_converges_to_sensible_model(capsys):
     run_sas(src)
     out = capsys.readouterr().out
     assert "added" in out
-    summary = out.rsplit("OLS Regression Results", 1)[1]
+    summary = out.rsplit("Parameter Estimates", 1)[1]
     assert "x1" in summary
     assert "x2" in summary
     assert "x3" not in summary

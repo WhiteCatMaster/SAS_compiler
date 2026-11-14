@@ -7010,6 +7010,75 @@ def _proc_reg_stepwise_select(sub: pd.DataFrame, y: str, xs: list,
     return current, model, X
 
 
+def _proc_reg_print_sas(model, y: str, xs: list, sub):
+    """Print PROC REG output in SAS tabular format."""
+    import math
+    n = int(model.nobs)
+    df_model = int(model.df_model)
+    df_error = int(model.df_resid)
+    df_total = df_model + df_error
+    ss_model = float(model.ess)
+    ss_error = float(model.ssr)
+    ss_total = ss_model + ss_error
+    ms_model = ss_model / df_model if df_model else float("nan")
+    ms_error = ss_error / df_error if df_error else float("nan")
+    f_val = float(model.fvalue) if hasattr(model, "fvalue") else float("nan")
+    f_pval = float(model.f_pvalue) if hasattr(model, "f_pvalue") else float("nan")
+    rmse = float(model.mse_resid ** 0.5) if model.mse_resid >= 0 else float("nan")
+    dep_mean = float(sub[y].mean())
+    cv = (rmse / dep_mean * 100) if dep_mean != 0 else float("nan")
+    r2 = float(model.rsquared)
+    adj_r2 = float(model.rsquared_adj)
+
+    def _fmtp(p):
+        if p < 0.0001:
+            return "<.0001"
+        return f"{p:.4f}"
+
+    def _fmtf(v):
+        if math.isnan(v) or math.isinf(v):
+            return "."
+        if abs(v) >= 10000:
+            return f"{v:.1f}"
+        return f"{v:.4f}".rstrip("0").rstrip(".")
+
+    print()
+    print("                       The REG Procedure")
+    print(f"               Dependent Variable: {y}")
+    print()
+    print(f"Number of Observations Read{n:>14}")
+    print(f"Number of Observations Used{n:>14}")
+    print()
+    print("                        Analysis of Variance")
+    print()
+    print(f"{'Source':<16}{'DF':>6}{'Sum of Squares':>18}{'Mean Square':>14}{'F Value':>10}{'Pr > F':>10}")
+    print(f"{'Model':<16}{df_model:>6}{ss_model:>18.7f}{ms_model:>14.7f}{f_val:>10.2f}{_fmtp(f_pval):>10}")
+    print(f"{'Error':<16}{df_error:>6}{ss_error:>18.7f}{ms_error:>14.7f}")
+    print(f"{'Corrected Total':<16}{df_total:>6}{ss_total:>18.7f}")
+    print()
+    print(f"{'Root MSE':<20}{rmse:>14.5f}    {'R-Square':<12}{r2:.4f}")
+    print(f"{'Dependent Mean':<20}{dep_mean:>14.5f}    {'Adj R-Sq':<12}{adj_r2:.4f}")
+    if not math.isnan(cv):
+        print(f"{'Coeff Var':<20}{cv:>14.5f}")
+    print()
+    print("                     Parameter Estimates")
+    print()
+    print(f"{'Variable':<16}{'DF':>4}{'Parameter Estimate':>22}{'Standard Error':>18}{'t Value':>10}{'Pr > |t|':>12}")
+    params = model.params
+    bse = model.bse
+    tvalues = model.tvalues
+    pvalues = model.pvalues
+    param_names = list(params.index)
+    for pname in param_names:
+        label = "Intercept" if pname == "const" else pname
+        b = float(params[pname])
+        se = float(bse[pname])
+        t = float(tvalues[pname])
+        p = float(pvalues[pname])
+        print(f"{label:<16}{1:>4}{b:>22.5f}{se:>18.5f}{t:>10.2f}{_fmtp(p):>12}")
+    print()
+
+
 def proc_reg_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None = None,
                   vif: bool = False, selection: str | None = None,
                   slstay: float = 0.05, slentry: float = 0.05):
@@ -7041,7 +7110,7 @@ def proc_reg_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None = No
         X = sm.add_constant(sub[xs])
         model = sm.OLS(sub[y], X).fit()
 
-    print(model.summary())
+    _proc_reg_print_sas(model, y, final_xs, sub)
     if vif:
         from statsmodels.stats.outliers_influence import variance_inflation_factor
 

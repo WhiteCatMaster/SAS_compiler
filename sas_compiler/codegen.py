@@ -239,6 +239,7 @@ _STAT_EXPR = {
     "kurt": "_s.kurt() if len(_s) > 3 else float('nan')",
     "nmiss": "float(len(_grp[_v]) - len(_s))",
     "nobs":  "float(len(_grp[_v]))",
+    "sumwgt": "float(len(_s))",  # unweighted: sum of implied weights = n
     "stderr": "(_s.std() / len(_s) ** 0.5) if len(_s) > 1 else float('nan')",
     "cv":    "((_s.std() / _s.mean()) * 100.0) if len(_s) > 1 and _s.mean() != 0 else float('nan')",
     "uss":   "float((_s ** 2).sum()) if len(_s) else float('nan')",
@@ -3598,6 +3599,8 @@ class CodeGen:
         vl = repr(var_list) if var_list is not None else "_var_list"
         class_list = [n for n, _ in class_clause] if class_clause else []
         combos = self._means_combos(proc, class_list) if class_list else [[]]
+        weight_clause = self._clause(proc, "weight")
+        weight_var = weight_clause[0][0] if weight_clause else None
 
         self.w(f"_means_alpha = {alpha!r}")
         self.w("_rows = []")
@@ -3613,9 +3616,33 @@ class CodeGen:
                 self.w("_row = {}")
             self.w(f"for _v in {vl}:")
             self.indent += 1
-            self.w("_s = _grp[_v].dropna()")
-            for stat in stat_names:
-                self.w(f"_row[_v + '_{stat}'] = {_STAT_EXPR[stat]}")
+            if weight_var:
+                self.w(f"_mask = _grp[_v].notna() & _grp.get({weight_var!r}, pd.Series(1.0, index=_grp.index)).notna()")
+                self.w(f"_s = _grp[_v][_mask]")
+                self.w(f"_sw = _grp.get({weight_var!r}, pd.Series(1.0, index=_grp.index))[_mask]")
+                self.w(f"_sw_sum = float(_sw.sum())")
+                self.w(f"_wmean = float((_s * _sw).sum() / _sw_sum) if _sw_sum else float('nan')")
+                # for weighted stats, substitute _s expressions with weighted versions
+                _weighted_stat_expr = {
+                    "n":       "float(len(_s))",
+                    "mean":    "_wmean",
+                    "sum":     "float((_s * _sw).sum())",
+                    "sumwgt":  "_sw_sum",
+                    "nmiss":   "float(len(_grp[_v]) - len(_s))",
+                    "nobs":    "float(len(_grp[_v]))",
+                    "min":     "_s.min() if len(_s) else float('nan')",
+                    "max":     "_s.max() if len(_s) else float('nan')",
+                    "std":     "float((_sw * (_s - _wmean)**2).sum() / (_sw_sum * (len(_s)-1) / len(_s)) if len(_s) > 1 else float('nan'))**0.5 if len(_s) > 1 else float('nan')",
+                    "var":     "float((_sw * (_s - _wmean)**2).sum() / (_sw_sum * (len(_s)-1) / len(_s))) if len(_s) > 1 else float('nan')",
+                    "median":  "_s.median() if len(_s) else float('nan')",
+                }
+                for stat in stat_names:
+                    expr = _weighted_stat_expr.get(stat, _STAT_EXPR.get(stat, "float('nan')"))
+                    self.w(f"_row[_v + '_{stat}'] = {expr}")
+            else:
+                self.w("_s = _grp[_v].dropna()")
+                for stat in stat_names:
+                    self.w(f"_row[_v + '_{stat}'] = {_STAT_EXPR[stat]}")
             self.indent -= 1
             self.w("_rows.append(_row)")
             self.indent -= 1

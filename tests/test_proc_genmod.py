@@ -23,8 +23,14 @@ def run_sas(source: str) -> dict:
 
 
 def _extract_coef(output: str, name: str) -> float:
-    """Pull a coefficient value out of a printed statsmodels GLM/OLS
-    summary table row, e.g. 'x              0.3761      0.139 ...'."""
+    """Pull a coefficient value out of either a statsmodels GLM summary row
+    ('x   0.3761  0.139 ...') or a SAS-style REG parameter-estimates row
+    ('x   1   1.97000  0.03785  52.04  <.0001')."""
+    # SAS-style: variable DF estimate ... (DF is always an integer 1)
+    m = re.search(rf"^{re.escape(name)}\s+1\s+([-\d.]+)", output, re.M)
+    if m:
+        return float(m.group(1))
+    # statsmodels GLM style: variable estimate ...
     m = re.search(rf"^{re.escape(name)}\s+([-\d.]+)", output, re.M)
     assert m, f"could not find coefficient {name!r} in output:\n{output}"
     return float(m.group(1))
@@ -81,7 +87,8 @@ def test_genmod_normal_identity_matches_proc_reg_ols(capsys):
     _r.proc_reg_fit(df, "y", ["x"])
     reg_out = capsys.readouterr().out
     reg_x_coef = _extract_coef(reg_out, "x")
-    reg_const = _extract_coef(reg_out, "const")
+    # SAS-style output labels the intercept "Intercept"; statsmodels uses "const"
+    reg_const = _extract_coef(reg_out, "Intercept") if "Intercept" in reg_out else _extract_coef(reg_out, "const")
 
     # link=None -> GLM uses Gaussian's own default (identity) link, exactly
     # as omitting LINK= does in real SAS and in statsmodels.
