@@ -2994,6 +2994,7 @@ def _not_char(s: str, test, start: int = 1) -> float:
     return 0.0
 
 def notalpha_(s, start=1): return _not_char(s, str.isalpha, int(start))
+def notalnum_(s, start=1): return _not_char(s, str.isalnum, int(start))
 def notdigit_(s, start=1): return _not_char(s, str.isdigit, int(start))
 def notspace_(s, start=1): return _not_char(s, str.isspace, int(start))
 def notpunct_(s, start=1):
@@ -3516,6 +3517,24 @@ def day_(sasnum):
 def weekday_(sasnum):
     d = _to_date(sasnum)
     return float(d.isoweekday() % 7 + 1) if d else MISSING
+
+
+def week_(sasnum, week_type=None):
+    """SAS WEEK(date[, week-type]) → week number within the year (1-53).
+    Default week type 'V' uses ISO-like weeks starting Sunday; 'ISO' returns
+    the ISO 8601 week number.  We approximate with the Python isocalendar
+    week for 'ISO' and a Sunday-based week otherwise."""
+    d = _to_date(sasnum)
+    if not d:
+        return MISSING
+    wt = sas_text(week_type).upper().strip() if week_type is not None and not is_missing(week_type) else "V"
+    if wt == "ISO":
+        return float(d.isocalendar()[1])
+    # SAS default: week starts Sunday, week 1 begins on Jan 1
+    # Count Sundays from Jan 1 to d
+    jan1 = date(d.year, 1, 1)
+    offset = (d.toordinal() - jan1.toordinal()) + jan1.isoweekday() % 7
+    return float(offset // 7 + 1)
 
 
 def _sas_sunday(d: date) -> date:

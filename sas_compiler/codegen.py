@@ -73,7 +73,7 @@ _FUNC_MAP = {
     "ranexp": "ranexp", "ranbin": "ranbin", "ranpoi": "ranpoi",
     "constant": "constant_",
     # date extras
-    "qtr": "qtr_", "juldate": "juldate_",
+    "qtr": "qtr_", "juldate": "juldate_", "week": "week_",
     "juldate7": "juldate7_", "datejul": "datejul_",
     # math extras
     "fuzz": "fuzz_", "gcd": "gcd_", "lcm": "lcm_",
@@ -91,6 +91,7 @@ _FUNC_MAP = {
     "anynumb": "anynumb_",
     "notalpha": "notalpha_", "notdigit": "notdigit_", "notspace": "notspace_",
     "notpunct": "notpunct_", "notupper": "notupper_", "notlower": "notlower_",
+    "notletter": "notalpha_", "notalnum": "notalnum_",
     "rank": "rank_", "byte": "byte_", "char": "char_",
     "repeat": "repeat_", "soundex": "soundex_", "spedis": "spedis_",
     "complev": "complev_", "nvalid": "nvalid_",
@@ -174,7 +175,7 @@ _FUNC_ARITY = {
     # utility stubs
     "getoption": (1, 2), "varfmt": (2, 2), "varname": (2, 2),
     # date extras
-    "qtr": (1, 1), "juldate": (1, 1), "juldate7": (1, 1), "datejul": (1, 1),
+    "qtr": (1, 1), "juldate": (1, 1), "juldate7": (1, 1), "datejul": (1, 1), "week": (1, 2),
     # math extras
     "fuzz": (1, 1), "gcd": (2, None), "lcm": (2, None),
     "gamma": (1, 1), "lgamma": (1, 1), "beta": (2, 2), "lgbeta": (2, 2),
@@ -189,6 +190,7 @@ _FUNC_ARITY = {
     "anyalpha": (1, 2), "anydigit": (1, 2), "anyspace": (1, 2), "anypunct": (1, 2),
     "anyupper": (1, 2), "anylower": (1, 2), "anynumb": (1, 2),
     "notalpha": (1, 2), "notdigit": (1, 2), "notspace": (1, 2), "notpunct": (1, 2),
+    "notletter": (1, 2), "notalnum": (1, 2),
     "notupper": (1, 2), "notlower": (1, 2),
     "rank": (1, 1), "byte": (1, 1), "char": (2, 2),
     "repeat": (2, 2), "soundex": (1, 1), "spedis": (2, 2),
