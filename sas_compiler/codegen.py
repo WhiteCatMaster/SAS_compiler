@@ -3033,6 +3033,9 @@ class CodeGen:
             clean_stmt = re.sub(r"(?i)\bstrip\s*\(", "trim(", clean_stmt)
             clean_stmt = re.sub(r"(?i)\bcompbl\s*\(", "regexp_replace(", clean_stmt)
             clean_stmt = re.sub(r"(?i)\bindex\s*\(", "instr(", clean_stmt)
+            # SAS-specific CALCULATED keyword (references a column alias
+            # in WHERE/HAVING) is not supported by DuckDB; strip it
+            clean_stmt = re.sub(r"(?i)\bcalculated\b\s*", "", clean_stmt)
             clean_stmt = re.sub(r"(?i)\blength\s*\(", "length(", clean_stmt)
             clean_stmt = re.sub(r"(?i)\bsubstr\s*\(", "substr(", clean_stmt)
             clean_stmt = re.sub(r"(?i)\bint\s*\(", "floor(", clean_stmt)
