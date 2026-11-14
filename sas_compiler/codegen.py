@@ -3649,7 +3649,11 @@ class CodeGen:
     def _gen_proc_means(self, proc: A.ProcStep):
         alpha = self._validate_means_alpha(proc)
         dsname = self._resolve_ds(proc)
-        class_clause = self._clause(proc, "class") or self._clause(proc, "by")
+        raw_class_clause = self._clause(proc, "class")
+        by_only_clause = self._clause(proc, "by") if not raw_class_clause else None
+        class_clause = raw_class_clause or by_only_clause
+        # BY-only mode: simpler grouping without _TYPE_/_FREQ_ all-subsets
+        by_only_mode = bool(by_only_clause and not raw_class_clause)
         var_clause = self._clause(proc, "var")
         output_clause = self._clause(proc, "output")
         stat_names = self._requested_stats(proc)
@@ -3669,15 +3673,19 @@ class CodeGen:
         class_list = [n for n, _ in class_clause] if class_clause else []
         combos = self._means_combos(proc, class_list) if class_list else [[]]
         # For CLASS-based output, default generates ALL subsets of class vars
-        # (_type_ from 0 to 2^n - 1) unless TYPES/WAYS explicitly controls the combos
+        # (_type_ from 0 to 2^n - 1) unless TYPES/WAYS explicitly controls the combos.
+        # BY-only mode: no all-subsets, just the one full grouping.
         has_types_or_ways = any(k in ("types", "ways") for k, _ in proc.clauses)
-        if class_list and not has_types_or_ways:
+        if class_list and not has_types_or_ways and not by_only_mode:
             # Generate all 2^n subsets in bitmask order (0=overall, ..., full)
             n_cls = len(class_list)
             combos = []
             for bits in range(2 ** n_cls):
                 combo = [class_list[i] for i in range(n_cls) if bits & (1 << (n_cls - 1 - i))]
                 combos.append(combo)
+        elif by_only_mode:
+            # BY only: one combo = all BY vars grouped together
+            combos = [class_list] if class_list else [[]]
         weight_clause = self._clause(proc, "weight")
         weight_var = weight_clause[0][0] if weight_clause else None
 
@@ -3703,8 +3711,9 @@ class CodeGen:
                 self.w("for _grp in [_df]:")
                 self.indent += 1
                 self.w("_row = {}")
-            self.w(f"_row['_type_'] = {type_val}")
-            self.w("_row['_freq_'] = len(_grp)")
+            if not by_only_mode:
+                self.w(f"_row['_type_'] = {type_val}")
+                self.w("_row['_freq_'] = len(_grp)")
             self.w(f"for _v in {vl}:")
             self.indent += 1
             if weight_var:
