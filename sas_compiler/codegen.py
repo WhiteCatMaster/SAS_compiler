@@ -4043,6 +4043,8 @@ class CodeGen:
         renames: dict[str, str] = {}
         keep_cols: set[str] = set()
         stat_entries = output_clause.get("stats", [])
+        unsupported = [t.lower() for t in output_clause.get("unsupported_tokens", [])]
+        autoname = "autoname" in unsupported
         for entry in stat_entries:
             statkw, var, newname_or_names = entry
             if var is not None:
@@ -4052,11 +4054,23 @@ class CodeGen:
                     renames[orig] = newname
                 keep_cols.add(newname if newname else orig)
             elif var_list and isinstance(newname_or_names, list):
-                for v, newname in zip(var_list, newname_or_names):
-                    orig = f"{v}_{statkw}"
-                    if newname and newname != orig:
-                        renames[orig] = newname
-                    keep_cols.add(newname if newname else orig)
+                if newname_or_names:
+                    for v, newname in zip(var_list, newname_or_names):
+                        orig = f"{v}_{statkw}"
+                        if newname and newname != orig:
+                            renames[orig] = newname
+                        keep_cols.add(newname if newname else orig)
+                elif autoname:
+                    # AUTONAME with no explicit names: keep {var}_{stat} as-is
+                    for v in var_list:
+                        keep_cols.add(f"{v}_{statkw}")
+                else:
+                    # No explicit names and no AUTONAME: SAS renames to var itself
+                    # (mean of x → x, mean of y → y); only keep those columns
+                    for v in var_list:
+                        orig = f"{v}_{statkw}"
+                        renames[orig] = v
+                        keep_cols.add(v)
         if renames:
             mapping_lit = repr(renames)
             line = ("_rows = [{" + mapping_lit + ".get(k, k): v for k, v in r.items()} for r in _rows]")
