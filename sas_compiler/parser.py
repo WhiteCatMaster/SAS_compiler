@@ -1318,7 +1318,7 @@ class Parser:
                     if self.peek().type == TokType.OP and self.peek().value == "$":
                         self.advance()
                         is_char = True
-                    n = self.advance().value if self.peek().type == TokType.NUM else "8"
+                    n = self.advance().value if self.peek().type == TokType.NUMBER else "8"
                     attrs["length"] = ("$" if is_char else "") + n
             for vn in var_names:
                 entries.append((vn, dict(attrs)))
