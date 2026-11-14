@@ -610,7 +610,10 @@ def _lookup_user_format(fmt_name: str, value):
         # Ranges are stored as (lo, hi, label) or
         # (lo, hi, label, lo_excl, hi_excl) when the PROC FORMAT source
         # used `-<` / `>-` exclusive markers.
-        if len(item) == 5:
+        pic_opts = None
+        if len(item) >= 6:
+            lo, hi, label, lo_excl, hi_excl, pic_opts = item[0], item[1], item[2], item[3], item[4], item[5]
+        elif len(item) == 5:
             lo, hi, label, lo_excl, hi_excl = item
         else:
             lo, hi, label = item
@@ -619,7 +622,7 @@ def _lookup_user_format(fmt_name: str, value):
         hi_ok = (v < hi) if hi_excl else (v <= hi)
         if lo_ok and hi_ok:
             if is_picture:
-                return _apply_picture_template(v, label)
+                return _apply_picture_template(v, label, pic_opts)
             return label
     other = entry.get("other")
     if other and is_picture:
@@ -627,7 +630,7 @@ def _lookup_user_format(fmt_name: str, value):
     return other
 
 
-def _apply_picture_template(value: float, template: str) -> str:
+def _apply_picture_template(value: float, template: str, pic_opts: dict | None = None) -> str:
     """Apply a SAS PICTURE format template to a numeric value.
 
     SAS picture template rules:
@@ -638,6 +641,14 @@ def _apply_picture_template(value: float, template: str) -> str:
     """
     if not template:
         return str(value)
+    opts = pic_opts or {}
+    mult_str = opts.get("mult", "1")
+    try:
+        value = value * float(mult_str)
+    except (TypeError, ValueError):
+        pass
+    prefix = opts.get("prefix", "")
+    suffix = opts.get("suffix", "")
     # Count digit positions (9 or 0) in template
     neg = value < 0
     abs_val = abs(value)
@@ -674,7 +685,7 @@ def _apply_picture_template(value: float, template: str) -> str:
             if ch == ' ':
                 s = s[:i] + '-' + s[i+1:]
                 break
-    return s
+    return prefix + s + suffix
 
 
 def fmtinfo(fmt_name: str, item: str) -> str:

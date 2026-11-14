@@ -3048,14 +3048,18 @@ class CodeGen:
             if kind == "picture":
                 parts = []
                 for item in entries:
-                    if len(item) == 5:
-                        lo, hi, lbl, lo_excl, hi_excl = item
+                    pic_opts = item[5] if len(item) > 5 else None
+                    lo, hi, lbl = item[0], item[1], item[2]
+                    lo_excl = item[3] if len(item) > 3 else False
+                    hi_excl = item[4] if len(item) > 4 else False
+                    if pic_opts:
+                        parts.append(
+                            f"({self._num_lit(lo)}, {self._num_lit(hi)}, {lbl!r}, {bool(lo_excl)!r}, {bool(hi_excl)!r}, {pic_opts!r})"
+                        )
+                    else:
                         parts.append(
                             f"({self._num_lit(lo)}, {self._num_lit(hi)}, {lbl!r}, {bool(lo_excl)!r}, {bool(hi_excl)!r})"
                         )
-                    else:
-                        lo, hi, lbl = item[:3]
-                        parts.append(f"({self._num_lit(lo)}, {self._num_lit(hi)}, {lbl!r})")
                 ranges = ", ".join(parts)
                 self.w(f"_r.USER_FORMATS[{key!r}] = {{'ranges': [{ranges}], 'other': {other_label!r}, 'picture': True}}")
                 continue

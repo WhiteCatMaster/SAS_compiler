@@ -4738,8 +4738,27 @@ class Parser:
                     if label == "" and self.peek().type not in (TokType.SEMI, TokType.EOF):
                         # No label found: consume one token to avoid spinning.
                         self.advance()
+                    # PICTURE: parse optional (prefix=... mult=... suffix=...) opts
+                    pic_opts: dict = {}
+                    if is_picture and self.peek().type == TokType.LPAREN:
+                        self.advance()  # consume '('
+                        while self.peek().type not in (TokType.RPAREN, TokType.SEMI, TokType.EOF):
+                            if self.peek().type == TokType.IDENT and self.peek(1).type == TokType.OP and self.peek(1).value == "=":
+                                opt_key = self.advance().value.lower()
+                                self.advance()  # '='
+                                if self.peek().type in (TokType.STRING, TokType.NUMBER):
+                                    pic_opts[opt_key] = self.advance().value
+                                else:
+                                    self.advance()
+                            else:
+                                self.advance()
+                        if self.peek().type == TokType.RPAREN:
+                            self.advance()
                     for lo, hi, lo_excl, hi_excl in bounds:
-                        entries.append((lo, hi, label, lo_excl, hi_excl))
+                        if is_picture and pic_opts:
+                            entries.append((lo, hi, label, lo_excl, hi_excl, pic_opts))
+                        else:
+                            entries.append((lo, hi, label, lo_excl, hi_excl))
             self.skip_to_semi()
             kind = "invalue" if is_invalue else ("picture" if is_picture else "value")
             clauses.append((kind, is_char, fmtname, entries, other_label))
