@@ -822,6 +822,12 @@ class CodeGen:
                     if name == "hbound":
                         return repr(float(lo + size - 1))
                     return repr(float(size))
+                # Dynamic arrays (_NUMERIC_, _CHARACTER_, _ALL_) have runtime length
+                _auto_kws = ("_numeric_", "_character_", "_char_", "_all_")
+                if any(e in _auto_kws for e in arrstmt.elements):
+                    if name == "lbound":
+                        return "1.0"
+                    return f"float(len(_ARR_{arrname}))"
                 if name == "lbound":
                     return repr(float(arrstmt.lo_bound))
                 if name == "hbound":
@@ -1269,12 +1275,13 @@ class CodeGen:
             v = self.newtmp("ov")
             idxkey = f"__ovidx_{v}__"
             self.hidden_vars.add(idxkey)
+            _auto_kws2 = ("_numeric_", "_character_", "_char_", "_all_")
+            _is_dyn = any(e in _auto_kws2 for e in arrstmt.elements)
+            dim_expr = f"len(_ARR_{arrname})" if _is_dyn else str(arrstmt.dim)
             self.w(f"{v} = 0")
-            self.w(f"while {v} < {arrstmt.dim}:")
+            self.w(f"while {v} < {dim_expr}:")
             self.indent += 1
             self.w(f"{v} = {v} + 1")
-            # translate the 1..dim loop counter into the array's actual SAS
-            # subscript value, since ArrayRef codegen subtracts lo_bound
             self.w(f"pdv[{idxkey!r}] = float({v} + {arrstmt.lo_bound - 1})")
             # All known arrays of the same dimension are rewritten with the
             # implicit index too (parallel array idiom: do over x; y = x*2; end).
@@ -1781,9 +1788,10 @@ class CodeGen:
         for n, (is_char, _) in lengths.items():
             if is_char:
                 char_vars.add(n)
+        _auto_arr_kws = frozenset(("_numeric_", "_character_", "_char_", "_all_"))
         for arrstmt in arrays.values():
             if arrstmt.is_char:
-                char_vars.update(arrstmt.elements)
+                char_vars.update(e for e in arrstmt.elements if e not in _auto_arr_kws)
         for (n, val) in retains:
             if isinstance(val, str):
                 char_vars.add(n)
@@ -1801,7 +1809,7 @@ class CodeGen:
                 declared_numeric.add(n)
         for arrstmt in arrays.values():
             if not arrstmt.is_char:
-                declared_numeric.update(arrstmt.elements)
+                declared_numeric.update(e for e in arrstmt.elements if e not in _auto_arr_kws)
 
         has_explicit_output = any(isinstance(s, A.Output) for s in walk_stmts(ds.statements))
         # Keep the compiler's existing per-dataset FORMAT/LABEL metadata
@@ -1916,8 +1924,32 @@ class CodeGen:
                 lit = repr(val) if isinstance(val, str) else repr(float(val))
                 self.w(f"pdv[{n!r}] = {lit}")
         for name, arrstmt in arrays.items():
-            elts = ", ".join(repr(x) for x in arrstmt.elements)
-            self.w(f"_ARR_{name} = [{elts}]")
+            # Expand _NUMERIC_, _CHARACTER_, _ALL_ special element lists
+            raw_elts = arrstmt.elements
+            if any(e in ("_numeric_", "_character_", "_all_", "_char_") for e in raw_elts):
+                # Build runtime expansion after PDV is seeded
+                exprs = []
+                for e in raw_elts:
+                    if e == "_numeric_":
+                        exprs.append(
+                            "[k for k in pdv if not isinstance(pdv[k], str) "
+                            "and k not in ('_n_','_error_','_iorc_','_infile_')]"
+                        )
+                    elif e in ("_character_", "_char_"):
+                        exprs.append(
+                            "[k for k in pdv if isinstance(pdv[k], str)]"
+                        )
+                    elif e == "_all_":
+                        exprs.append(
+                            "[k for k in pdv if k not in ('_n_','_error_','_iorc_','_infile_')]"
+                        )
+                    else:
+                        exprs.append(f"[{e!r}]")
+                combined = " + ".join(exprs)
+                self.w(f"_ARR_{name} = {combined}")
+            else:
+                elts = ", ".join(repr(x) for x in raw_elts)
+                self.w(f"_ARR_{name} = [{elts}]")
 
         out_init = ", ".join(f"{name!r}: []" for name, _, _ in ds.outputs)
         self.w(f"_out_rows = {{{out_init}}}")
@@ -2015,7 +2047,7 @@ class CodeGen:
             if not arrstmt.is_temporary:
                 continue
             if arrstmt.is_char:
-                temp_char_elts.update(arrstmt.elements)
+                temp_char_elts.update(e for e in arrstmt.elements if e not in _auto_arr_kws)
             for elt, val in zip(arrstmt.elements, arrstmt.init_values):
                 # Store the *value*, not a repr() of it: the dict is emitted
                 # with !r, so a pre-quoted literal would be double-quoted and
