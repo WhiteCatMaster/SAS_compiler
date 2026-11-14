@@ -4603,17 +4603,28 @@ class Parser:
                     continue
                 if is_char:
                     if self.peek().type == TokType.STRING:
-                        # Collect all comma-separated values before '='
-                        vals = [self.advance().value]
-                        while (self.peek().type == TokType.COMMA
-                               and self.peek(1).type == TokType.STRING):
-                            self.advance()  # consume ','
-                            vals.append(self.advance().value)
-                        if self.peek().type == TokType.OP and self.peek().value == "=":
-                            self.advance()
-                        label = self.advance().value if self.peek().type == TokType.STRING else ""
-                        for val in vals:
-                            entries.append((val, label))
+                        lo_str = self.advance().value
+                        # Check for range: 'lo'-'hi'
+                        if (self.peek().type == TokType.OP and self.peek().value == "-"
+                                and self.peek(1).type == TokType.STRING):
+                            self.advance()  # consume '-'
+                            hi_str = self.advance().value
+                            if self.peek().type == TokType.OP and self.peek().value == "=":
+                                self.advance()
+                            label = self.advance().value if self.peek().type == TokType.STRING else ""
+                            entries.append(("__char_range__", lo_str, hi_str, label))
+                        else:
+                            # Collect all comma-separated values before '='
+                            vals = [lo_str]
+                            while (self.peek().type == TokType.COMMA
+                                   and self.peek(1).type == TokType.STRING):
+                                self.advance()  # consume ','
+                                vals.append(self.advance().value)
+                            if self.peek().type == TokType.OP and self.peek().value == "=":
+                                self.advance()
+                            label = self.advance().value if self.peek().type == TokType.STRING else ""
+                            for val in vals:
+                                entries.append((val, label))
                     else:
                         self.advance()
                 else:

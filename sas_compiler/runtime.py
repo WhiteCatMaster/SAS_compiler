@@ -593,9 +593,12 @@ def _lookup_user_format(fmt_name: str, value):
     if entry is None:
         return None
     if "values" in entry:
-        v = sas_text(value)
+        v = sas_text(value).rstrip()
         if v in entry["values"]:
             return entry["values"][v]
+        for lo, hi, lbl in entry.get("char_ranges", []):
+            if lo <= v <= hi:
+                return lbl
         return entry.get("other")
     try:
         v = float(value)

@@ -2905,8 +2905,16 @@ class CodeGen:
             (_, is_char, fmtname, entries, other_label) = clause
             key = ("$" if is_char else "") + fmtname
             if is_char:
-                pairs = ", ".join(f"{v!r}: {lbl!r}" for v, lbl in entries)
-                self.w(f"_r.USER_FORMATS[{key!r}] = {{'values': {{{pairs}}}, 'other': {other_label!r}}}")
+                exact_entries = [(v, lbl) for e in entries
+                                 if e[0] != "__char_range__"
+                                 for v, lbl in [(e[0], e[1])]]
+                range_entries = [e for e in entries if e[0] == "__char_range__"]
+                pairs = ", ".join(f"{v!r}: {lbl!r}" for v, lbl in exact_entries)
+                char_ranges = ", ".join(
+                    f"({lo!r}, {hi!r}, {lbl!r})"
+                    for _, lo, hi, lbl in range_entries
+                )
+                self.w(f"_r.USER_FORMATS[{key!r}] = {{'values': {{{pairs}}}, 'char_ranges': [{char_ranges}], 'other': {other_label!r}}}")
             else:
                 parts = []
                 for item in entries:
