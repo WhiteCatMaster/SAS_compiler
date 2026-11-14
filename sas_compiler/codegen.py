@@ -2995,6 +2995,12 @@ class CodeGen:
         for _, stmt in proc.clauses:
             # Strip work. prefix so DuckDB finds tables registered without it
             clean_stmt = re.sub(r"(?i)\bwork\.", "", stmt)
+            # Convert double-quoted string literals to single-quoted (SAS allows
+            # both; DuckDB treats double quotes as identifiers)
+            def _dq_to_sq(m):
+                inner = m.group(1).replace("'", "''")
+                return f"'{inner}'"
+            clean_stmt = re.sub(r'"([^"]*)"', _dq_to_sq, clean_stmt)
             # Translate SAS type names to DuckDB types in ALTER TABLE ADD
             clean_stmt = re.sub(r"(?i)\bnum\b", "DOUBLE", clean_stmt)
             clean_stmt = re.sub(r"(?i)\bchar\b(?!\s*\()", "VARCHAR", clean_stmt)
