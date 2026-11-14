@@ -1,4 +1,4 @@
-from .macro import MacroProcessor, MacroSession
+from .macro import MacroProcessor, MacroSession, _prescan_runtime_macro_vars
 from .parser import parse
 from .codegen import generate
 
@@ -18,7 +18,9 @@ def compile_source(source: str, nested: bool = False, macro_session=None) -> str
     exec() namespace.
     """
     if macro_session is None:
-        macro_session = MacroSession()
+        runtime_vars = _prescan_runtime_macro_vars(source)
+        processor = MacroProcessor(runtime_macro_vars=runtime_vars)
+        macro_session = MacroSession(processor=processor)
 
     expanded = macro_session.expand(source)
     prog = parse(expanded)

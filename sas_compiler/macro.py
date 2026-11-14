@@ -224,11 +224,28 @@ class Scanner:
         return ok
 
 
+def _prescan_runtime_macro_vars(source: str) -> frozenset:
+    """Scan SAS source for macro variables set at runtime (PROC SQL INTO:,
+    CALL SYMPUT/SYMPUTX).  Returns a frozenset of lowercase names so the
+    macro processor can emit late-binding sentinels for forward references."""
+    import re as _re
+    names: set = set()
+    # PROC SQL INTO: :var1, :var2 — also range form :v1 - :v5
+    for m in _re.finditer(r'(?i)\binto\s+((?::\w+\s*(?:,|-|$)\s*)*:\w+)', source):
+        for v in _re.findall(r':(\w+)', m.group(1)):
+            names.add(v.lower())
+    # CALL SYMPUT('name', ...) and CALL SYMPUTX('name', ...)
+    for m in _re.finditer(r"(?i)\bcall\s+symputx?\s*\(\s*['\"](\w+)['\"]", source):
+        names.add(m.group(1).lower())
+    return frozenset(names)
+
+
 class MacroProcessor:
-    def __init__(self, trace=False):
+    def __init__(self, trace=False, runtime_macro_vars: frozenset | None = None):
         self.macros: dict[str, MacroDef] = {}
         self.scopes: list[dict] = [{}]  # index 0 = global
         self.trace = trace
+        self._runtime_macro_vars: frozenset = runtime_macro_vars or frozenset()
         self._builtin_names = {
             "sysdate", "sysdate9", "systime", "sysday",
         }
@@ -553,7 +570,13 @@ class MacroProcessor:
             sc.pos = end + (1 if has_dot else 0)
             second = self._parse_program(Scanner(first_pass), stop_at_mend=False, fragment=True)
             return True, second
-        value = self.get_var(name)
+        name_l = name.lower()
+        if not self.has_var(name) and name_l in self._runtime_macro_vars:
+            # Variable set at runtime (PROC SQL INTO:, CALL SYMPUT) — emit a
+            # late-binding sentinel so codegen generates a runtime lookup.
+            value = f"_sas_lmv_{name_l}_"
+        else:
+            value = self.get_var(name)
         sc.pos = end + (1 if has_dot else 0)
         return True, value
 

@@ -717,6 +717,34 @@ class _RowDelete(Exception):
     pass
 
 
+_LMV_PATTERN = None
+
+
+def expand_lmv_sentinels(text: str, session) -> str:
+    """Replace _sas_lmv_<name>_ sentinels in a string with runtime macro values."""
+    global _LMV_PATTERN
+    if _LMV_PATTERN is None:
+        import re as _re
+        _LMV_PATTERN = _re.compile(r'_sas_lmv_(\w+)_')
+    return _LMV_PATTERN.sub(lambda m: session.get_var(m.group(1)), str(text))
+
+
+def macro_var_num(session, name: str):
+    """Runtime lookup of a macro variable as a SAS numeric value."""
+    val = session.get_var(name.lower())
+    if not val or val.strip() == "":
+        return MISSING
+    try:
+        return float(val.strip())
+    except (ValueError, TypeError):
+        return MISSING
+
+
+def macro_var_str(session, name: str) -> str:
+    """Runtime lookup of a macro variable as a SAS character value."""
+    return session.get_var(name.lower())
+
+
 def formats_to_cntlout(user_formats: dict) -> "pd.DataFrame":
     """Convert USER_FORMATS to a SAS CNTLOUT-style DataFrame."""
     import pandas as pd

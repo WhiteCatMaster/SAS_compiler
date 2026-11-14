@@ -595,10 +595,17 @@ class CodeGen:
         if isinstance(e, A.Num):
             return repr(float(e.value))
         if isinstance(e, A.Str):
+            if "_sas_lmv_" in e.value:
+                return f"_r.expand_lmv_sentinels({e.value!r}, _MACRO_SESSION)"
             return repr(e.value)
         if isinstance(e, A.Missing):
             return "_r.MISSING"
         if isinstance(e, A.Var):
+            # Late-binding macro variable reference: _sas_lmv_<name>_
+            # emitted by the macro processor for undefined-at-compile-time vars
+            if e.name.startswith("_sas_lmv_") and e.name.endswith("_"):
+                mname = e.name[9:-1]  # strip prefix/suffix
+                return f"_r.macro_var_num(_MACRO_SESSION, {mname!r})"
             return f"{varmap}.get({e.name!r}, _r.MISSING)"
         if isinstance(e, A.DotVar):
             return f"{varmap}.get({e.kind + '_' + e.var!r}, False)"
