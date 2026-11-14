@@ -4148,7 +4148,7 @@ class Parser:
                     self.advance()
                     self.skip_to_semi()
                 clauses.append(("compute", (target.strip(), body)))
-            elif name == "report" and ckw == "column":
+            elif name == "report" and ckw in ("column", "columns"):
                 self.advance()
                 names = []
                 while self.peek().type == TokType.IDENT:

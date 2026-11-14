@@ -873,6 +873,28 @@ class CodeGen:
                 if isinstance(arg, A.Var):
                     return f"_var_lbl_meta.get({arg.name!r}, {arg.name!r})"
             return repr("")
+        if name == "vvalue":
+            # VVALUE(var) → formatted string value of the variable
+            if e.args:
+                arg = e.args[0]
+                if isinstance(arg, A.Var):
+                    vn = arg.name
+                    fmt = self._step_var_formats.get(vn.lower(), "")
+                    if fmt:
+                        return (f"(_r.sas_str(pdv.get({vn!r}, _r.MISSING)) if isinstance(pdv.get({vn!r}, _r.MISSING), str) else "
+                                f"_r.sas_str(_r.put_(pdv.get({vn!r}, _r.MISSING), {fmt!r})))")
+                    return (f"(_r.sas_str(pdv.get({vn!r}, _r.MISSING)) if isinstance(pdv.get({vn!r}, _r.MISSING), str) else "
+                            f"_r._sas_num_fmt(pdv.get({vn!r}, _r.MISSING)))")
+                if isinstance(arg, A.ArrayRef):
+                    arr = self.current_arrays.get(arg.name.lower())
+                    if arr and arr.elements:
+                        elems = arr.elements
+                        idx_code = self.gen_expr(arg.index, varmap) if arg.index else "1"
+                        lo = arr.lo_bound
+                        vn_expr = f"[{', '.join(repr(e2) for e2 in elems)}][int({idx_code}) - {lo}]"
+                        return (f"(_r.sas_str(pdv.get({vn_expr}, _r.MISSING)) if isinstance(pdv.get({vn_expr}, _r.MISSING), str) else "
+                                f"_r._sas_num_fmt(pdv.get({vn_expr}, _r.MISSING)))")
+            return repr("")
         if name in ("vlength", "vsize"):
             # VLENGTH(var) → storage length in bytes: 8 for numeric, declared length for char
             if e.args:
