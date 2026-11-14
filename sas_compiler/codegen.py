@@ -1989,17 +1989,20 @@ class CodeGen:
                 self.w("_iter = _r.iter_merge_positional([_s for _, _s, _f in _m_sources])")
         elif set_stmt is not None:
             self.w("_s_dfs = []")
+            self.w("_s_inflags = []")
             for (name, opts, db_info) in set_stmt.datasets:
                 dfcode = self._gen_ds_opts_expr(name, opts, db_info)
                 self.w(f"_s_dfs.append({dfcode})")
+                inflag = opts.get("in_flag")
+                self.w(f"_s_inflags.append({repr(inflag)})")
                 if opts.get("end") and not set_end_var:
                     set_end_var = opts["end"].lower()
             self.w(f"_r.seed_char_defaults(pdv, {char_skip!r}, *_s_dfs)")
             if by_vars:
                 byvars_lit = ", ".join(repr(v) for v in by_vars)
-                self.w(f"_iter = _r.iter_concat_by(_s_dfs, [{byvars_lit}])")
+                self.w(f"_iter = _r.iter_concat_by_flags(_s_dfs, [{byvars_lit}], _s_inflags)")
             else:
-                self.w("_iter = _r.iter_concat(_s_dfs)")
+                self.w("_iter = _r.iter_concat_flags(_s_dfs, _s_inflags)")
             if set_end_var:
                 self.w(f"_set_total_rows = sum(len(_df) for _df in _s_dfs)")
         elif datalines_stmt is not None and input_stmt is not None:

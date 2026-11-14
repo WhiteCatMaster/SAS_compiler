@@ -1198,15 +1198,11 @@ def scan(s, n, delims=DEFAULT_DELIMITERS):
     """SAS SCAN: the n-th word of ``s``, counting from the left (or from the
     right when ``n`` is negative).
 
-    A word contains no delimiter, and zero-length words (leading, trailing, or
-    repeated delimiters) are ignored unless the M modifier is used -- this
-    focused implementation has no modifier argument.  ``delims`` defaults to
-    SAS's documented ASCII delimiter set (see ``DEFAULT_DELIMITERS``).
+    Consecutive delimiters are always collapsed (empty tokens skipped), matching
+    SAS behaviour for both the default delimiter set and explicit delimiters.
     """
     s = _char_arg(s)
     n = int(n)
-    # The delimiter list is a character argument; a numeric one is read as its
-    # text rather than reaching re.split() as a float.
     delims = sas_text(delims)
     words = [w for w in re.split("[" + re.escape(delims) + "]+", s) if w != ""]
     if n < 0:
@@ -3955,6 +3951,62 @@ def iter_concat(dfs):
                 yield row, {}
 
 
+def iter_concat_flags(dfs, inflags):
+    """Like iter_concat but sets IN= flag variables for each source dataset."""
+    all_cols: dict = {}
+    for df in dfs:
+        for col in df.columns:
+            if col not in all_cols:
+                is_char = df[col].dtype == object
+                all_cols[col] = "" if is_char else MISSING
+    for df, inflag in zip(dfs, inflags):
+        df_cols = set(df.columns)
+        missing_row = {c: v for c, v in all_cols.items() if c not in df_cols}
+        for row in _records(df):
+            full_row = dict(missing_row)
+            full_row.update(row)
+            meta = {}
+            if inflag:
+                full_row[inflag] = 1.0
+                # Set all other inflags to 0
+                for other in inflags:
+                    if other and other != inflag:
+                        full_row[other] = 0.0
+            yield full_row, meta
+
+
+def iter_concat_by_flags(dfs, by_vars, inflags):
+    """Like iter_concat_by but sets IN= flag variables for each source dataset."""
+    if not any(inflags):
+        yield from iter_concat_by(dfs, by_vars)
+        return
+    # Tag each row with its source index, then sort by by_vars
+    all_cols: dict = {}
+    for df in dfs:
+        for col in df.columns:
+            if col not in all_cols:
+                all_cols[col] = "" if df[col].dtype == object else MISSING
+    tagged = []
+    for src_idx, df in enumerate(dfs):
+        df_cols = set(df.columns)
+        miss = {c: v for c, v in all_cols.items() if c not in df_cols}
+        for row in _records(df):
+            full_row = dict(miss)
+            full_row.update(row)
+            tagged.append((src_idx, full_row))
+    # Sort by by_vars (stable sort preserves source order within equal keys)
+    def _sort_key(item):
+        _, r = item
+        return tuple(_num_rank(r.get(v, MISSING)) for v in by_vars)
+    tagged.sort(key=_sort_key)
+    # Set IN= flags and yield
+    for src_idx, full_row in tagged:
+        for fi, flag in enumerate(inflags):
+            if flag:
+                full_row[flag] = 1.0 if fi == src_idx else 0.0
+        yield full_row, {}
+
+
 def iter_merge_positional(dfs):
     all_rows = [_records(df) for df in dfs]
     n = max((len(r) for r in all_rows), default=0)
@@ -4340,7 +4392,7 @@ def iter_merge_by(named_dfs, by_vars):
                     # declarations (e.g. LENGTH 8) are not overwritten.
                     merged.update(col_miss)
                 if in_flag:
-                    merged[in_flag] = present
+                    merged[in_flag] = 1.0 if present else 0.0
             # MERGE is a Cartesian product within a BY group, so a group with
             # more than one row emits more than one observation. first./last.
             # describe the *observations*, so they must be evaluated across
@@ -4397,7 +4449,7 @@ def iter_update_by(named_dfs, by_vars):
                             if not is_missing(val):
                                 merged[col] = val
             if in_flag:
-                merged[in_flag] = present
+                merged[in_flag] = 1.0 if present else 0.0
         prev_key = sorted_keys[i - 1] if i > 0 else None
         next_key = sorted_keys[i + 1] if i < n - 1 else None
         yield merged, _by_first_last_flags(prev_key, key, next_key, by_vars)
