@@ -3036,6 +3036,35 @@ class CodeGen:
             # SAS-specific CALCULATED keyword (references a column alias
             # in WHERE/HAVING) is not supported by DuckDB; strip it
             clean_stmt = re.sub(r"(?i)\bcalculated\b\s*", "", clean_stmt)
+            # SAS MONOTONIC() → DuckDB row_number() window function
+            clean_stmt = re.sub(
+                r"(?i)\bmonotonic\s*\(\s*\)",
+                "row_number() OVER ()",
+                clean_stmt,
+            )
+            # Quote unquoted table names that are DuckDB reserved keywords
+            # (e.g. dataset named 'left' in FROM left → FROM "left")
+            _duckdb_reserved = {
+                "left", "right", "full", "cross", "inner", "outer",
+                "natural", "join", "on", "where", "order", "group",
+                "having", "select", "from", "table", "view", "index",
+                "union", "intersect", "except", "values", "null",
+                "true", "false", "case", "when", "then", "else", "end",
+                "interval", "not", "and", "or", "is", "in", "between",
+                "like", "exists", "distinct", "all", "as", "by",
+                "limit", "offset", "over", "partition", "row",
+                "rows", "range", "current", "primary", "key",
+            }
+            def _quote_reserved_table(m):
+                kw, tbl, rest = m.group(1), m.group(2), m.group(3) or ""
+                if tbl.lower() in _duckdb_reserved and not tbl.startswith('"'):
+                    return f'{kw}"{tbl}"{rest}'
+                return m.group(0)
+            clean_stmt = re.sub(
+                r"(?i)\b(from|join)\s+([A-Za-z_]\w*)(\s+(?:as\s+\w+|where\b|on\b|\w+))?",
+                _quote_reserved_table,
+                clean_stmt,
+            )
             clean_stmt = re.sub(r"(?i)\blength\s*\(", "length(", clean_stmt)
             clean_stmt = re.sub(r"(?i)\bsubstr\s*\(", "substr(", clean_stmt)
             clean_stmt = re.sub(r"(?i)\bint\s*\(", "floor(", clean_stmt)
