@@ -399,6 +399,7 @@ class CodeGen:
         self.current_arrays: dict = {}
         self.hidden_vars: set = set()
         self._step_var_formats: dict = {}  # format-stmt assignments for current DATA step
+        self._step_var_labels: dict = {}   # label-stmt assignments for current DATA step
         self.db_libs: dict = {}  # libref -> conn string, in program order
         self.sgplot_counter = 0  # for default OUT= filenames (sgplot_1.png, ...)
         self.shewhart_counter = 0  # for default OUT= filenames (shewhart_1.png, ...)
@@ -1522,8 +1523,15 @@ class CodeGen:
             return
         if name == "label":
             # CALL LABEL(var, label_target) — write variable label to a char var
-            if len(s.args) == 2 and isinstance(s.args[1], A.Var):
-                self.w(f"pdv[{s.args[1].name!r}] = ''")
+            if len(s.args) == 2 and isinstance(s.args[0], A.Var) and isinstance(s.args[1], A.Var):
+                varname = s.args[0].name.lower()
+                # Look up label from step-local labels dict or _LBL catalog
+                lbl = self._step_var_labels.get(varname, "")
+                if lbl:
+                    self.w(f"pdv[{s.args[1].name!r}] = {lbl!r}")
+                else:
+                    # Fall back to runtime LBL catalog
+                    self.w(f"pdv[{s.args[1].name!r}] = _LBL.get(_dsname, {{}}).get({varname!r}, '')")
             return
         if name == "vname":
             # CALL VNAME(var, name_target) — write variable name to a char var
@@ -1755,8 +1763,9 @@ class CodeGen:
             else:
                 body.append(s)
 
-        # Expose per-variable formats to _gen_put (used when no inline format given)
+        # Expose per-variable formats and labels to _gen_put and CALL LABEL
         self._step_var_formats = formats
+        self._step_var_labels = labels
 
         char_vars = set()
         for n, (is_char, _) in lengths.items():
