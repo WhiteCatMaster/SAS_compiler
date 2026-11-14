@@ -574,6 +574,7 @@ def drain_execute_queue(
 # PROC FORMAT value lists, keyed by format name (character formats keyed
 # with their leading '$', matching how FORMAT statements reference them).
 USER_FORMATS: dict = {}
+USER_INFORMATS: dict = {}
 
 # PROC TRANTAB definitions.  This is deliberately a small runtime registry,
 # rather than a dataset in ``_DS``: a translation table is metadata that must
@@ -3157,13 +3158,63 @@ def coalescec(*args):
 
 def input_(s, informat=None):
     if informat and informat.strip().startswith("$"):
+        # Check user-defined character informat
+        ikey = informat.strip().rstrip(".")
+        entry = USER_INFORMATS.get(ikey.lower())
+        if entry is not None:
+            v = sas_text(s).rstrip()
+            if v in entry.get("values", {}):
+                result = entry["values"][v]
+            else:
+                result = None
+                for lo, hi, lbl in entry.get("char_ranges", []):
+                    if lo <= v <= hi:
+                        result = lbl
+                        break
+                if result is None:
+                    result = entry.get("other")
+            if result is None:
+                return MISSING
+            try:
+                return float(result)
+            except (TypeError, ValueError):
+                return sas_text(result)
         return sas_text(s).strip()
     t = sas_text(s).strip()
     if t == "":
         return MISSING
     if informat:
-        base = re.match(r"^([A-Za-z]+)", informat.strip())
-        base = base.group(1).lower() if base else ""
+        base_m = re.match(r"^([A-Za-z]+)", informat.strip())
+        base = base_m.group(1).lower() if base_m else ""
+        # Check user-defined numeric informat
+        ikey = informat.strip().rstrip(".")
+        entry = USER_INFORMATS.get(ikey.lower())
+        if entry is not None:
+            try:
+                v = float(t)
+            except ValueError:
+                v = None
+            result = None
+            if v is not None:
+                for item in entry.get("ranges", []):
+                    if len(item) == 5:
+                        lo, hi, lbl, lo_excl, hi_excl = item
+                    else:
+                        lo, hi, lbl = item
+                        lo_excl = hi_excl = False
+                    lo_ok = (v > lo) if lo_excl else (v >= lo)
+                    hi_ok = (v < hi) if hi_excl else (v <= hi)
+                    if lo_ok and hi_ok:
+                        result = lbl
+                        break
+            if result is None:
+                result = entry.get("other")
+            if result is None:
+                return MISSING
+            try:
+                return float(result)
+            except (TypeError, ValueError):
+                return sas_text(result)
         parsers = {
             "date": _parse_informat_date,
             "mmddyy": _parse_informat_mmddyy,

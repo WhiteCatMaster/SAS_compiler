@@ -2902,8 +2902,9 @@ class CodeGen:
             self.indent -= 2  # exit else block and for-loop body
             return
         for clause in proc.clauses:
-            (_, is_char, fmtname, entries, other_label) = clause
+            (kind, is_char, fmtname, entries, other_label) = clause
             key = ("$" if is_char else "") + fmtname
+            store = "USER_INFORMATS" if kind == "invalue" else "USER_FORMATS"
             if is_char:
                 exact_entries = [(v, lbl) for e in entries
                                  if e[0] != "__char_range__"
@@ -2914,7 +2915,7 @@ class CodeGen:
                     f"({lo!r}, {hi!r}, {lbl!r})"
                     for _, lo, hi, lbl in range_entries
                 )
-                self.w(f"_r.USER_FORMATS[{key!r}] = {{'values': {{{pairs}}}, 'char_ranges': [{char_ranges}], 'other': {other_label!r}}}")
+                self.w(f"_r.{store}[{key!r}] = {{'values': {{{pairs}}}, 'char_ranges': [{char_ranges}], 'other': {other_label!r}}}")
             else:
                 parts = []
                 for item in entries:
@@ -2927,7 +2928,7 @@ class CodeGen:
                         lo, hi, lbl = item
                         parts.append(f"({self._num_lit(lo)}, {self._num_lit(hi)}, {lbl!r})")
                 ranges = ", ".join(parts)
-                self.w(f"_r.USER_FORMATS[{key!r}] = {{'ranges': [{ranges}], 'other': {other_label!r}}}")
+                self.w(f"_r.{store}[{key!r}] = {{'ranges': [{ranges}], 'other': {other_label!r}}}")
 
     # DuckDB SQL keywords that conflict with SAS variable/dataset names
     _DUCKDB_RESERVED = frozenset({

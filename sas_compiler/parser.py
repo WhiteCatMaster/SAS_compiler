@@ -4583,7 +4583,8 @@ class Parser:
     def _parse_proc_format(self, options) -> A.ProcStep:
         clauses = []
         while not self.at_eof() and not self.is_kw("run") and not self.is_kw("quit") and not self.is_kw("data") and not self.is_kw("proc"):
-            if not self.is_kw("value"):
+            is_invalue = self.is_kw("invalue")
+            if not self.is_kw("value") and not is_invalue:
                 self.skip_to_semi()
                 continue
             self.advance()
@@ -4642,7 +4643,12 @@ class Parser:
                         hi_excl = hi_excl or hi_excl2
                     if self.peek().type == TokType.OP and self.peek().value == "=":
                         self.advance()
-                    label = self.advance().value if self.peek().type == TokType.STRING else ""
+                    if self.peek().type == TokType.STRING:
+                        label = self.advance().value
+                    elif self.peek().type == TokType.NUMBER:
+                        label = self.advance().value
+                    else:
+                        label = ""
                     if label == "" and self.peek().type not in (TokType.SEMI, TokType.EOF):
                         # No label found (e.g. a stray token where one was
                         # expected): consume one token so this loop always
@@ -4650,7 +4656,8 @@ class Parser:
                         self.advance()
                     entries.append((lo, hi, label, lo_excl, hi_excl))
             self.skip_to_semi()
-            clauses.append(("value", is_char, fmtname, entries, other_label))
+            kind = "invalue" if is_invalue else "value"
+            clauses.append((kind, is_char, fmtname, entries, other_label))
         if self.is_kw("run") or self.is_kw("quit"):
             self.advance()
             self.skip_to_semi()
