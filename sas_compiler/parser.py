@@ -1476,14 +1476,30 @@ class Parser:
             self.eat_kw("to")
             stop = self.parse_expr()
             by = None
+            until_cond = None
+            while_cond = None
             if self.eat_kw("by"):
                 by = self.parse_expr()
+            # Indexed DO may have UNTIL/WHILE after the range spec
+            if self.is_kw("until"):
+                self.advance()
+                self.expect(TokType.LPAREN)
+                until_cond = self.parse_expr()
+                if self.peek().type == TokType.RPAREN:
+                    self.advance()
+            elif self.is_kw("while"):
+                self.advance()
+                self.expect(TokType.LPAREN)
+                while_cond = self.parse_expr()
+                if self.peek().type == TokType.RPAREN:
+                    self.advance()
             self.skip_to_semi()
             body = self._parse_stmt_list(stop_kws={"end"}, nested=True)
             if self.is_kw("end"):
                 self.advance()
                 self.skip_to_semi()
-            return A.DoBlock(kind="iterative", var=var, start=start, stop=stop, by=by, cond=None, body=body)
+            return A.DoBlock(kind="iterative", var=var, start=start, stop=stop, by=by, cond=None,
+                             body=body, until_cond=until_cond, while_cond=while_cond)
 
         # fallback: treat as block
         body = self._parse_stmt_list(stop_kws={"end"}, nested=True)

@@ -115,6 +115,8 @@ class DoBlock(Stmt):
     body: list
     over_array: str | None = None
     values: list | None = None  # discrete value list: DO i = 1, 2, 5;
+    until_cond: "Expr | None" = None  # UNTIL cond on an indexed DO
+    while_cond: "Expr | None" = None  # WHILE cond on an indexed DO
 
 
 @dataclass

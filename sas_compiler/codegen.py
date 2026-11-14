@@ -1328,12 +1328,20 @@ class CodeGen:
             self.w(f"while ({by} > 0 and {v} <= {hi}) or ({by} < 0 and {v} >= {hi}):")
             self.indent += 1
             self.w(f"pdv[{s.var!r}] = {v}")
+            # WHILE condition: check after updating pdv, before body
+            if s.while_cond:
+                while_cond_code = self.gen_expr(s.while_cond)
+                self.w(f"if not _r.truthy({while_cond_code}): break")
             self.loop_stack.append({"kind": "iterative", "v": v, "by": by})
             try:
                 for st in s.body:
                     self.gen_stmt(st)
             finally:
                 self.loop_stack.pop()
+            # UNTIL condition: check after body (before increment)
+            if s.until_cond:
+                until_post = self.gen_expr(s.until_cond)
+                self.w(f"if _r.truthy({until_post}): break")
             self.w(f"{v} = {v} + {by}")
             self.indent -= 1
             # After the loop, SAS sets the index variable to the value that
