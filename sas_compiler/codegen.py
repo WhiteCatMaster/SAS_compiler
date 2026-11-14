@@ -4635,6 +4635,8 @@ class CodeGen:
         than being approximated."""
         dsname = self._resolve_ds(proc)
         var_clause = self._clause(proc, "var")
+        by_clause = self._clause(proc, "by")
+        by_vars = [n for n, _ in by_clause] if by_clause else []
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         if var_clause:
@@ -4649,9 +4651,19 @@ class CodeGen:
             self.w("print('The UNIVARIATE Procedure')")
             self.w("print()")
         self.w("_uni_rows = []")
-        self.w(f"for _v in {vl}:")
-        self.indent += 1
-        self.w("_s = _df[_v].dropna()")
+        # BY-group loop: when BY statement is present, iterate over groups
+        if by_vars:
+            self.w(f"for _by_key, _by_grp in _df.groupby({by_vars!r}, dropna=False):")
+            self.indent += 1
+            self.w("_by_key = _by_key if isinstance(_by_key, tuple) else (_by_key,)")
+            self.w(f"_by_dict = dict(zip({by_vars!r}, _by_key))")
+            self.w(f"for _v in {vl}:")
+            self.indent += 1
+            self.w("_s = _by_grp[_v].dropna()")
+        else:
+            self.w(f"for _v in {vl}:")
+            self.indent += 1
+            self.w("_s = _df[_v].dropna()")
         self.w("_urow = {'_varname_': _v, '_n_': len(_s), '_nmiss_': _df[_v].isna().sum(),")
         self.indent += 1
         self.w("'_mean_': _s.mean() if len(_s) else float('nan'),")
@@ -4668,6 +4680,8 @@ class CodeGen:
         self.w("'_skewness_': _s.skew() if len(_s) > 2 else float('nan'),")
         self.w("'_kurtosis_': _s.kurt() if len(_s) > 3 else float('nan')}")
         self.indent -= 1
+        if by_vars:
+            self.w("_urow.update(_by_dict)")
         self.w("_uni_rows.append(_urow)")
         if not noprint:
             self.w("_fmt = _r._sas_num_fmt")
@@ -4699,7 +4713,9 @@ class CodeGen:
             self.w("print('  highest: ' + ', '.join(_fmt(float(v)) for v in _sorted.tail(5).tolist()))")
             self.w("_r.proc_univariate_normality(_s)")
             self.w("print()")
-        self.indent -= 1
+        self.indent -= 1  # end of _v loop
+        if by_vars:
+            self.indent -= 1  # end of _by_key loop
         output_clause = self._clause(proc, "output")
         if output_clause and output_clause.get("out"):
             out = output_clause["out"]
@@ -4724,8 +4740,8 @@ class CodeGen:
                     rename_map_code_parts.append(f"{internal!r}: {aliases[0]!r}")
             if rename_map_code_parts:
                 rename_map_literal = "{" + ", ".join(rename_map_code_parts) + "}"
-                # Keep only the user-named columns, dropping internal _xxx_ ones
-                kept_cols = [aliases[0] for _, _, aliases in stat_entries if aliases]
+                # Keep only the user-named columns plus BY vars, dropping internal _xxx_ ones
+                kept_cols = by_vars + [aliases[0] for _, _, aliases in stat_entries if aliases]
                 self.w(f"_uni_df = pd.DataFrame(_uni_rows).rename(columns={rename_map_literal})")
                 self.w(f"_uni_df = _uni_df[[c for c in {kept_cols!r} if c in _uni_df.columns]]")
             else:
