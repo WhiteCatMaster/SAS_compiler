@@ -1194,8 +1194,11 @@ def test_proc_logistic_reports_high_c_statistic_for_separable_data(capsys):
     expected_c = roc_auc_score(df["pass"], df["predicted_prob"])
     assert expected_c > 0.95  # clearly separable outcome -> c near 1
 
-    c_line = [ln for ln in out.splitlines() if ln.strip().startswith("c ")][0]
-    printed_c = float(c_line.split()[-1])
+    # SAS-style output: "Pairs  N   c  <value>" on the last row of the association table
+    import re as _re
+    c_match = _re.search(r"\bc\s+([\d.]+)\s*$", out, _re.M)
+    assert c_match, f"c statistic not found in output:\n{out}"
+    printed_c = float(c_match.group(1))
     assert abs(printed_c - expected_c) < 1e-3
 
 
@@ -1222,8 +1225,10 @@ def test_proc_logistic_reports_c_statistic_near_half_for_weak_relationship(capsy
     """
     run_sas(src)
     out = capsys.readouterr().out
-    c_line = [ln for ln in out.splitlines() if ln.strip().startswith("c ")][0]
-    printed_c = float(c_line.split()[-1])
+    import re as _re
+    c_match = _re.search(r"\bc\s+([\d.]+)\s*$", out, _re.M)
+    assert c_match, f"c statistic not found in output:\n{out}"
+    printed_c = float(c_match.group(1))
     assert 0.35 < printed_c < 0.65  # near-random relationship -> c close to 0.5
 
 

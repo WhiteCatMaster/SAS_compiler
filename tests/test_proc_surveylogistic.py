@@ -24,8 +24,12 @@ def run_sas(source: str) -> dict:
 
 
 def _extract_coef(output: str, name: str) -> float:
-    """Pull a coefficient value out of a printed statsmodels GLM summary
-    table row, e.g. 'x              1.9326      0.033 ...'."""
+    """Pull a coefficient value out of either a statsmodels GLM summary row
+    or a SAS-style LOGISTIC parameter-estimates row (name  DF  estimate ...)."""
+    # SAS-style: variable DF estimate (DF is always 1)
+    m = re.search(rf"^{re.escape(name)}\s+1\s+([-\d.]+)", output, re.M)
+    if m:
+        return float(m.group(1))
     m = re.search(rf"^{re.escape(name)}\s+([-\d.]+)", output, re.M)
     assert m, f"could not find coefficient {name!r} in output:\n{output}"
     return float(m.group(1))

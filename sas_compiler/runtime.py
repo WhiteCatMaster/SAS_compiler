@@ -7955,6 +7955,166 @@ def _proc_logistic_stepwise_select(sub, y, xs, slentry, slstay):
     return current, model, X
 
 
+def _proc_logistic_print_sas(model, y: str, sub, X):
+    """Print PROC LOGISTIC output in SAS tabular format."""
+    import math as _math
+
+    n = int(model.nobs)
+    n1 = int(sub[y].sum())
+    n0 = n - n1
+    converged = bool(model.mle_retvals.get("converged", True)) if hasattr(model, "mle_retvals") and model.mle_retvals else True
+    df_model = int(model.df_model)
+
+    llr = float(model.llr) if hasattr(model, "llr") else float("nan")
+    llr_pval = float(model.llr_pvalue) if hasattr(model, "llr_pvalue") else float("nan")
+    ll_null = float(model.llnull) if hasattr(model, "llnull") else float("nan")
+    ll = float(model.llf) if hasattr(model, "llf") else float("nan")
+    aic = float(model.aic) if hasattr(model, "aic") else float("nan")
+    # SC (SBC/BIC)
+    sc = float(model.bic) if hasattr(model, "bic") else float("nan")
+    # McFadden pseudo R2
+    r2 = float(model.prsquared) if hasattr(model, "prsquared") else float("nan")
+    # Max-rescaled R2 (Nagelkerke)
+    if not _math.isnan(r2) and not _math.isnan(ll_null):
+        r2_max = r2 / (1 - _math.exp(2 * ll_null / n)) if n > 0 and ll_null != 0 else r2
+    else:
+        r2_max = float("nan")
+    # Score test (not always available)
+    score_chi = float("nan")
+    score_p = float("nan")
+
+    def _fmtp(p):
+        if _math.isnan(p):
+            return "."
+        if p < 0.0001:
+            return "<.0001"
+        return f"{p:.4f}"
+
+    def _fmtc(v, prec=4):
+        if _math.isnan(v) or _math.isinf(v):
+            return "."
+        return f"{v:.{prec}f}"
+
+    print()
+    print("                           The LOGISTIC Procedure")
+    print()
+    print(f"{'Number of Observations Read':>36}{n:>14}")
+    print(f"{'Number of Observations Used':>36}{n:>14}")
+    print()
+    print("                              Response Profile")
+    print()
+    print(f"{'Ordered':>26}")
+    print(f"{'Value':>26}    {y:<12}{'Total Frequency':>18}")
+    print(f"{'1':>26}    {'1':<12}{n1:>18}")
+    print(f"{'2':>26}    {'0':<12}{n0:>18}")
+    print()
+    print(f"Probability modeled is {y}=1.")
+    print()
+    if converged:
+        print("                        Model Convergence Status")
+        print()
+        print("Convergence criterion (GCONV=1E-8) satisfied.")
+    else:
+        print("WARNING: The convergence criterion was not satisfied.")
+    print()
+    print("                      Model Fit Statistics")
+    print()
+    print(f"{'':35}{'Intercept':>14}")
+    print(f"{'':35}{'Only':>14}{'Intercept':>18}")
+    print(f"{'Criterion':<35}{'':>14}{'and Covariates':>18}")
+    print(f"{'AIC':<35}{-2*ll_null + 2:>14.4f}{aic:>18.4f}")
+    print(f"{'SC':<35}{-2*ll_null + 2:>14.4f}{sc:>18.4f}")
+    print(f"{'-2 Log L':<35}{-2*ll_null:>14.4f}{-2*ll:>18.4f}")
+    print()
+    print(f"R-Square    {_fmtc(r2)}    Max-rescaled R-Square    {_fmtc(r2_max)}")
+    print()
+    print("                    Testing Global Null Hypothesis: BETA=0")
+    print()
+    print(f"{'Test':<20}{'Chi-Square':>14}{'DF':>6}{'Pr > ChiSq':>14}")
+    print(f"{'Likelihood Ratio':<20}{_fmtc(llr):>14}{df_model:>6}{_fmtp(llr_pval):>14}")
+    if not _math.isnan(score_chi):
+        print(f"{'Score':<20}{_fmtc(score_chi):>14}{df_model:>6}{_fmtp(score_p):>14}")
+    # Wald test: sum of (z^2) for non-intercept params
+    wald_chi = float((model.tvalues[1:] ** 2).sum()) if len(model.tvalues) > 1 else float("nan")
+    wald_p = float(1 - __import__("scipy.stats", fromlist=["chi2"]).chi2.cdf(wald_chi, df_model)) if not _math.isnan(wald_chi) else float("nan")
+    print(f"{'Wald':<20}{_fmtc(wald_chi):>14}{df_model:>6}{_fmtp(wald_p):>14}")
+    print()
+    print("                        Analysis of Maximum Likelihood Estimates")
+    print()
+    print(f"{'':22}{'Standard':>18}{'Wald':>14}")
+    print(f"{'Parameter':<22}{'DF':>4}{'Estimate':>14}{'Error':>14}{'Chi-Square':>14}{'Pr > ChiSq':>14}")
+    for pname in model.params.index:
+        label = "Intercept" if pname == "const" else pname
+        b = float(model.params[pname])
+        se = float(model.bse[pname])
+        z = float(model.tvalues[pname])
+        p = float(model.pvalues[pname])
+        wald = z ** 2
+        print(f"{label:<22}{1:>4}{b:>14.4f}{se:>14.4f}{wald:>14.4f}{_fmtp(p):>14}")
+    print()
+    print("                            Odds Ratio Estimates")
+    print()
+    print(f"{'':19}{'Point':>14}{'95% Wald':>14}")
+    print(f"{'Effect':<19}{'Estimate':>14}{'Confidence Limits':>18}")
+    for pname in model.params.index:
+        if pname == "const":
+            continue
+        b = float(model.params[pname])
+        se = float(model.bse[pname])
+        try:
+            or_est = _math.exp(b)
+        except OverflowError:
+            or_est = float("inf")
+        try:
+            or_lo = _math.exp(b - 1.96 * se)
+        except OverflowError:
+            or_lo = float("inf")
+        try:
+            or_hi = _math.exp(b + 1.96 * se)
+        except OverflowError:
+            or_hi = float("inf")
+        def _fmt_or(v):
+            if _math.isnan(v) or _math.isinf(v):
+                return ">999.999"
+            if v > 999.999:
+                return ">999.999"
+            if v < 0.001:
+                return "<0.001"
+            return f"{v:.4f}"
+        print(f"{pname:<19}{_fmt_or(or_est):>14}{_fmt_or(or_lo):>18}")
+    print()
+    print("           Association of Predicted Probabilities and Observed Responses")
+    print()
+    predicted_probs = model.predict(X)
+    if sub[y].nunique() < 2:
+        print("  (c statistic undefined: response has only one observed level)")
+    else:
+        from sklearn.metrics import roc_auc_score
+        c_stat = roc_auc_score(sub[y], predicted_probs)
+        somd = 2 * c_stat - 1
+        # concordant/discordant pairs
+        y_vals = sub[y].values
+        p_vals = predicted_probs.values
+        concordant = discordant = tied = 0
+        for i in range(len(y_vals)):
+            for j in range(len(y_vals)):
+                if y_vals[i] != y_vals[j]:
+                    if (y_vals[i] > y_vals[j]) == (p_vals[i] > p_vals[j]):
+                        concordant += 1
+                    elif p_vals[i] == p_vals[j]:
+                        tied += 1
+                    else:
+                        discordant += 1
+        pairs = concordant + discordant + tied
+        gamma = (concordant - discordant) / (concordant + discordant) if (concordant + discordant) else float("nan")
+        tau = somd * n1 * n0 / (n * (n - 1) / 2) if n > 1 else float("nan")
+        print(f"{'Percent Concordant':>24}  {100*concordant/pairs if pairs else 0:>7.1f}    {'Somers D':>12}  {somd:.3f}")
+        print(f"{'Percent Discordant':>24}  {100*discordant/pairs if pairs else 0:>7.1f}    {'Gamma':>12}  {_fmtc(gamma, 3)}")
+        print(f"{'Percent Tied':>24}  {100*tied/pairs if pairs else 0:>7.1f}    {'Tau-a':>12}  {_fmtc(tau, 3)}")
+        print(f"{'Pairs':>24}  {pairs:>7}    {'c':>12}  {c_stat:.3f}")
+    print()
+
+
 def proc_logistic_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None = None,
                        class_vars: list | None = None, selection: str | None = None,
                        slstay: float = 0.05, slentry: float = 0.05):
@@ -7977,24 +8137,8 @@ def proc_logistic_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None
         _, model, X = _proc_logistic_stepwise_select(sub, y, flat_xs, slentry, slstay)
     else:
         model = sm.Logit(sub[y], X).fit(disp=0)
-    print(model.summary())
-    print()
-    print("Odds Ratio Estimates")
-    for name, coef in model.params.items():
-        if name == "const":
-            continue
-        print(f"  {name}: {_math.exp(coef):.4f}")
-    print()
-    print("Association of Predicted Probabilities and Observed Responses")
+    _proc_logistic_print_sas(model, y, sub, X)
     predicted_probs = model.predict(X)
-    if sub[y].nunique() < 2:
-        print("  c statistic undefined (the response has only one observed level)")
-    else:
-        from sklearn.metrics import roc_auc_score
-
-        c_stat = roc_auc_score(sub[y], predicted_probs)
-        print(f"  c            {c_stat:.3f}")
-        print(f"  Somers' D    {2 * c_stat - 1:.3f}")
     if not out_stats:
         return None
     result = df.loc[sub.index].copy()
