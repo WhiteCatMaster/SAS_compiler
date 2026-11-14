@@ -2953,6 +2953,18 @@ class CodeGen:
             # Translate SAS type names to DuckDB types in ALTER TABLE ADD
             clean_stmt = re.sub(r"(?i)\bnum\b", "DOUBLE", clean_stmt)
             clean_stmt = re.sub(r"(?i)\bchar\b(?!\s*\()", "VARCHAR", clean_stmt)
+            # Translate SAS SQL functions to DuckDB equivalents
+            clean_stmt = re.sub(r"(?i)\bupcase\s*\(", "upper(", clean_stmt)
+            clean_stmt = re.sub(r"(?i)\blowcase\s*\(", "lower(", clean_stmt)
+            clean_stmt = re.sub(r"(?i)\bpropcase\s*\(", "initcap(", clean_stmt)
+            clean_stmt = re.sub(r"(?i)\btrim\s*\(", "rtrim(", clean_stmt)
+            clean_stmt = re.sub(r"(?i)\bstrip\s*\(", "trim(", clean_stmt)
+            clean_stmt = re.sub(r"(?i)\bcompbl\s*\(", "regexp_replace(", clean_stmt)
+            clean_stmt = re.sub(r"(?i)\bindex\s*\(", "instr(", clean_stmt)
+            clean_stmt = re.sub(r"(?i)\blength\s*\(", "length(", clean_stmt)
+            clean_stmt = re.sub(r"(?i)\bsubstr\s*\(", "substr(", clean_stmt)
+            clean_stmt = re.sub(r"(?i)\bint\s*\(", "floor(", clean_stmt)
+            clean_stmt = re.sub(r"(?i)\binput\s*\((.+?),\s*\w+\.\s*\)", r"try_cast(\1 AS DOUBLE)", clean_stmt)
             # Detect SELECT ... INTO :var[, :var2, ...] or :v1 - :vN
             m_into = re.match(
                 r"(?is)^(\s*select\s+.+?)\s+into\s+(:.+?)\s+(from\s+.*)$",
