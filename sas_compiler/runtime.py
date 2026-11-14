@@ -717,6 +717,42 @@ class _RowDelete(Exception):
     pass
 
 
+def formats_to_cntlout(user_formats: dict) -> "pd.DataFrame":
+    """Convert USER_FORMATS to a SAS CNTLOUT-style DataFrame."""
+    import pandas as pd
+    rows = []
+    for key, entry in user_formats.items():
+        is_char = key.startswith("$")
+        fmtname = key
+        ftype = "C" if is_char else "N"
+        if "values" in entry:
+            # Character value format
+            for val, label in entry.get("values", {}).items():
+                rows.append({"fmtname": fmtname, "type": ftype, "start": val,
+                             "end": val, "label": label, "hlo": ""})
+        elif "ranges" in entry:
+            # Numeric range format
+            for rng in entry.get("ranges", []):
+                lo, hi, label = rng[0], rng[1], rng[2]
+                start_str = "." if (isinstance(lo, float) and math.isnan(lo)) else str(lo)
+                end_str = "." if (isinstance(hi, float) and math.isnan(hi)) else str(hi)
+                hlo = ""
+                if isinstance(lo, float) and math.isnan(lo):
+                    hlo += "L"
+                if isinstance(hi, float) and math.isinf(hi):
+                    hlo += "H"
+                    end_str = "."
+                rows.append({"fmtname": fmtname, "type": ftype, "start": start_str,
+                             "end": end_str, "label": label, "hlo": hlo})
+        other = entry.get("other", "")
+        if other:
+            rows.append({"fmtname": fmtname, "type": ftype, "start": ".",
+                         "end": ".", "label": other, "hlo": "O"})
+    if not rows:
+        return pd.DataFrame(columns=["fmtname", "type", "start", "end", "label", "hlo"])
+    return pd.DataFrame(rows)
+
+
 class _RowReturn(Exception):
     pass
 

@@ -3021,6 +3021,11 @@ class CodeGen:
             self.w("except (ValueError, TypeError): pass")
             self.indent -= 3  # exit else+else block and for-loop body
             return
+        # CNTLOUT= option: write USER_FORMATS to a dataset
+        cntlout = proc.options.get("cntlout")
+        if cntlout:
+            cntlout_name = normalize_dsname(cntlout)
+            self.w(f"_DS[{cntlout_name!r}] = _r.formats_to_cntlout(_r.USER_FORMATS)")
         for clause in proc.clauses:
             (kind, is_char, fmtname, entries, other_label) = clause
             key = ("$" if is_char else "") + fmtname
