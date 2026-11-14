@@ -3599,12 +3599,27 @@ class CodeGen:
         vl = repr(var_list) if var_list is not None else "_var_list"
         class_list = [n for n, _ in class_clause] if class_clause else []
         combos = self._means_combos(proc, class_list) if class_list else [[]]
+        # For CLASS-based output, default also adds the overall (_type_=0) row
+        # unless TYPES/WAYS explicitly controls the combos
+        has_types_or_ways = any(k in ("types", "ways") for k, _ in proc.clauses)
+        if class_list and not has_types_or_ways and [] not in combos:
+            combos = [[]] + combos
         weight_clause = self._clause(proc, "weight")
         weight_var = weight_clause[0][0] if weight_clause else None
+
+        # Bitmask for each combo based on its position in class_list
+        # combo=[] → _type_=0; combo=class_list → _type_=2^len-1 (all bits set)
+        def _type_for_combo(combo, cl):
+            bits = 0
+            for i, v in enumerate(cl):
+                if v in combo:
+                    bits |= (1 << (len(cl) - 1 - i))
+            return bits
 
         self.w(f"_means_alpha = {alpha!r}")
         self.w("_rows = []")
         for combo in combos:
+            type_val = _type_for_combo(combo, class_list)
             if combo:
                 self.w(f"for _key, _grp in _df.groupby({combo!r}, dropna=False):")
                 self.indent += 1
@@ -3614,6 +3629,8 @@ class CodeGen:
                 self.w("for _grp in [_df]:")
                 self.indent += 1
                 self.w("_row = {}")
+            self.w(f"_row['_type_'] = {type_val}")
+            self.w("_row['_freq_'] = len(_grp)")
             self.w(f"for _v in {vl}:")
             self.indent += 1
             if weight_var:
@@ -3711,7 +3728,7 @@ class CodeGen:
         # Only subset columns when specific stats were listed in OUTPUT clause;
         # an empty OUTPUT OUT=ds keeps all computed stats.
         if stat_entries and keep_cols:
-            class_cols = set(class_list or [])
+            class_cols = set(class_list or []) | {"_type_", "_freq_"}
             keep_lit = repr(sorted(keep_cols | class_cols))
             self.w(f"_rows = [{{k: v for k, v in r.items() if k in {keep_lit}}} for r in _rows]")
 
