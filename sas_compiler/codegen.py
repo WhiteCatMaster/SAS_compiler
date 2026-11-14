@@ -3538,22 +3538,23 @@ class CodeGen:
         self.w("_pf[_c] = _pf[_c].map(lambda v: _r.apply_format(v, _fmt))")
         self.indent -= 1
         self.indent -= 1
-        if not proc.options.get("noobs"):
-            if id_cols_all:
-                self.w(f"_idcols = [c for c in {id_cols_all!r} if c in _pf.columns]")
-                self.w("if _idcols:")
-                self.indent += 1
-                self.w("_pf.index = _pf[_idcols].apply(lambda s: ' '.join(_r._sas_num_fmt(v) if isinstance(v, float) else str(v) for v in s), axis=1)")
-                self.w("_pf.index.name = None")
-                # Always drop ID columns from the data body — they are already the index.
-                self.w("_pf = _pf.drop(columns=_idcols)")
-                self.indent -= 1
-                self.w("else:")
-                self.indent += 1
-                self.w("_pf.index.name = 'Obs'")
-                self.indent -= 1
-            else:
-                self.w("_pf.index.name = 'Obs'")
+        if id_cols_all:
+            # ID column(s) always serve as the row identifier (whether or not
+            # NOOBS is set); NOOBS only suppresses the automatic "Obs" column.
+            self.w(f"_idcols = [c for c in {id_cols_all!r} if c in _pf.columns]")
+            self.w("if _idcols:")
+            self.indent += 1
+            self.w("_pf.index = _pf[_idcols].apply(lambda s: ' '.join(_r._sas_num_fmt(v) if isinstance(v, float) else str(v) for v in s), axis=1)")
+            self.w("_pf.index.name = None")
+            # Drop ID columns from the data body — they are already the index.
+            self.w("_pf = _pf.drop(columns=_idcols)")
+            self.indent -= 1
+            self.w("else:")
+            self.indent += 1
+            self.w("_pf.index.name = None if " + repr(bool(proc.options.get("noobs"))) + " else 'Obs'")
+            self.indent -= 1
+        elif not proc.options.get("noobs"):
+            self.w("_pf.index.name = 'Obs'")
         if sum_vars:
             # Build the Total row: numeric for sum vars, empty for string cols,
             # NaN for other numeric cols.  Using NaN (not '') for numeric avoids
@@ -3591,11 +3592,14 @@ class CodeGen:
                 if inline_lbls:
                     self.w(f"_lbls.update({inline_lbls!r})")
             self.w("if _lbls: _pf = _pf.rename(columns=_lbls)")
-        if proc.options.get("noobs"):
+        if proc.options.get("noobs") and not id_cols_all:
+            # NOOBS with no ID: suppress the index column entirely
             self.w("print(_pf.to_string(index=False, na_rep='.', float_format=_r._sas_num_fmt))")
         else:
             # sas_print_df merges the named index line onto the header line
             # so "Obs" appears as the first column header (SAS format).
+            # When NOOBS+ID, the ID value is still printed (index=True) but
+            # the index name is None so no "Obs" header appears.
             self.w("_r.sas_print_df(_pf, na_rep='.', float_format=_r._sas_num_fmt)")
         self.indent -= 1
         if by_cols:
