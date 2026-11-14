@@ -3496,7 +3496,53 @@ class Parser:
                     self.skip_to_semi()
                 continue
             ckw = self.peek().value.lower()
-            if name == "datasets" and ckw == "delete":
+            if name == "datasets" and ckw == "modify":
+                # PROC DATASETS MODIFY dsname; rename/label ...; run;
+                self.advance()  # consume 'modify'
+                mod_ds = None
+                if self.peek().type == TokType.IDENT:
+                    mod_ds = normalize_dsname(self._read_dotted_name())
+                self.skip_to_semi()
+                mod_clauses: list = []
+                while (not self.at_eof()
+                       and not self.is_kw("run")
+                       and not self.is_kw("quit")
+                       and not self.is_kw("modify")
+                       and not self.is_kw("data")
+                       and not self.is_kw("proc")):
+                    if self.peek().type != TokType.IDENT:
+                        self.skip_to_semi()
+                        continue
+                    sub_kw = self.peek().value.lower()
+                    if sub_kw == "rename":
+                        self.advance()
+                        rename_pairs: list = []
+                        while self.peek().type == TokType.IDENT:
+                            old_v = self.advance().value.lower()
+                            if self.peek().type == TokType.OP and self.peek().value == "=":
+                                self.advance()
+                            if self.peek().type == TokType.IDENT:
+                                new_v = self.advance().value.lower()
+                                rename_pairs.append((old_v, new_v))
+                        mod_clauses.append(("rename", rename_pairs))
+                        self.skip_to_semi()
+                    elif sub_kw == "label":
+                        self.advance()
+                        label_pairs: list = []
+                        while self.peek().type == TokType.IDENT:
+                            var_n = self.advance().value.lower()
+                            if self.peek().type == TokType.OP and self.peek().value == "=":
+                                self.advance()
+                            if self.peek().type == TokType.STRING:
+                                lbl_v = self.advance().value
+                                label_pairs.append((var_n, lbl_v))
+                        mod_clauses.append(("label", label_pairs))
+                        self.skip_to_semi()
+                    else:
+                        self.skip_to_semi()
+                if mod_ds:
+                    clauses.append(("modify", (mod_ds, mod_clauses)))
+            elif name == "datasets" and ckw == "delete":
                 self.advance()
                 names = []
                 while self.peek().type == TokType.IDENT:

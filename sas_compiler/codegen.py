@@ -4627,6 +4627,30 @@ class CodeGen:
 
     def _gen_proc_datasets(self, proc: A.ProcStep):
         for (kind, payload) in proc.clauses:
+            if kind == "modify":
+                ds_name, mod_clauses = payload
+                for sub_kind, sub_payload in mod_clauses:
+                    if sub_kind == "rename":
+                        for old_v, new_v in sub_payload:
+                            self.w(f"if {ds_name!r} in _DS:")
+                            self.indent += 1
+                            self.w(f"_DS[{ds_name!r}] = _DS[{ds_name!r}].rename(columns={{{old_v!r}: {new_v!r}}})")
+                            self.w(f"if {ds_name!r} in _FMT and {old_v!r} in _FMT[{ds_name!r}]:")
+                            self.indent += 1
+                            self.w(f"_FMT[{ds_name!r}][{new_v!r}] = _FMT[{ds_name!r}].pop({old_v!r})")
+                            self.indent -= 1
+                            self.w(f"if {ds_name!r} in _LBL and {old_v!r} in _LBL[{ds_name!r}]:")
+                            self.indent += 1
+                            self.w(f"_LBL[{ds_name!r}][{new_v!r}] = _LBL[{ds_name!r}].pop({old_v!r})")
+                            self.indent -= 1
+                            self.indent -= 1
+                    elif sub_kind == "label":
+                        for var_n, lbl_v in sub_payload:
+                            self.w(f"if {ds_name!r} in _DS:")
+                            self.indent += 1
+                            self.w(f"_LBL.setdefault({ds_name!r}, dict())[{var_n!r}] = {lbl_v!r}")
+                            self.indent -= 1
+                continue
             if kind == "delete":
                 for entry in payload:
                     flat, raw = entry if isinstance(entry, tuple) else (entry, entry)
