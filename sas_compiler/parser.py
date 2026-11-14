@@ -1710,10 +1710,15 @@ class Parser:
                         and self_obj.peek(3).type == TokType.OP
                         and self_obj.peek(3).value == "="):
                     return True, False, None
-                # name= followed by a format spec: IDENT followed by '.'
-                # e.g. put x= date9.; or put x= 8.2;
-                if p2.type == TokType.IDENT and self_obj.peek(3).type == TokType.OP and self_obj.peek(3).value == ".":
-                    return True, True, None  # format will be parsed after consuming name=
+                # name= followed by a format spec: IDENT followed by '.' or '.N'
+                # e.g. put x= date9.; or put x= comma12.2;
+                # The lexer may tokenize 'comma12.2' as IDENT 'comma12' + NUMBER '.2'
+                if p2.type == TokType.IDENT:
+                    p3 = self_obj.peek(3)
+                    if (p3.type == TokType.OP and p3.value == ".") or (
+                        p3.type == TokType.NUMBER and str(p3.value).startswith(".")
+                    ):
+                        return True, True, None  # format will be parsed after consuming name=
                 # name= followed by NUMBER format like 8.2 or 8.
                 if p2.type == TokType.NUMBER:
                     return True, True, None
