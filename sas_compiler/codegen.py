@@ -3045,6 +3045,21 @@ class CodeGen:
             # SAS-specific CALCULATED keyword (references a column alias
             # in WHERE/HAVING) is not supported by DuckDB; strip it
             clean_stmt = re.sub(r"(?i)\bcalculated\b\s*", "", clean_stmt)
+            # SAS column-alias FORMAT=, LABEL=, LENGTH= annotations in SELECT
+            # are not SQL-standard and DuckDB rejects them; strip them
+            # \S+? matches non-whitespace non-comma to avoid consuming ','
+            clean_stmt = re.sub(
+                r"(?i)\b(format|label|length)\s*=\s*[^\s,)]+",
+                "",
+                clean_stmt,
+            )
+            # SAS OUTER UNION CORR → DuckDB UNION ALL BY NAME
+            # (aligns by column name, pads missing cols with NULL)
+            clean_stmt = re.sub(
+                r"(?i)\bouter\s+union\s+corr(?:esponding)?\b",
+                "UNION ALL BY NAME",
+                clean_stmt,
+            )
             # SAS MONOTONIC() → DuckDB row_number() window function
             clean_stmt = re.sub(
                 r"(?i)\bmonotonic\s*\(\s*\)",
