@@ -3418,6 +3418,21 @@ class Parser:
                 else:
                     val = self._read_proc_option_value(name, key)
                     options[key] = val
+                    # For the general DATA= option, also parse any
+                    # parenthesized dataset options (WHERE=, KEEP=, OBS=, etc.)
+                    if key == "data" and self.peek().type == TokType.LPAREN:
+                        data_opts = self._parse_dataset_options()
+                        if data_opts.get("where") is not None:
+                            options["_data_where"] = data_opts["where"]
+                        if data_opts.get("keep"):
+                            options["_data_keep"] = data_opts["keep"]
+                        if data_opts.get("drop"):
+                            options["_data_drop"] = data_opts["drop"]
+                        if data_opts.get("rename"):
+                            options["_data_rename"] = data_opts["rename"]
+                        for _opt_key in ("obs", "firstobs"):
+                            if _opt_key in data_opts:
+                                options[_opt_key] = data_opts[_opt_key]
             elif self.peek().type == TokType.IDENT:
                 flag = self.advance().value
                 if name == "score":

@@ -2829,6 +2829,10 @@ class CodeGen:
         When obs_by_index=True (PROC PRINT), the _df index already holds the
         1-based obs numbers so OBS= filters by index label instead of count.
         """
+        # Apply WHERE= from the dataset option (DATA=dsname(WHERE=...))
+        data_where = proc.options.get("_data_where")
+        if data_where is not None:
+            self.w(f"_df = _r.apply_ds_opts(_df, where=(lambda row: _r.truthy({self.gen_expr(data_where, varmap='row')})))")
         where_cond = self._clause(proc, "where")
         # A few focused PROC parsers retain a small dictionary around the
         # expression so they can also report trailing malformed tokens.  The
