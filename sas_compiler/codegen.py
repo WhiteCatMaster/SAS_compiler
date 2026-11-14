@@ -3950,7 +3950,7 @@ class CodeGen:
             self.indent -= 1
             self.indent -= 1
             if maxdec is not None:
-                self.w(f"print(pd.DataFrame(_disp_rows).to_string(index=False, na_rep='.', float_format=lambda v: f'{{v:.{maxdec}f}}'))")
+                self.w(f"print(pd.DataFrame(_disp_rows).to_string(index=False, na_rep='.', float_format=lambda v: (f'{{int(v)}}' if v == int(v) and abs(v) < 1e15 else f'{{v:.{maxdec}f}}')))")
             else:
                 self.w("print(pd.DataFrame(_disp_rows).to_string(index=False, na_rep='.', float_format=_r._sas_num_fmt))")
             self.w("print()")
