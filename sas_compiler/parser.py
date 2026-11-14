@@ -572,7 +572,7 @@ class Parser:
             self.advance()
         return opts
 
-    def _parse_stmt_list(self, stop_kws) -> list:
+    def _parse_stmt_list(self, stop_kws, nested=False) -> list:
         stmts = []
         while not self.at_eof():
             self.skip_semis()
@@ -581,6 +581,11 @@ class Parser:
             if self.is_kw_any(stop_kws):
                 break
             if self.is_kw("data") or self.is_kw("proc"):
+                break
+            # datalines/cards always terminates program statements when nested
+            # inside a DO/IF block — they belong to the top-level DATA step
+            if nested and (self.is_kw("datalines") or self.is_kw("cards")
+                           or self.is_kw("datalines4") or self.is_kw("cards4")):
                 break
             stmt = self._parse_statement()
             if stmt is not None:
@@ -1380,7 +1385,7 @@ class Parser:
         self.advance()  # 'do'
         if self.peek().type == TokType.SEMI:
             self.advance()
-            body = self._parse_stmt_list(stop_kws={"end"})
+            body = self._parse_stmt_list(stop_kws={"end"}, nested=True)
             if self.is_kw("end"):
                 self.advance()
                 self.skip_to_semi()
@@ -1390,7 +1395,7 @@ class Parser:
             self.advance()
             arrname = self.advance().value.lower()
             self.skip_to_semi()
-            body = self._parse_stmt_list(stop_kws={"end"})
+            body = self._parse_stmt_list(stop_kws={"end"}, nested=True)
             if self.is_kw("end"):
                 self.advance()
                 self.skip_to_semi()
@@ -1404,7 +1409,7 @@ class Parser:
             if self.peek().type == TokType.RPAREN:
                 self.advance()
             self.skip_to_semi()
-            body = self._parse_stmt_list(stop_kws={"end"})
+            body = self._parse_stmt_list(stop_kws={"end"}, nested=True)
             if self.is_kw("end"):
                 self.advance()
                 self.skip_to_semi()
@@ -1417,7 +1422,7 @@ class Parser:
             if self.peek().type == TokType.RPAREN:
                 self.advance()
             self.skip_to_semi()
-            body = self._parse_stmt_list(stop_kws={"end"})
+            body = self._parse_stmt_list(stop_kws={"end"}, nested=True)
             if self.is_kw("end"):
                 self.advance()
                 self.skip_to_semi()
@@ -1434,7 +1439,7 @@ class Parser:
                     self.advance()  # ','
                     values.append(self.parse_expr())
                 self.skip_to_semi()
-                body = self._parse_stmt_list(stop_kws={"end"})
+                body = self._parse_stmt_list(stop_kws={"end"}, nested=True)
                 if self.is_kw("end"):
                     self.advance()
                     self.skip_to_semi()
@@ -1446,14 +1451,14 @@ class Parser:
             if self.eat_kw("by"):
                 by = self.parse_expr()
             self.skip_to_semi()
-            body = self._parse_stmt_list(stop_kws={"end"})
+            body = self._parse_stmt_list(stop_kws={"end"}, nested=True)
             if self.is_kw("end"):
                 self.advance()
                 self.skip_to_semi()
             return A.DoBlock(kind="iterative", var=var, start=start, stop=stop, by=by, cond=None, body=body)
 
         # fallback: treat as block
-        body = self._parse_stmt_list(stop_kws={"end"})
+        body = self._parse_stmt_list(stop_kws={"end"}, nested=True)
         if self.is_kw("end"):
             self.advance()
             self.skip_to_semi()
