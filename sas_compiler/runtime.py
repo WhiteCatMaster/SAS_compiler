@@ -1469,9 +1469,21 @@ def verify(s, *excerpts):
 
 
 def prxmatch(pattern, source):
-    """PRXMATCH('/re/flags', source): 1-based position of the first regex
-    match, or 0 when nothing matches. Only the trailing-i (IGNORECASE)
-    flag is honored."""
+    """PRXMATCH(id_or_pattern, source): 1-based position of the first regex
+    match, or 0 when nothing matches.  pattern may be an integer ID returned
+    by PRXPARSE, or a '/re/flags' string.  Only the trailing-i (IGNORECASE)
+    flag is honored for string patterns."""
+    # Numeric ID from PRXPARSE
+    if isinstance(pattern, (int, float)) and not isinstance(pattern, bool):
+        entry = _PRX_CACHE.get(int(pattern))
+        if entry is None:
+            return 0.0
+        rx = entry[0] if isinstance(entry, tuple) else entry
+        try:
+            hit = rx.search(sas_text(source))
+        except re.error:
+            return 0.0
+        return float(hit.start() + 1) if hit else 0.0
     pat = sas_text(pattern)
     flags = 0
     m = re.match(r"^/(.*)/([a-zA-Z]*)$", pat, re.S)
@@ -1487,7 +1499,13 @@ def prxmatch(pattern, source):
 
 
 def _prx_compile(pattern):
-    """Compile a /re/flags pattern or accept an already-compiled re object."""
+    """Compile a /re/flags pattern, accept a compiled re object, or look up
+    an integer ID from _PRX_CACHE."""
+    if isinstance(pattern, (int, float)) and not isinstance(pattern, bool):
+        entry = _PRX_CACHE.get(int(pattern))
+        if entry is None:
+            return re.compile(r"(?!x)x")
+        return entry[0] if isinstance(entry, tuple) else entry
     if hasattr(pattern, "search"):
         return pattern
     pat = sas_text(pattern)
@@ -1504,26 +1522,38 @@ def _prx_compile(pattern):
 
 
 def prxchange_(pattern, times, source):
-    """PRXCHANGE('/re/flags/replacement/', times, source).
-    times=-1 means replace all; times=0 means no replacement."""
+    """PRXCHANGE(id_or_pattern, times, source).
+    times=-1 means replace all; times=0 means no replacement.
+    pattern may be an integer ID from PRXPARSE or a s/.../.../ string."""
+    n = int(times) if not is_missing(times) else -1
+    if n == 0:
+        return sas_text(source)
+    count = 0 if n < 0 else n
+    # Integer ID from PRXPARSE
+    if isinstance(pattern, (int, float)) and not isinstance(pattern, bool):
+        entry = _PRX_CACHE.get(int(pattern))
+        if entry is None:
+            return sas_text(source)
+        rx, repl = (entry if isinstance(entry, tuple) else (entry, None))
+        if repl is None:
+            return sas_text(source)
+        return rx.sub(repl, sas_text(source), count=count)
     pat_str = sas_text(pattern)
-    # Pattern format: /re/flags/replacement/
+    # Pattern format: s/re/flags/replacement/
     m = re.match(r"^s/(.*?)(?<!\\)/([a-zA-Z]*)/(.*)/$", pat_str, re.S)
     if not m:
-        # Also support /pattern/replacement/ style (no leading 's')
-        m = re.match(r"^/(.*?)(?<!\\)/([a-zA-Z]*)/(.*)/$", pat_str, re.S)
-    if not m:
-        return sas_text(source)
-    regex_str, flagstr, repl = m.group(1), m.group(2).lower(), m.group(3)
+        m = re.match(r"^s/(.*?)(?<!\\)/(.*)/$", pat_str, re.S)
+        if m:
+            regex_str, flagstr, repl = m.group(1), "", m.group(2)
+        else:
+            return sas_text(source)
+    else:
+        regex_str, flagstr, repl = m.group(1), m.group(2).lower(), m.group(3)
     flags = re.IGNORECASE if "i" in flagstr else 0
     try:
         rx = re.compile(regex_str, flags)
     except re.error:
         return sas_text(source)
-    n = int(times) if not is_missing(times) else -1
-    if n == 0:
-        return sas_text(source)
-    count = 0 if n < 0 else n
     return rx.sub(repl, sas_text(source), count=count)
 
 
@@ -1553,6 +1583,11 @@ def prxposn_(re_id, group, source):
         return float(hit.start(int(group)) + 1)
     except (IndexError, ValueError):
         return 0.0
+
+
+prxchange = prxchange_
+prxsubstr = prxsubstr_
+prxposn = prxposn_
 
 
 def getoption_(optname, *args):
@@ -2427,22 +2462,44 @@ def rantri_(h):
 
 
 def prxparse_(pattern):
-    """Compile a SAS regex pattern and return an integer ID."""
-    import re as _re
+    """Compile a SAS regex pattern and return an integer ID.
+
+    Stores (compiled_regex, replacement_or_None) in _PRX_CACHE so that
+    PRXCHANGE can retrieve the replacement string for s/.../.../ patterns.
+    """
     pat = str(pattern)
-    # SAS patterns are /regex/flags-style
     flags = 0
-    if pat.startswith("/"):
-        end = pat.rfind("/")
-        if end > 0:
-            flag_str = pat[end + 1:].lower()
-            pat = pat[1:end]
-            if "i" in flag_str:
-                flags |= _re.IGNORECASE
-    _PRX_CACHE[len(_PRX_CACHE) + 1] = _re.compile(pat, flags)
-    return float(len(_PRX_CACHE))
+    replacement = None
+    # Substitution pattern: s/regex/flags/replacement/ or s/regex/replacement/
+    m = re.match(r"^s/(.*?)(?<!\\)/([a-zA-Z]*)/(.*)/$", pat, re.S)
+    if not m:
+        m = re.match(r"^s/(.*?)(?<!\\)/(.*)/$", pat, re.S)
+        if m:
+            regex_str, replacement = m.group(1), m.group(2)
+        else:
+            regex_str = pat
+            if pat.startswith("/"):
+                end = pat.rfind("/")
+                if end > 0:
+                    flag_str = pat[end + 1:].lower()
+                    regex_str = pat[1:end]
+                    if "i" in flag_str:
+                        flags |= re.IGNORECASE
+    else:
+        regex_str, flag_str, replacement = m.group(1), m.group(2).lower(), m.group(3)
+        if "i" in flag_str:
+            flags |= re.IGNORECASE
+    try:
+        compiled = re.compile(regex_str, flags)
+    except re.error:
+        compiled = re.compile(re.escape(regex_str), flags)
+    _id = len(_PRX_CACHE) + 1
+    _PRX_CACHE[_id] = (compiled, replacement)
+    return float(_id)
 
 _PRX_CACHE: dict = {}
+
+prxparse = prxparse_
 
 
 def prxnext_(re_id, start, stop, string):

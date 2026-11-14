@@ -103,7 +103,8 @@ _FUNC_MAP = {
 _DIRECT_FUNCS = {
     "substr", "substrn", "upcase", "lowcase", "propcase", "trim", "strip", "left", "right",
     "compress", "length", "lengthn", "lengthc", "scan", "countw", "countc", "cat", "catt", "catx",
-    "cats", "tranwrd", "translate", "translate_table", "tran_table", "verify", "prxmatch",
+    "cats", "tranwrd", "translate", "translate_table", "tran_table", "verify", "prxmatch", "prxparse",
+    "prxchange", "prxsubstr", "prxposn",
     "compbl", "findc", "findw", "dequote",
     "indexc", "indexw", "lpad", "rpad", "strtok", "today", "intck",
     "intnx", "coalesce", "coalescec", "ifn", "ifc", "put", "sas_date",
@@ -131,7 +132,8 @@ _FUNC_ARITY = {
     "tran_table": (2, 2), "verify": (2, None), "index": (2, None),
     "indexc": (2, None), "indexw": (2, 3), "quote": (1, 2),
     "lpad": (2, 3), "rpad": (2, 3), "strtok": (1, 3), "compbl": (1, 1),
-    "coalescec": (1, None), "ifc": (3, 4), "prxmatch": (2, 2),
+    "coalescec": (1, None), "ifc": (3, 4), "prxmatch": (2, 2), "prxparse": (1, 1),
+    "prxchange": (3, 3), "prxsubstr": (2, 2), "prxposn": (3, 3),
     "find": (2, 4), "findc": (2, 4), "findw": (2, 5), "reverse": (1, 1),
     # numeric
     "int": (1, 1), "floor": (1, 1), "ceil": (1, 1), "mod": (2, 2), "imod": (2, 2),
