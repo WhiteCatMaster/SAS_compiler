@@ -3226,6 +3226,16 @@ class CodeGen:
                     f"_sas_{_sas_dfn}(",
                     clean_stmt,
                 )
+            # Translate SAS comparison operators to SQL equivalents
+            # (ne/lt/gt/le/ge/eq are SAS-only; DuckDB uses <>/</>/<=/>=/=)
+            clean_stmt = re.sub(r"(?i)\bne\b", "<>", clean_stmt)
+            clean_stmt = re.sub(r"(?i)\blt\b", "<", clean_stmt)
+            clean_stmt = re.sub(r"(?i)\bgt\b", ">", clean_stmt)
+            clean_stmt = re.sub(r"(?i)\ble\b", "<=", clean_stmt)
+            clean_stmt = re.sub(r"(?i)\bge\b", ">=", clean_stmt)
+            clean_stmt = re.sub(r"(?i)\beq\b", "=", clean_stmt)
+            # Translate SAS logical operators to SQL equivalents
+            clean_stmt = re.sub(r"(?i)\bnot\s+in\b", "NOT IN", clean_stmt)
             # SAS-specific CALCULATED keyword (references a column alias
             # in WHERE/HAVING) is not supported by DuckDB; strip it
             clean_stmt = re.sub(r"(?i)\bcalculated\b\s*", "", clean_stmt)
