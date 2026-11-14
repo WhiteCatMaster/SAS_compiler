@@ -3626,9 +3626,14 @@ class CodeGen:
             if k == "types" and isinstance(raw, str):
                 body = re.sub(r"(?i)^\s*types\b", "", raw).strip().rstrip(";")
                 for tok in body.split():
+                    if tok.strip("();") == "":
+                        # () means the overall (empty) combo
+                        if [] not in combos:
+                            combos.append([])
+                        continue
                     combo = [v.lower() for v in tok.split("*") if v]
                     combo = [v for v in combo if v in class_list]
-                    if combo and combo not in combos:
+                    if combo not in combos:
                         combos.append(combo)
             elif k == "ways" and isinstance(raw, str):
                 body = re.sub(r"(?i)^\s*ways\b", "", raw).strip().rstrip(";")
