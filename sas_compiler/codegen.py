@@ -3632,7 +3632,7 @@ class CodeGen:
             if dupout_raw:
                 self.w(f"_dups = _df[_df.duplicated(subset={cols!r}, keep='first')]")
             self.w(f"_df = _df.drop_duplicates(subset={cols!r}, keep='first')")
-        elif proc.options.get("nodup") or proc.options.get("noduprecs"):
+        elif proc.options.get("nodup") or proc.options.get("noduprecs") or proc.options.get("noduplicates"):
             if dupout_raw:
                 self.w("_dups = _df[_df.duplicated(keep='first')]")
             self.w("_df = _df.drop_duplicates(keep='first')")

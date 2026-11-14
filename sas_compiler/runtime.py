@@ -3840,9 +3840,27 @@ def _records(df: pd.DataFrame):
 
 
 def iter_concat(dfs):
+    # Collect the full column set across all source datasets so that when a
+    # row comes from a dataset that lacks some columns, those columns are
+    # explicitly set to MISSING in the row dict.  This mirrors SAS PDV
+    # behaviour: variables from SET datasets are reset to missing at the
+    # start of each iteration, then the current row's values overwrite them.
+    all_cols: dict = {}  # col -> default (MISSING or '' for char)
     for df in dfs:
+        for col in df.columns:
+            if col not in all_cols:
+                is_char = df[col].dtype == object
+                all_cols[col] = "" if is_char else MISSING
+    for df in dfs:
+        df_cols = set(df.columns)
+        missing_row = {c: v for c, v in all_cols.items() if c not in df_cols}
         for row in _records(df):
-            yield row, {}
+            if missing_row:
+                full_row = dict(missing_row)
+                full_row.update(row)
+                yield full_row, {}
+            else:
+                yield row, {}
 
 
 def iter_merge_positional(dfs):
