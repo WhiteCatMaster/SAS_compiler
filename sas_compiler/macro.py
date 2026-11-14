@@ -1782,6 +1782,14 @@ class MacroProcessor:
             if not fargs:
                 return ""
             return self.get_var(strip(fargs[0]))
+        if fname in ("exist", "cexist"):
+            if not fargs:
+                return "0"
+            dsname = strip(fargs[0]).lower().replace("work.", "")
+            rt_ds = getattr(self, "_runtime_ds", None)
+            if rt_ds is not None:
+                return "1" if dsname in rt_ds else "0"
+            return "1"  # conservative: assume exists if we can't check
         if fname == "symexist":
             if not fargs:
                 return "0"
@@ -2494,17 +2502,24 @@ class MacroSession:
     def expand(self, text: str) -> str:
         return self.processor.expand(text)
 
-    def expand_vars(self, text: str) -> str:
+    def expand_vars(self, text: str, ds: dict | None = None) -> str:
         """Lightweight substitution: replace &varname and &&varname with
         their current values only (no macro statement processing).  Used by
-        deferred %put steps so they can see runtime-set macro variables."""
+        deferred %put steps so they can see runtime-set macro variables.
+        When ``ds`` is provided, %sysfunc(exist()) can check it at runtime."""
         import re as _re
-        def _sub(m):
-            double = m.group(1)  # '&' or ''
-            name = m.group(2).lower()
-            val = self.processor.get_var(name)
-            return val if not double else '&' + val
-        # Handle &&var (delayed resolution) first, then &var
+        # If text contains %sysfunc or %eval, use the full macro processor
+        # so that runtime functions like exist() and string ops work.
+        if _re.search(r'%[A-Za-z]', text):
+            if ds is not None:
+                self.processor._runtime_ds = ds
+            try:
+                return self.processor.expand(text)
+            except Exception:
+                pass
+            finally:
+                self.processor._runtime_ds = None
+        # Simple variable substitution only
         result = _re.sub(r'(&&?)([A-Za-z_]\w*)\.?', lambda m: (
             self.processor.get_var(m.group(2).lower()) if m.group(1) == '&' else
             '&' + self.processor.get_var(m.group(2).lower())

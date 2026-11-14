@@ -633,6 +633,7 @@ class Parser:
             "continue": self._parse_continue,
             "where": self._parse_where,
             "put": self._parse_put,
+            "putlog": self._parse_put,
             "call": self._parse_call,
             "input": self._parse_input,
             "infile": self._parse_infile,

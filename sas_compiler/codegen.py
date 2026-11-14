@@ -1602,7 +1602,7 @@ class CodeGen:
         fname = f"_step_{self.step_idx}"
         self.w(f"def {fname}():")
         self.indent += 1
-        self.w(f"print(_MACRO_SESSION.expand_vars({stmt.raw_text!r}))")
+        self.w(f"print(_MACRO_SESSION.expand_vars({stmt.raw_text!r}, ds=_DS))")
         self.indent -= 1
         return fname
 
@@ -1858,6 +1858,7 @@ class CodeGen:
 
         by_vars = [v for v, _ in (by_stmt.vars if by_stmt else [])]
         char_skip = char_vars | declared_numeric
+        set_end_var = None  # END= variable name from SET statement
         if merge_stmt is not None:
             self.w("_m_sources = []")
             for (name, opts, db_info) in merge_stmt.datasets:
@@ -1891,12 +1892,16 @@ class CodeGen:
             for (name, opts, db_info) in set_stmt.datasets:
                 dfcode = self._gen_ds_opts_expr(name, opts, db_info)
                 self.w(f"_s_dfs.append({dfcode})")
+                if opts.get("end") and not set_end_var:
+                    set_end_var = opts["end"].lower()
             self.w(f"_r.seed_char_defaults(pdv, {char_skip!r}, *_s_dfs)")
             if by_vars:
                 byvars_lit = ", ".join(repr(v) for v in by_vars)
                 self.w(f"_iter = _r.iter_concat_by(_s_dfs, [{byvars_lit}])")
             else:
                 self.w("_iter = _r.iter_concat(_s_dfs)")
+            if set_end_var:
+                self.w(f"_set_total_rows = sum(len(_df) for _df in _s_dfs)")
         elif datalines_stmt is not None and input_stmt is not None:
             dlm = infile_stmt.dlm if infile_stmt else None
             dsd = infile_stmt.dsd if infile_stmt else False
@@ -1995,6 +2000,8 @@ class CodeGen:
         self.w("_rownum += 1")
         self.w("pdv['_n_'] = float(_rownum)")
         self.w("pdv.update(_row)")
+        if set_end_var:
+            self.w(f"pdv[{set_end_var!r}] = 1.0 if _rownum >= _set_total_rows else 0.0")
         if temp_elts:
             # _TEMPORARY_ elements start each row at their init value, or
             # missing when the declaration carried no explicit list.
@@ -2213,11 +2220,11 @@ class CodeGen:
             self.indent += 1
             self.w(f"pdv.update({dfvar}.iloc[_cur].to_dict())")
             self.w(f"pdv[{curvar!r}] = float(_cur + 1)")
+            if isinstance(endvar, str) and endvar:
+                self.w(f"pdv[{endvar.lower()!r}] = 1.0 if _cur + 1 >= len({dfvar}) else 0.0")
             self.indent -= 1
             self.w("else:")
             self.indent += 1
-            if isinstance(endvar, str) and endvar:
-                self.w(f"pdv[{endvar.lower()!r}] = True")
             self.w("raise _r._DataStop()")
             self.indent -= 1
 
