@@ -1692,12 +1692,37 @@ class Parser:
             if t.type == TokType.COMMA:
                 raise self._err("PUT separator ',' must follow a PUT value", t.pos)
             # Detect SAS name=value shorthand: `put x= y= z=;`
-            # Pattern: IDENT followed by '=' and then SEMI/EOF/another IDENT '='
-            if (t.type == TokType.IDENT
-                    and self.peek(1).type == TokType.OP and self.peek(1).value == "="
-                    and (self.peek(2).type in (TokType.SEMI, TokType.EOF)
-                         or (self.peek(2).type == TokType.IDENT
-                             and self.peek(3).type == TokType.OP and self.peek(3).value == "="))):
+            # Pattern: IDENT followed by '=' and then SEMI/EOF/another IDENT '='/format
+            def _is_name_eq_shorthand(self_obj):
+                """Return (is_shorthand, has_format, format_str) for name= pattern."""
+                # peek(0)=IDENT, peek(1)='='
+                if not (t.type == TokType.IDENT
+                        and self_obj.peek(1).type == TokType.OP
+                        and self_obj.peek(1).value == "="):
+                    return False, False, None
+                p2 = self_obj.peek(2)
+                # name= at end of statement
+                if p2.type in (TokType.SEMI, TokType.EOF):
+                    return True, False, None
+                # name= followed by another name= (chain)
+                if (p2.type == TokType.IDENT
+                        and self_obj.peek(3).type == TokType.OP
+                        and self_obj.peek(3).value == "="):
+                    return True, False, None
+                # name= followed by a format spec: IDENT followed by '.'
+                # e.g. put x= date9.; or put x= 8.2;
+                if p2.type == TokType.IDENT and self_obj.peek(3).type == TokType.OP and self_obj.peek(3).value == ".":
+                    return True, True, None  # format will be parsed after consuming name=
+                # name= followed by NUMBER format like 8.2 or 8.
+                if p2.type == TokType.NUMBER:
+                    return True, True, None
+                # name= followed by $ format like $10.
+                if p2.type == TokType.OP and p2.value == "$":
+                    return True, True, None
+                return False, False, None
+
+            _is_sh, _has_fmt, _ = _is_name_eq_shorthand(self)
+            if _is_sh:
                 # name= shorthand: emit a string 'name=' followed by the variable
                 vname = self.advance().value  # IDENT
                 self.advance()  # '='
@@ -1705,7 +1730,13 @@ class Parser:
                 formats.append(None)
                 separators.append(False)
                 args.append(A.Var(vname.lower()))
-                formats.append(None)
+                # parse optional explicit format after the =
+                if _has_fmt:
+                    previous = self.toks[self.i - 1] if self.i else None
+                    fmt = self._parse_put_format(previous)
+                else:
+                    fmt = None
+                formats.append(fmt)
                 separators.append(False)
                 continue
             before = self.i
@@ -2634,6 +2665,18 @@ class Parser:
                     vars_in_range = _expand_var_range(first_name, last_name)
                     result.extend(A.Var(v) for v in vars_in_range)
                 else:
+                    result.append(A.Var(first_name))
+            elif (self.peek().type == TokType.OP and self.peek().value in ("[", "{")):
+                # array[*] or array{*} wildcard: all elements of that array
+                self.advance()  # consume '[' or '{'
+                if self.peek().type == TokType.OP and self.peek().value == "*":
+                    self.advance()  # consume '*'
+                    # consume ']' or '}'
+                    if self.peek().type == TokType.OP and self.peek().value in ("]", "}"):
+                        self.advance()
+                    result.append(A.ArrayRef(name=first_name, index=A.Var("*")))
+                else:
+                    # normal index: not a wildcard, just add as var and move on
                     result.append(A.Var(first_name))
             else:
                 result.append(A.Var(first_name))

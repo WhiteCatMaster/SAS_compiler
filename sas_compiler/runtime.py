@@ -1012,13 +1012,36 @@ def right(s):
     return ' ' * (len(sv) - len(stripped)) + stripped
 
 
-def compress(s, chars=None):
+def compress(s, chars=None, modifier=None):
     s = _char_arg(s)
-    if chars is None:
-        return re.sub(r"\s+", "", s)
-    # A missing *chars* is a blank list, so nothing is removed; a numeric list is
-    # read as its text rather than crashing on a non-container.
-    return "".join(c for c in s if c not in _char_arg(chars))
+    char_set = set(_char_arg(chars)) if chars is not None else set()
+    keep_mode = False
+    if modifier is not None:
+        mod = _char_arg(modifier).lower()
+        if "a" in mod:
+            char_set.update(c for c in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        if "d" in mod:
+            char_set.update("0123456789")
+        if "l" in mod:
+            char_set.update("abcdefghijklmnopqrstuvwxyz")
+        if "u" in mod:
+            char_set.update("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        if "p" in mod:
+            import string as _string
+            char_set.update(_string.punctuation)
+        if "s" in mod:
+            char_set.update(" \t\n\r")
+        if "w" in mod:
+            char_set.update(" \t\n\r\f\v")
+        keep_mode = "k" in mod
+    if not char_set and not keep_mode:
+        # no chars and no keep: remove all whitespace
+        if chars is None:
+            return re.sub(r"\s+", "", s)
+        return s
+    if keep_mode:
+        return "".join(c for c in s if c in char_set)
+    return "".join(c for c in s if c not in char_set)
 
 
 def length(s):
@@ -5515,6 +5538,39 @@ def _freq_output_value(value):
     return value
 
 
+def _freq_level_counts_weighted(series: pd.Series, weight_series: pd.Series,
+                                include_missing: bool = False,
+                                order: str = "internal", nlevels: int | None = None):
+    """Like _freq_level_counts but sums weights instead of counting rows."""
+    numeric = _freq_is_numeric(series)
+    order_key = (order or "internal").lower()
+    groups: dict = {}
+    first: list = []
+    for value, w in zip(series.tolist(), weight_series.tolist()):
+        if not include_missing and _freq_is_missing(value):
+            continue
+        try:
+            w_num = float(w) if w is not None and not (isinstance(w, float) and math.isnan(w)) else 0.0
+        except (TypeError, ValueError):
+            w_num = 0.0
+        key = _freq_value_key(value, numeric)
+        if key not in groups:
+            groups[key] = {"value": value, "count": 0.0}
+            first.append(key)
+        groups[key]["count"] += w_num
+    if order_key == "data":
+        ordered_keys = first
+    elif order_key == "freq":
+        ordered_keys = sorted(
+            groups,
+            key=lambda key: (-groups[key]["count"], _freq_sort_key(groups[key]["value"], numeric)),
+        )
+    else:
+        ordered_keys = sorted(groups, key=lambda key: _freq_sort_key(groups[key]["value"], numeric))
+    levels = [(groups[key]["value"], groups[key]["count"]) for key in ordered_keys]
+    return levels, numeric
+
+
 def _freq_level_counts(series: pd.Series, include_missing: bool = False,
                        order: str = "internal", nlevels: int | None = None):
     """Return ordered ``(value, count)`` levels for one FREQ variable.
@@ -5612,7 +5668,8 @@ def proc_freq_table(df: pd.DataFrame, variables, *, include_missing: bool = Fals
                     cumcol: bool = False, expected: bool = False,
                     cellchi2: bool = False, deviation: bool = False,
                     residual: bool = False, testp=None,
-                    order: str = "internal", nlevels: int | None = None):
+                    order: str = "internal", nlevels: int | None = None,
+                    weight_var: str | None = None):
     """Print a complete SAS-style one- or two-way FREQ table and return rows.
 
     ``variables`` is either ``[var]`` or ``[row_var, column_var]``.  The
@@ -5647,9 +5704,15 @@ def proc_freq_table(df: pd.DataFrame, variables, *, include_missing: bool = Fals
 
     if len(variables) == 1:
         var = variables[0]
-        levels, _numeric = _freq_level_counts(
-            df[var], include_missing=include_missing, order=order, nlevels=nlevels
-        )
+        if weight_var and weight_var in df.columns:
+            levels, _numeric = _freq_level_counts_weighted(
+                df[var], df[weight_var],
+                include_missing=include_missing, order=order, nlevels=nlevels
+            )
+        else:
+            levels, _numeric = _freq_level_counts(
+                df[var], include_missing=include_missing, order=order, nlevels=nlevels
+            )
         n = sum(count for _value, count in levels)
         proportions = _validate_freq_testp(testp) if testp is not None else None
         if proportions is not None and len(proportions) != len(levels):
@@ -5703,26 +5766,29 @@ def proc_freq_table(df: pd.DataFrame, variables, *, include_missing: bool = Fals
             if not nocum and show_percent:
                 headers.append("Cumulative Percent")
             rows = []
+            def _fmt_freq(v):
+                iv = int(v) if isinstance(v, float) and v == int(v) else v
+                return str(iv)
             running = 0
             for i, (value, count) in enumerate(levels):
                 running += count
                 row = [_freq_text(value)]
                 if show_frequency:
-                    row.append(str(int(count)))
+                    row.append(_fmt_freq(count))
                 if show_percent:
                     row.append(f"{100.0 * count / n if n else 0.0:.2f}")
                 if not nocum and show_frequency:
-                    row.append(str(running))
+                    row.append(_fmt_freq(running))
                 if not nocum and show_percent:
                     row.append(f"{100.0 * running / n if n else 0.0:.2f}")
                 rows.append(row)
             total_row = ["Total"]
             if show_frequency:
-                total_row.append(str(n))
+                total_row.append(_fmt_freq(n))
             if show_percent:
                 total_row.append(f"{100.0 if n else 0.0:.2f}")
             if not nocum and show_frequency:
-                total_row.append(str(n))
+                total_row.append(_fmt_freq(n))
             if not nocum and show_percent:
                 total_row.append(f"{100.0 if n else 0.0:.2f}")
             rows.append(total_row)

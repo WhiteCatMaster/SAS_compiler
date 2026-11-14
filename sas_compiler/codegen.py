@@ -124,7 +124,7 @@ _FUNC_ARITY = {
     # character
     "substr": (2, 3), "substrn": (2, 3), "upcase": (1, 1), "lowcase": (1, 1),
     "propcase": (1, 1), "trim": (1, 1), "strip": (1, 1), "left": (1, 1), "right": (1, 1),
-    "compress": (1, 2), "length": (1, 1), "lengthn": (1, 1), "lengthc": (1, 1),
+    "compress": (1, 3), "length": (1, 1), "lengthn": (1, 1), "lengthc": (1, 1),
     "scan": (2, 3), "countw": (1, 3), "countc": (2, 3), "count": (2, 3),
     "cat": (1, None), "catt": (1, None), "cats": (1, None), "catx": (2, None), "dequote": (1, 1),
     "tranwrd": (3, 3), "translate": (2, 3), "translate_table": (2, 2),
@@ -888,7 +888,19 @@ class CodeGen:
 
         if name == "pi":
             return "_r.pi_()"
-        args_code = ", ".join(self.gen_expr(a, varmap) for a in e.args)
+        # Expand array[*] wildcard arguments: sum(of c[*]) → all elements of array c
+        expanded_args = []
+        for a in e.args:
+            if (isinstance(a, A.ArrayRef)
+                    and isinstance(a.index, A.Var) and a.index.name == "*"):
+                arr = self.current_arrays.get(a.name.lower())
+                if arr is not None:
+                    expanded_args.extend(A.Var(elt) for elt in arr.elements)
+                else:
+                    expanded_args.append(a)
+            else:
+                expanded_args.append(a)
+        args_code = ", ".join(self.gen_expr(a, varmap) for a in expanded_args)
         if name in ("nlobs", "nobs"):
             # NLOBS('dataset')/NOBS('dataset'): number of observations in a dataset
             # Reconstruct dataset name from args (handles both 'work.sample' and work.sample forms)
@@ -3892,6 +3904,9 @@ class CodeGen:
                         )
                     parsed_requests.append((variables, options))
 
+        weight_clause = self._clause(proc, "weight")
+        weight_var = weight_clause[0][0] if weight_clause else None
+
         by_clause = self._clause(proc, "by")
         by_vars = [n for n, _ in by_clause] if by_clause else []
         self.w(f"_freq_byvars = {by_vars!r}")
@@ -3946,7 +3961,8 @@ class CodeGen:
                 f"cumcol={options['cumcol']!r}, expected={options['expected']!r}, "
                 f"cellchi2={options['cellchi2']!r}, deviation={options['deviation']!r}, "
                 f"residual={options['residual']!r}, testp={options['testp']!r}, "
-                f"order={order!r}, nlevels={nlevels!r})"
+                f"order={order!r}, nlevels={nlevels!r}, "
+                f"weight_var={weight_var!r})"
             )
             if has_cell_output:
                 if by_vars:
@@ -4493,9 +4509,11 @@ class CodeGen:
             self.w("_var_list = [c for c in _df.columns if pd.api.types.is_numeric_dtype(_df[c])]")
             var_list = None
         vl = repr(var_list) if var_list is not None else "_var_list"
-        self.w("print()")
-        self.w("print('The UNIVARIATE Procedure')")
-        self.w("print()")
+        noprint = bool(proc.options.get("noprint"))
+        if not noprint:
+            self.w("print()")
+            self.w("print('The UNIVARIATE Procedure')")
+            self.w("print()")
         self.w("_uni_rows = []")
         self.w(f"for _v in {vl}:")
         self.indent += 1
@@ -4517,35 +4535,36 @@ class CodeGen:
         self.w("'_kurtosis_': _s.kurt() if len(_s) > 3 else float('nan')}")
         self.indent -= 1
         self.w("_uni_rows.append(_urow)")
-        self.w("_fmt = _r._sas_num_fmt")
-        self.w("print(f'Variable: {_v}')")
-        self.w("print('Moments:')")
-        self.w("print(f'  N                     {len(_s)}')")
-        self.w("_mn = _s.mean() if len(_s) else float('nan')")
-        self.w("_sd = _s.std() if len(_s) > 1 else float('nan')")
-        self.w("_se = _s.sem() if len(_s) > 1 else float('nan')")
-        self.w("_vr = _s.var() if len(_s) > 1 else float('nan')")
-        self.w("_sk = _s.skew() if len(_s) > 2 else float('nan')")
-        self.w("_kt = _s.kurt() if len(_s) > 3 else float('nan')")
-        self.w("print(f'  Mean                  {_fmt(_mn)}')")
-        self.w("print(f'  Std Deviation         {_fmt(_sd)}')")
-        self.w("print(f'  Variance              {_fmt(_vr)}')")
-        self.w("print(f'  Skewness              {_fmt(_sk)}')")
-        self.w("print(f'  Kurtosis              {_fmt(_kt)}')")
-        self.w("_mode = _s.mode()")
-        self.w("print(f'  Mode                  ' + (_fmt(float(_mode.iloc[0])) if len(_mode) else '.'))")
-        self.w("print('Quantiles:')")
-        self.w("for _q in (100, 99, 95, 90, 75, 50, 25, 10, 5, 1, 0):")
-        self.indent += 1
-        self.w("_qv = _s.max() if _q == 100 else (_s.min() if _q == 0 else _s.quantile(_q / 100))")
-        self.w("print(f'  {_q:>3}%  {_fmt(float(_qv))}')")
-        self.indent -= 1
-        self.w("_sorted = _s.sort_values()")
-        self.w("print('Extreme Observations (lowest / highest):')")
-        self.w("print('  lowest: ' + ', '.join(_fmt(float(v)) for v in _sorted.head(5).tolist()))")
-        self.w("print('  highest: ' + ', '.join(_fmt(float(v)) for v in _sorted.tail(5).tolist()))")
-        self.w("_r.proc_univariate_normality(_s)")
-        self.w("print()")
+        if not noprint:
+            self.w("_fmt = _r._sas_num_fmt")
+            self.w("print(f'Variable: {_v}')")
+            self.w("print('Moments:')")
+            self.w("print(f'  N                     {len(_s)}')")
+            self.w("_mn = _s.mean() if len(_s) else float('nan')")
+            self.w("_sd = _s.std() if len(_s) > 1 else float('nan')")
+            self.w("_se = _s.sem() if len(_s) > 1 else float('nan')")
+            self.w("_vr = _s.var() if len(_s) > 1 else float('nan')")
+            self.w("_sk = _s.skew() if len(_s) > 2 else float('nan')")
+            self.w("_kt = _s.kurt() if len(_s) > 3 else float('nan')")
+            self.w("print(f'  Mean                  {_fmt(_mn)}')")
+            self.w("print(f'  Std Deviation         {_fmt(_sd)}')")
+            self.w("print(f'  Variance              {_fmt(_vr)}')")
+            self.w("print(f'  Skewness              {_fmt(_sk)}')")
+            self.w("print(f'  Kurtosis              {_fmt(_kt)}')")
+            self.w("_mode = _s.mode()")
+            self.w("print(f'  Mode                  ' + (_fmt(float(_mode.iloc[0])) if len(_mode) else '.'))")
+            self.w("print('Quantiles:')")
+            self.w("for _q in (100, 99, 95, 90, 75, 50, 25, 10, 5, 1, 0):")
+            self.indent += 1
+            self.w("_qv = _s.max() if _q == 100 else (_s.min() if _q == 0 else _s.quantile(_q / 100))")
+            self.w("print(f'  {_q:>3}%  {_fmt(float(_qv))}')")
+            self.indent -= 1
+            self.w("_sorted = _s.sort_values()")
+            self.w("print('Extreme Observations (lowest / highest):')")
+            self.w("print('  lowest: ' + ', '.join(_fmt(float(v)) for v in _sorted.head(5).tolist()))")
+            self.w("print('  highest: ' + ', '.join(_fmt(float(v)) for v in _sorted.tail(5).tolist()))")
+            self.w("_r.proc_univariate_normality(_s)")
+            self.w("print()")
         self.indent -= 1
         output_clause = self._clause(proc, "output")
         if output_clause and output_clause.get("out"):

@@ -630,7 +630,6 @@ def test_argument_count_is_reported_at_compile_time(name, nargs):
 @pytest.mark.parametrize(
     "call,fragment",
     [
-        ("compress('a1b2','12','k')", "COMPRESS"),
         ("scan('a b',1,' ','t')", "SCAN"),
         ("indexw('a b','b',' ','i')", "INDEXW"),
         ("propcase('a b','-')", "PROPCASE"),
