@@ -3662,11 +3662,16 @@ class CodeGen:
         vl = repr(var_list) if var_list is not None else "_var_list"
         class_list = [n for n, _ in class_clause] if class_clause else []
         combos = self._means_combos(proc, class_list) if class_list else [[]]
-        # For CLASS-based output, default also adds the overall (_type_=0) row
-        # unless TYPES/WAYS explicitly controls the combos
+        # For CLASS-based output, default generates ALL subsets of class vars
+        # (_type_ from 0 to 2^n - 1) unless TYPES/WAYS explicitly controls the combos
         has_types_or_ways = any(k in ("types", "ways") for k, _ in proc.clauses)
-        if class_list and not has_types_or_ways and [] not in combos:
-            combos = [[]] + combos
+        if class_list and not has_types_or_ways:
+            # Generate all 2^n subsets in bitmask order (0=overall, ..., full)
+            n_cls = len(class_list)
+            combos = []
+            for bits in range(2 ** n_cls):
+                combo = [class_list[i] for i in range(n_cls) if bits & (1 << (n_cls - 1 - i))]
+                combos.append(combo)
         weight_clause = self._clause(proc, "weight")
         weight_var = weight_clause[0][0] if weight_clause else None
 
