@@ -3811,7 +3811,11 @@ class CodeGen:
         # (_type_ from 0 to 2^n - 1) unless TYPES/WAYS explicitly controls the combos.
         # BY-only mode: no all-subsets, just the one full grouping.
         has_types_or_ways = any(k in ("types", "ways") for k, _ in proc.clauses)
-        if class_list and not has_types_or_ways and not by_only_mode:
+        nway = "nway" in (proc.options or {})
+        if class_list and nway:
+            # NWAY: only the full combination of all CLASS variables
+            combos = [class_list]
+        elif class_list and not has_types_or_ways and not by_only_mode:
             # Generate all 2^n subsets in bitmask order (0=overall, ..., full)
             n_cls = len(class_list)
             combos = []
