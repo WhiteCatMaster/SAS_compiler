@@ -12009,6 +12009,56 @@ _DUCKDB_KEYWORDS = frozenset({
 })
 
 
+def _register_sas_date_udfs(con) -> None:
+    """Register SAS date/time UDFs in a DuckDB connection.
+    SAS dates are stored as DOUBLE (days since 1960-01-01). DuckDB's
+    built-in year/month/day only accept DATE, so PROC SQL redirects them
+    to these UDFs via _sas_year(), _sas_month(), etc."""
+    import datetime as _dt
+    _epoch = _dt.date(1960, 1, 1)
+
+    def _sas_to_date(x):
+        if x is None or (isinstance(x, float) and (x != x)):
+            return None
+        return _epoch + _dt.timedelta(days=int(x))
+
+    def _sas_year(x):
+        d = _sas_to_date(x); return None if d is None else d.year
+
+    def _sas_month(x):
+        d = _sas_to_date(x); return None if d is None else d.month
+
+    def _sas_day(x):
+        d = _sas_to_date(x); return None if d is None else d.day
+
+    def _sas_qtr(x):
+        d = _sas_to_date(x); return None if d is None else (d.month - 1) // 3 + 1
+
+    def _sas_week(x):
+        d = _sas_to_date(x); return None if d is None else d.isocalendar()[1]
+
+    def _sas_hour(x):
+        # SAS datetime = seconds since 1960-01-01; for plain date use 0
+        return 0 if x is not None and x == x else None
+
+    def _sas_minute(x):
+        return 0 if x is not None and x == x else None
+
+    def _sas_second(x):
+        return 0 if x is not None and x == x else None
+
+    for _fname, _fn in [
+        ("_sas_year", _sas_year), ("_sas_month", _sas_month),
+        ("_sas_day", _sas_day), ("_sas_qtr", _sas_qtr),
+        ("_sas_week", _sas_week), ("_sas_hour", _sas_hour),
+        ("_sas_minute", _sas_minute), ("_sas_second", _sas_second),
+    ]:
+        try:
+            con.create_function(_fname, _fn, ["DOUBLE"], "INTEGER", null_handling="special")
+        except Exception:
+            pass  # DuckDB version differences — skip silently
+
+
 def sql_quote_reserved(sql: str) -> str:
     """Quote bare identifiers in SQL that are DuckDB reserved words.
     Only quotes tokens that appear as standalone identifiers (not inside

@@ -2984,6 +2984,9 @@ class CodeGen:
             if m2:
                 dml_tables.add(m2.group(1).lower())
         self.w("_con = duckdb.connect()")
+        # Register SAS date/time UDFs for PROC SQL: SAS dates are DOUBLE (days
+        # since 1960-01-01). DuckDB's built-in year/month/day only accept DATE.
+        self.w("_r._register_sas_date_udfs(_con)")
         self.w("_dml_tables = " + repr(dml_tables))
         # Register all DataFrames under a private name, then expose them either
         # as a table (DML target) or a view (read-only).
@@ -3067,6 +3070,15 @@ class CodeGen:
             clean_stmt = re.sub(r"(?i)\bstrip\s*\(", "trim(", clean_stmt)
             clean_stmt = re.sub(r"(?i)\bcompbl\s*\(", "regexp_replace(", clean_stmt)
             clean_stmt = re.sub(r"(?i)\bindex\s*\(", "instr(", clean_stmt)
+            # SAS date/datetime functions called on DOUBLE (SAS date = days
+            # since 1960-01-01) → redirect to registered SAS UDFs
+            for _sas_dfn in ("year", "month", "day", "qtr", "week",
+                              "hour", "minute", "second"):
+                clean_stmt = re.sub(
+                    r"(?i)\b" + _sas_dfn + r"\s*\(",
+                    f"_sas_{_sas_dfn}(",
+                    clean_stmt,
+                )
             # SAS-specific CALCULATED keyword (references a column alias
             # in WHERE/HAVING) is not supported by DuckDB; strip it
             clean_stmt = re.sub(r"(?i)\bcalculated\b\s*", "", clean_stmt)
