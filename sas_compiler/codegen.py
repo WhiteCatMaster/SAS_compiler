@@ -1027,8 +1027,8 @@ class CodeGen:
         elif isinstance(s, A.SetStmt):
             self._gen_nested_set(s)
         elif isinstance(s, (A.ArrayStmt, A.RetainStmt, A.DropStmt, A.KeepStmt,
-                             A.LengthStmt, A.FormatStmt, A.InformatStmt, A.LabelStmt,
-                             A.AttribStmt, A.ByStmt)):
+                             A.RenameStmt, A.LengthStmt, A.FormatStmt, A.InformatStmt,
+                             A.LabelStmt, A.AttribStmt, A.ByStmt)):
             pass  # declarative; only meaningful at top level, already handled there
         elif isinstance(s, A.GotoStmt):
             self.w(f"raise _r._GotoLabel({s.label!r})")
@@ -1669,6 +1669,7 @@ class CodeGen:
         retains: list = []
         drops: set = set()
         keeps: set = set()
+        renames: dict = {}  # {old_name: new_name} from RENAME statement
         lengths: dict = {}
         formats: dict = {}
         labels: dict = {}
@@ -1688,6 +1689,8 @@ class CodeGen:
                 arrays[s.name] = s
             elif isinstance(s, A.RetainStmt):
                 retains.extend(s.entries)
+            elif isinstance(s, A.RenameStmt):
+                renames.update(dict(s.pairs))
             elif isinstance(s, A.DropStmt):
                 drops.update(s.vars)
             elif isinstance(s, A.KeepStmt):
@@ -2103,7 +2106,7 @@ class CodeGen:
         for (name, opts, db_info) in ds.outputs:
             keep_list = sorted(keeps | set(opts.get("keep") or []))
             drop_list = sorted(drops | set(opts.get("drop") or []) | (auto_drop - keeps))
-            rename_map = opts.get("rename") or {}
+            rename_map = {**renames, **(opts.get("rename") or {})}
             self.w(
                 f"_df = _r.finalize_dataset(_out_rows[{name!r}], "
                 f"keep={keep_list!r} or None, drop={drop_list!r} or None, "
@@ -3864,7 +3867,7 @@ class CodeGen:
             self.indent += 1
             self.w("_d2 = {}")
             for cls in class_list:
-                self.w(f"if {cls!r} in _r2: _d2[{cls!r}] = _r2[{cls!r}]")
+                self.w(f"_d2[{cls!r}] = _r2.get({cls!r})")
             self.w("_d2['Variable'] = _v2")
             for stat, lbl in zip(stat_names, stat_labels):
                 self.w(f"_d2[{lbl!r}] = _r2.get(_v2 + '_{stat}')")

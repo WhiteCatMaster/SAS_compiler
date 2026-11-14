@@ -616,6 +616,7 @@ class Parser:
             "by": self._parse_by,
             "array": self._parse_array,
             "retain": self._parse_retain,
+            "rename": self._parse_rename,
             "drop": self._parse_drop,
             "keep": self._parse_keep,
             "length": self._parse_length,
@@ -1087,6 +1088,21 @@ class Parser:
                 self.advance()
         self.skip_to_semi()
         return A.RetainStmt(entries=entries)
+
+    def _parse_rename(self):
+        self.advance()  # consume 'rename'
+        pairs = []
+        while self.peek().type == TokType.IDENT:
+            old = self.advance().value.lower()
+            if self.peek().type == TokType.OP and self.peek().value == "=":
+                self.advance()  # consume '='
+                if self.peek().type == TokType.IDENT:
+                    new = self.advance().value.lower()
+                    pairs.append((old, new))
+            else:
+                break
+        self.skip_to_semi()
+        return A.RenameStmt(pairs=pairs)
 
     def _parse_drop(self):
         self.advance()

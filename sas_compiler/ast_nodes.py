@@ -157,6 +157,11 @@ class RetainStmt(Stmt):
 
 
 @dataclass
+class RenameStmt(Stmt):
+    pairs: list  # [(old_name, new_name)]
+
+
+@dataclass
 class DropStmt(Stmt):
     vars: list
 
