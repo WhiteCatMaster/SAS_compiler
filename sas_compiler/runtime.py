@@ -12250,6 +12250,89 @@ def db_rename_table(libref: str, old: str, new: str):
 
 
 # ---------------- statistical PROCs (GLM / FASTCLUS) ----------------
+def _proc_glm_print_sas(model, y: str, xs: list, class_vars: list, sub, X):
+    """Print PROC GLM output in SAS tabular format."""
+    import math as _math
+
+    n = int(model.nobs)
+    df_model = int(model.df_model)
+    df_error = int(model.df_resid)
+    df_total = df_model + df_error
+    ss_model = float(model.ess)
+    ss_error = float(model.ssr)
+    ss_total = ss_model + ss_error
+    ms_model = ss_model / df_model if df_model else float("nan")
+    ms_error = ss_error / df_error if df_error else float("nan")
+    f_val = float(model.fvalue) if hasattr(model, "fvalue") else float("nan")
+    f_pval = float(model.f_pvalue) if hasattr(model, "f_pvalue") else float("nan")
+    rmse = float(model.mse_resid ** 0.5) if hasattr(model, "mse_resid") and model.mse_resid >= 0 else float("nan")
+    dep_mean = float(sub[y].mean())
+    cv = (rmse / dep_mean * 100) if dep_mean != 0 else float("nan")
+    r2 = float(model.rsquared)
+    adj_r2 = float(model.rsquared_adj)
+
+    def _fmtp(p):
+        if _math.isnan(p) or _math.isinf(p):
+            return "."
+        if p < 0.0001:
+            return "<.0001"
+        return f"{p:.4f}"
+
+    def _fmtv(v, w=14, prec=7):
+        if _math.isnan(v) or _math.isinf(v):
+            return ".".rjust(w)
+        return f"{v:.{prec}f}".rjust(w)
+
+    # Class Level Information
+    if class_vars:
+        print()
+        print("                             The GLM Procedure")
+        print()
+        print("                           Class Level Information")
+        print()
+        print(f"{'Class':<12}{'Levels':>8}    Values")
+        for cv_name in class_vars:
+            levels = sorted(sub[cv_name].dropna().unique(), key=str)
+            print(f"{cv_name:<12}{len(levels):>8}    {' '.join(str(v) for v in levels)}")
+    print()
+    print(f"Number of Observations Read{n:>14}")
+    print(f"Number of Observations Used{n:>14}")
+    print()
+    print("                             The GLM Procedure")
+    print()
+    print(f"Dependent Variable: {y}")
+    print()
+    print(f"{'Source':<16}{'DF':>6}{'Sum of Squares':>18}{'Mean Square':>14}{'F Value':>10}{'Pr > F':>10}")
+    print(f"{'Model':<16}{df_model:>6}{_fmtv(ss_model, 18, 7)}{_fmtv(ms_model, 14, 7)}{f_val:>10.2f}{_fmtp(f_pval):>10}")
+    print(f"{'Error':<16}{df_error:>6}{_fmtv(ss_error, 18, 7)}{_fmtv(ms_error, 14, 7)}")
+    print(f"{'Corrected Total':<16}{df_total:>6}{_fmtv(ss_total, 18, 7)}")
+    print()
+    print(f"{'Root MSE':<20}{rmse:>14.5f}    {'R-Square':<12}{r2:.4f}")
+    print(f"{'Dependent Mean':<20}{dep_mean:>14.5f}    {'Adj R-Sq':<12}{adj_r2:.4f}")
+    if not _math.isnan(cv):
+        print(f"{'Coeff Var':<20}{cv:>14.5f}")
+    print()
+    # Parameter Estimates
+    print("                             The GLM Procedure")
+    print()
+    print(f"Dependent Variable: {y}")
+    print()
+    print(f"{'':22}{'Standard':>18}")
+    print(f"{'Parameter':<22}{'Estimate':>14}{'Error':>14}{'t Value':>10}{'Pr > |t|':>12}")
+    params = model.params
+    bse = model.bse
+    tvalues = model.tvalues
+    pvalues = model.pvalues
+    for pname in params.index:
+        label = "Intercept" if pname == "const" else pname
+        b = float(params[pname])
+        se = float(bse[pname])
+        t = float(tvalues[pname])
+        p = float(pvalues[pname])
+        print(f"{label:<22}{b:>14.8f}{se:>14.5f}{t:>10.2f}{_fmtp(p):>12}")
+    print()
+
+
 def proc_glm_fit(df: pd.DataFrame, y: str, xs: list, class_vars: list | None = None,
                   out_stats: dict | None = None):
     """Fit an OLS model (statsmodels) like proc_reg_fit, but variables
@@ -12260,7 +12343,7 @@ def proc_glm_fit(df: pd.DataFrame, y: str, xs: list, class_vars: list | None = N
     sub, X = _build_class_design_matrix(df, y, xs, class_vars)
 
     model = sm.OLS(sub[y], X).fit()
-    print(model.summary())
+    _proc_glm_print_sas(model, y, xs, class_vars or [], sub, X)
     if not out_stats:
         return None
     result = df.loc[sub.index].copy()
