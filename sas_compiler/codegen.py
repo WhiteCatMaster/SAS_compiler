@@ -3075,18 +3075,29 @@ class CodeGen:
                 )
                 self.w(f"_r.{store}[{key!r}] = {{'values': {{{pairs}}}, 'char_ranges': [{char_ranges}], 'other': {other_label!r}}}")
             else:
-                parts = []
-                for item in entries:
-                    if len(item) == 5:
-                        lo, hi, lbl, lo_excl, hi_excl = item
-                        parts.append(
-                            f"({self._num_lit(lo)}, {self._num_lit(hi)}, {lbl!r}, {bool(lo_excl)!r}, {bool(hi_excl)!r})"
-                        )
+                # INVALUE with char keys: ("Low", "1") → values dict
+                char_vals = {item[0]: item[1] for item in entries if len(item) == 2 and isinstance(item[0], str)}
+                range_items = [item for item in entries if not (len(item) == 2 and isinstance(item[0], str))]
+                if char_vals and not range_items:
+                    pairs = ", ".join(f"{k!r}: {v!r}" for k, v in char_vals.items())
+                    self.w(f"_r.{store}[{key!r}] = {{'values': {{{pairs}}}, 'other': {other_label!r}}}")
+                else:
+                    parts = []
+                    for item in range_items:
+                        if len(item) == 5:
+                            lo, hi, lbl, lo_excl, hi_excl = item
+                            parts.append(
+                                f"({self._num_lit(lo)}, {self._num_lit(hi)}, {lbl!r}, {bool(lo_excl)!r}, {bool(hi_excl)!r})"
+                            )
+                        else:
+                            lo, hi, lbl = item
+                            parts.append(f"({self._num_lit(lo)}, {self._num_lit(hi)}, {lbl!r})")
+                    ranges = ", ".join(parts)
+                    if char_vals:
+                        char_pairs = ", ".join(f"{k!r}: {v!r}" for k, v in char_vals.items())
+                        self.w(f"_r.{store}[{key!r}] = {{'ranges': [{ranges}], 'values': {{{char_pairs}}}, 'other': {other_label!r}}}")
                     else:
-                        lo, hi, lbl = item
-                        parts.append(f"({self._num_lit(lo)}, {self._num_lit(hi)}, {lbl!r})")
-                ranges = ", ".join(parts)
-                self.w(f"_r.{store}[{key!r}] = {{'ranges': [{ranges}], 'other': {other_label!r}}}")
+                        self.w(f"_r.{store}[{key!r}] = {{'ranges': [{ranges}], 'other': {other_label!r}}}")
 
     # DuckDB SQL keywords that conflict with SAS variable/dataset names
     _DUCKDB_RESERVED = frozenset({

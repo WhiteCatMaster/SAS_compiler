@@ -1185,7 +1185,8 @@ def right(s):
 
 def compress(s, chars=None, modifier=None):
     s = _char_arg(s)
-    char_set = set(_char_arg(chars)) if chars is not None else set()
+    # Use sas_text (not _char_arg) so " " is not collapsed to empty by is_missing
+    char_set = set(sas_text(chars)) if chars is not None else set()
     keep_mode = False
     if modifier is not None:
         mod = _char_arg(modifier).lower()
@@ -3353,23 +3354,31 @@ def input_(s, informat=None):
         ikey = informat.strip().rstrip(".")
         entry = USER_INFORMATS.get(ikey.lower())
         if entry is not None:
-            try:
-                v = float(t)
-            except ValueError:
-                v = None
             result = None
-            if v is not None:
-                for item in entry.get("ranges", []):
-                    if len(item) == 5:
-                        lo, hi, lbl, lo_excl, hi_excl = item
-                    else:
-                        lo, hi, lbl = item
-                        lo_excl = hi_excl = False
-                    lo_ok = (v > lo) if lo_excl else (v >= lo)
-                    hi_ok = (v < hi) if hi_excl else (v <= hi)
-                    if lo_ok and hi_ok:
-                        result = lbl
-                        break
+            # INVALUE with char keys (e.g. invalue myinf "Low"=1 "Mid"=2)
+            char_values = entry.get("values", {})
+            if char_values:
+                result = char_values.get(t.rstrip())
+                if result is None:
+                    result = char_values.get(t)
+            # Also try numeric range lookup
+            if result is None:
+                try:
+                    v = float(t)
+                except ValueError:
+                    v = None
+                if v is not None:
+                    for item in entry.get("ranges", []):
+                        if len(item) == 5:
+                            lo, hi, lbl, lo_excl, hi_excl = item
+                        else:
+                            lo, hi, lbl = item
+                            lo_excl = hi_excl = False
+                        lo_ok = (v > lo) if lo_excl else (v >= lo)
+                        hi_ok = (v < hi) if hi_excl else (v <= hi)
+                        if lo_ok and hi_ok:
+                            result = lbl
+                            break
             if result is None:
                 result = entry.get("other")
             if result is None:

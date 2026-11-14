@@ -4681,9 +4681,22 @@ class Parser:
                     self.advance()
                     if self.peek().type == TokType.OP and self.peek().value == "=":
                         self.advance()
-                    other_label = self.advance().value if self.peek().type == TokType.STRING else ""
+                    if self.peek().type in (TokType.STRING, TokType.NUMBER):
+                        other_label = self.advance().value
+                    else:
+                        other_label = ""
                     continue
-                if is_char:
+                # INVALUE with char keys but no $ prefix: "Low"=1 "Mid"=2
+                if is_invalue and not is_char and self.peek().type == TokType.STRING:
+                    lo_str = self.advance().value
+                    if self.peek().type == TokType.OP and self.peek().value == "=":
+                        self.advance()
+                    if self.peek().type in (TokType.NUMBER, TokType.STRING):
+                        label = self.advance().value
+                    else:
+                        label = ""
+                    entries.append((lo_str, label))
+                elif is_char:
                     if self.peek().type == TokType.STRING:
                         lo_str = self.advance().value
                         # Check for range: 'lo'-'hi'
