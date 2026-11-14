@@ -4435,6 +4435,7 @@ def iter_update_by(named_dfs, by_vars):
         merged: dict = {}
         for v in by_vars:
             merged[v] = key[by_vars.index(v)]
+        transaction_present = False
         for idx, (name, g, in_flag) in enumerate(grouped):
             rows_for_key = g.get(key)
             present = rows_for_key is not None
@@ -4442,6 +4443,7 @@ def iter_update_by(named_dfs, by_vars):
                 if idx == 0:
                     merged.update(rows_for_key[-1])
                 else:
+                    transaction_present = True
                     for trow in rows_for_key:
                         for col, val in trow.items():
                             if col in by_vars:
@@ -4452,7 +4454,10 @@ def iter_update_by(named_dfs, by_vars):
                 merged[in_flag] = 1.0 if present else 0.0
         prev_key = sorted_keys[i - 1] if i > 0 else None
         next_key = sorted_keys[i + 1] if i < n - 1 else None
-        yield merged, _by_first_last_flags(prev_key, key, next_key, by_vars)
+        flags = _by_first_last_flags(prev_key, key, next_key, by_vars)
+        # Embed _iorc_ in merged so the PDV loop can pick it up via pdv.update(_row)
+        merged["_iorc_"] = 0 if transaction_present else 70010
+        yield merged, flags
 
 
 def iter_once():
