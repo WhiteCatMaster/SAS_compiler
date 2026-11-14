@@ -605,6 +605,7 @@ def _lookup_user_format(fmt_name: str, value):
         v = float(value)
     except (TypeError, ValueError):
         return entry.get("other")
+    is_picture = entry.get("picture", False)
     for item in entry["ranges"]:
         # Ranges are stored as (lo, hi, label) or
         # (lo, hi, label, lo_excl, hi_excl) when the PROC FORMAT source
@@ -617,8 +618,63 @@ def _lookup_user_format(fmt_name: str, value):
         lo_ok = (v > lo) if lo_excl else (v >= lo)
         hi_ok = (v < hi) if hi_excl else (v <= hi)
         if lo_ok and hi_ok:
+            if is_picture:
+                return _apply_picture_template(v, label)
             return label
-    return entry.get("other")
+    other = entry.get("other")
+    if other and is_picture:
+        return _apply_picture_template(v, other)
+    return other
+
+
+def _apply_picture_template(value: float, template: str) -> str:
+    """Apply a SAS PICTURE format template to a numeric value.
+
+    SAS picture template rules:
+    - '9' = fill with digit (or space if no digit at that position)
+    - '0' = fill with digit (or '0' if no digit at that position, zero-fills)
+    - other chars = literals copied as-is
+    The result is right-aligned within the template width.
+    """
+    if not template:
+        return str(value)
+    # Count digit positions (9 or 0) in template
+    neg = value < 0
+    abs_val = abs(value)
+    # Build digit string from integer part (SAS PICTURE only handles integers by default)
+    int_val = int(round(abs_val))
+    digits = str(int_val)
+    # Build output by filling template right-to-left with digits
+    result = []
+    digit_positions = [i for i, ch in enumerate(template) if ch in ('9', '0')]
+    # Fill digit positions right-to-left
+    d_idx = len(digits) - 1
+    for pos in reversed(digit_positions):
+        if d_idx >= 0:
+            result.append((pos, digits[d_idx]))
+            d_idx -= 1
+        else:
+            # '0' zero-fills, '9' space-fills
+            fill = '0' if template[pos] == '0' else ' '
+            result.append((pos, fill))
+    # Build final string
+    out = list(template)
+    for pos, ch in result:
+        out[pos] = ch
+    # Replace unfilled '9' and '0' with space/'0'
+    for i, ch in enumerate(out):
+        if ch == '9':
+            out[i] = ' '
+        elif ch == '0':
+            out[i] = '0'
+    s = ''.join(out)
+    # If negative, replace leading space with '-'
+    if neg:
+        for i, ch in enumerate(s):
+            if ch == ' ':
+                s = s[:i] + '-' + s[i+1:]
+                break
+    return s
 
 
 def fmtinfo(fmt_name: str, item: str) -> str:

@@ -4605,7 +4605,8 @@ class Parser:
         clauses = []
         while not self.at_eof() and not self.is_kw("run") and not self.is_kw("quit") and not self.is_kw("data") and not self.is_kw("proc"):
             is_invalue = self.is_kw("invalue")
-            if not self.is_kw("value") and not is_invalue:
+            is_picture = self.is_kw("picture")
+            if not self.is_kw("value") and not is_invalue and not is_picture:
                 self.skip_to_semi()
                 continue
             self.advance()
@@ -4691,7 +4692,7 @@ class Parser:
                     for lo, hi, lo_excl, hi_excl in bounds:
                         entries.append((lo, hi, label, lo_excl, hi_excl))
             self.skip_to_semi()
-            kind = "invalue" if is_invalue else "value"
+            kind = "invalue" if is_invalue else ("picture" if is_picture else "value")
             clauses.append((kind, is_char, fmtname, entries, other_label))
         if self.is_kw("run") or self.is_kw("quit"):
             self.advance()

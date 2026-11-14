@@ -2950,6 +2950,20 @@ class CodeGen:
             (kind, is_char, fmtname, entries, other_label) = clause
             key = ("$" if is_char else "") + fmtname
             store = "USER_INFORMATS" if kind == "invalue" else "USER_FORMATS"
+            if kind == "picture":
+                parts = []
+                for item in entries:
+                    if len(item) == 5:
+                        lo, hi, lbl, lo_excl, hi_excl = item
+                        parts.append(
+                            f"({self._num_lit(lo)}, {self._num_lit(hi)}, {lbl!r}, {bool(lo_excl)!r}, {bool(hi_excl)!r})"
+                        )
+                    else:
+                        lo, hi, lbl = item[:3]
+                        parts.append(f"({self._num_lit(lo)}, {self._num_lit(hi)}, {lbl!r})")
+                ranges = ", ".join(parts)
+                self.w(f"_r.USER_FORMATS[{key!r}] = {{'ranges': [{ranges}], 'other': {other_label!r}, 'picture': True}}")
+                continue
             if is_char:
                 exact_entries = [(v, lbl) for e in entries
                                  if e[0] != "__char_range__"
