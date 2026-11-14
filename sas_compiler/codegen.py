@@ -4624,7 +4624,10 @@ class CodeGen:
                     rename_map_code_parts.append(f"{internal!r}: {aliases[0]!r}")
             if rename_map_code_parts:
                 rename_map_literal = "{" + ", ".join(rename_map_code_parts) + "}"
+                # Keep only the user-named columns, dropping internal _xxx_ ones
+                kept_cols = [aliases[0] for _, _, aliases in stat_entries if aliases]
                 self.w(f"_uni_df = pd.DataFrame(_uni_rows).rename(columns={rename_map_literal})")
+                self.w(f"_uni_df = _uni_df[[c for c in {kept_cols!r} if c in _uni_df.columns]]")
             else:
                 self.w("_uni_df = pd.DataFrame(_uni_rows)")
             self._store_out(output_clause.get("out_raw"), out, "_uni_df")
