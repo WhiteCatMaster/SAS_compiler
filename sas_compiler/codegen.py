@@ -2042,6 +2042,7 @@ class CodeGen:
         self.indent += 1
         self.w("_rownum += 1")
         self.w("pdv['_n_'] = float(_rownum)")
+        self.w("pdv['_error_'] = 0")
         self.w("pdv.update(_row)")
         if set_end_var:
             self.w(f"pdv[{set_end_var!r}] = 1.0 if _rownum >= _set_total_rows else 0.0")
@@ -2121,7 +2122,7 @@ class CodeGen:
                         in_flag_vars.add(flag)
         auto_drop = (
             {f"first_{v}" for v in by_vars} | {f"last_{v}" for v in by_vars}
-            | self.hidden_vars | temp_array_vars | {"_n_", "_iorc_", "_infile_"}
+            | self.hidden_vars | temp_array_vars | {"_n_", "_iorc_", "_infile_", "_error_"}
             | in_flag_vars
         )
         last_name = None
@@ -2309,15 +2310,20 @@ class CodeGen:
                 if item[0] == "hold_all":
                     hold_all = True
 
+        _error_flag = [0]  # mutable so inner func can set it
+
         def _parse_field(raw, name, is_char):
             if is_char:
                 return raw
             informat = informat_map.get(name.lower())
             if informat:
                 return _rt.input_(raw, informat + "9.")
+            if raw == "" or raw == ".":
+                return float("nan")
             try:
                 val = float(raw)
             except ValueError:
+                _error_flag[0] = 1
                 val = float("nan")
             if val in (float("inf"), float("-inf")):
                 val = float("nan")
@@ -2331,6 +2337,7 @@ class CodeGen:
         if has_col_ptr:
             # Column-pointer mode: use column positions from ptr_abs/ptr_rel items
             for line in datalines.lines:
+                _error_flag[0] = 0
                 row = {"_infile_": line}
                 col = 0
                 cur_lines = [line]
@@ -2367,6 +2374,7 @@ class CodeGen:
                                 row[name] = _parse_field(raw_stripped, name, is_char)
                         else:
                             row[name] = _parse_field(raw_stripped, name, is_char)
+                row["_error_"] = _error_flag[0]
                 rows.append(row)
         elif hold_all:
             # @@ mode: flatten all tokens, produce one row per INPUT call
@@ -2375,11 +2383,13 @@ class CodeGen:
                 all_tokens.extend(line.split())
             pos = 0
             while pos < len(all_tokens):
+                _error_flag[0] = 0
                 row = {}
                 for name, is_char in inp.vars:
                     raw = all_tokens[pos] if pos < len(all_tokens) else ""
                     pos += 1
                     row[name] = _parse_field(raw, name, is_char)
+                row["_error_"] = _error_flag[0]
                 rows.append(row)
         elif lines_per_row > 1:
             # Multi-line input: group lines N at a time
@@ -2389,6 +2399,7 @@ class CodeGen:
                 # Build a flattened token list split at line boundaries
                 group_lines = [g.split() for g in group]
                 # Match vars to their line group based on newline markers
+                _error_flag[0] = 0
                 row = {"_infile_": group[0] if group else ""}
                 line_idx = 0
                 field_idx = 0
@@ -2402,6 +2413,7 @@ class CodeGen:
                         raw = fields_on_line[field_idx] if field_idx < len(fields_on_line) else ""
                         field_idx += 1
                         row[name] = _parse_field(raw, name, is_char)
+                row["_error_"] = _error_flag[0]
                 rows.append(row)
         else:
             for line in datalines.lines:
@@ -2413,10 +2425,12 @@ class CodeGen:
                         fields = line.split(dlm)
                 else:
                     fields = line.split()
+                _error_flag[0] = 0
                 row = {"_infile_": line}
                 for i, (name, is_char) in enumerate(inp.vars):
                     raw = fields[i].strip() if i < len(fields) else ""
                     row[name] = _parse_field(raw, name, is_char)
+                row["_error_"] = _error_flag[0]
                 rows.append(row)
         return rows
 
