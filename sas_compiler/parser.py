@@ -4650,18 +4650,23 @@ class Parser:
                     else:
                         self.advance()
                 else:
-                    lo, lo_excl = self._parse_format_bound()
-                    hi, hi_excl = lo, lo_excl
-                    if self.peek().type == TokType.OP and self.peek().value == "-":
-                        self.advance()
-                        if self.peek().type == TokType.OP and self.peek().value in ("<", ">"):
-                            hi_excl = True
+                    # Collect comma-separated ranges: 1,2,3 = 'x' or 1-3,5 = 'x'
+                    bounds = []
+                    while True:
+                        lo, lo_excl = self._parse_format_bound()
+                        hi, hi_excl = lo, lo_excl
+                        if self.peek().type == TokType.OP and self.peek().value == "-":
                             self.advance()
-                        hi, hi_excl2 = self._parse_format_bound()
-                        # A '<' glued to the upper bound (e.g. `-<50000`)
-                        # is already captured either here or inside the
-                        # bound parser; OR the flags together.
-                        hi_excl = hi_excl or hi_excl2
+                            if self.peek().type == TokType.OP and self.peek().value in ("<", ">"):
+                                hi_excl = True
+                                self.advance()
+                            hi, hi_excl2 = self._parse_format_bound()
+                            hi_excl = hi_excl or hi_excl2
+                        bounds.append((lo, hi, lo_excl, hi_excl))
+                        if self.peek().type == TokType.COMMA:
+                            self.advance()  # consume ',' and loop for next value
+                        else:
+                            break
                     if self.peek().type == TokType.OP and self.peek().value == "=":
                         self.advance()
                     if self.peek().type == TokType.STRING:
@@ -4671,11 +4676,10 @@ class Parser:
                     else:
                         label = ""
                     if label == "" and self.peek().type not in (TokType.SEMI, TokType.EOF):
-                        # No label found (e.g. a stray token where one was
-                        # expected): consume one token so this loop always
-                        # makes progress instead of potentially spinning.
+                        # No label found: consume one token to avoid spinning.
                         self.advance()
-                    entries.append((lo, hi, label, lo_excl, hi_excl))
+                    for lo, hi, lo_excl, hi_excl in bounds:
+                        entries.append((lo, hi, label, lo_excl, hi_excl))
             self.skip_to_semi()
             kind = "invalue" if is_invalue else "value"
             clauses.append((kind, is_char, fmtname, entries, other_label))
