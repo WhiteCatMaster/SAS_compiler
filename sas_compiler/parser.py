@@ -63,6 +63,21 @@ _INFILE_FLAGS = frozenset({"dsd", "truncover", "missover"})
 # effect; other OPTIONS names are not silently accepted.
 _GLOBAL_OPTIONS = frozenset({"cmplib"})
 
+# Common SAS OPTIONS that are silently accepted (not implemented but not errors)
+_KNOWN_IGNORED_OPTIONS = frozenset({
+    "missing", "nodate", "date", "nonumber", "number", "nocenter", "center",
+    "pagesize", "ps", "linesize", "ls", "noprint", "print",
+    "notes", "nonotes", "source", "nosource", "source2", "nosource2",
+    "label", "nolabel", "formchar", "symbolgen", "nosymbolgen",
+    "mprint", "nomprint", "mlogic", "nomlogic", "mfile", "nomfile",
+    "obs", "firstobs", "errors", "pageno",
+    "compress", "nocompress", "remerge", "noremerge", "dkricond", "dkrocond",
+    "msglevel", "fmterr", "nofmterr", "varinitchk", "novarinitchk",
+    "cleanup", "nocleanup", "emailsys", "emailhost", "emailport",
+    "xsync", "noxsync", "xwait", "noxwait", "xcmd", "noxcmd",
+    "locale", "encoding", "datastmtchk",
+})
+
 # SAS epoch: date literals ('01JAN2010'd) count days since 1960-01-01.
 _SAS_EPOCH_ORD = _date(1960, 1, 1).toordinal()
 _MONTH_ABBR = {
@@ -306,25 +321,38 @@ class Parser:
         while self.peek().type not in (TokType.SEMI, TokType.EOF):
             token = self.peek()
             if token.type != TokType.IDENT:
-                raise self._err(
-                    f"unsupported global option token {token.value!r}; "
-                    "only OPTIONS CMPLIB= is supported",
-                    token.pos,
-                )
+                # Skip unknown token
+                self.advance()
+                continue
             if self.peek(1).type != TokType.OP or self.peek(1).value != "=":
-                raise self._err(
-                    f"unsupported global option {token.value.upper()}; "
-                    "only OPTIONS CMPLIB= is supported",
-                    token.pos,
-                )
+                # Boolean option like NODATE/NONOTES — skip known, reject unknown
+                opt_name = token.value.lower()
+                # Strip leading NO prefix to check base name
+                base = opt_name[2:] if opt_name.startswith("no") else opt_name
+                if base not in _KNOWN_IGNORED_OPTIONS and opt_name not in _KNOWN_IGNORED_OPTIONS:
+                    raise self._err(
+                        f"unsupported global option {opt_name.upper()}; "
+                        "only OPTIONS CMPLIB= is supported",
+                        token.pos,
+                    )
+                self.advance()
+                continue
             key = self.advance().value.lower()
             self.advance()  # '='
             if key not in _GLOBAL_OPTIONS:
-                raise self._err(
-                    f"unsupported global option {key.upper()}=; "
-                    "only OPTIONS CMPLIB= is supported",
-                    token.pos,
-                )
+                if key not in _KNOWN_IGNORED_OPTIONS:
+                    raise self._err(
+                        f"unsupported global option {key.upper()}=; "
+                        "only OPTIONS CMPLIB= is supported",
+                        token.pos,
+                    )
+                # Known-but-ignored option — consume its value and skip
+                if self.peek().type not in (TokType.SEMI, TokType.EOF):
+                    if self.peek().type == TokType.IDENT:
+                        self._read_dotted_name()
+                    else:
+                        self.advance()
+                continue
             if self.peek().type in (TokType.SEMI, TokType.EOF):
                 raise self._err(
                     f"global option {key.upper()}= requires a value", token.pos
