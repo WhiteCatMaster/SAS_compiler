@@ -3051,6 +3051,9 @@ class CodeGen:
                         self.w(f"print(f'warning: could not stage {lib}.{tbl}: ' + str(_e))")
                         self.indent -= 1
         for _, stmt in proc.clauses:
+            # Skip SAS-only display statements that aren't SQL
+            if re.match(r"(?i)\s*(title|footnote)\b", stmt):
+                continue
             # Strip work. prefix so DuckDB finds tables registered without it
             clean_stmt = re.sub(r"(?i)\bwork\.", "", stmt)
             # Convert double-quoted string literals to single-quoted (SAS allows
