@@ -2996,10 +2996,16 @@ class CodeGen:
                     self.indent -= 1
                     self.w("_res = None")
                 else:
-                    # Single value
+                    # Single value — check for SEPARATED BY
                     var1 = var_list[0] if var_list else "tmp"
-                    self.w(f"_into_res = _con.execute({clean_stmt!r}).fetchone()")
-                    self.w(f"if _into_res: _MACRO_SESSION.set_var({var1!r}, _r.sas_str(_into_res[0]).strip())")
+                    m_sep = re.search(r"(?i)\bseparated\s+by\s+(\"[^\"]*\"|'[^']*'|\S+)", into_clause)
+                    if m_sep:
+                        sep_raw = m_sep.group(1).strip("\"'")
+                        self.w(f"_into_res = _con.execute({clean_stmt!r}).fetchall()")
+                        self.w(f"_MACRO_SESSION.set_var({var1!r}, {sep_raw!r}.join(_r.sas_str(r[0]).strip() for r in _into_res))")
+                    else:
+                        self.w(f"_into_res = _con.execute({clean_stmt!r}).fetchone()")
+                        self.w(f"if _into_res: _MACRO_SESSION.set_var({var1!r}, _r.sas_str(_into_res[0]).strip())")
                     self.w("_res = None")
                 continue  # skip the default _res = _con.execute(...)
             m = re.match(r"(?is)^\s*create\s+table\s+([A-Za-z_][A-Za-z0-9_.]*)\s+as\s+(select.*)$", stmt)
