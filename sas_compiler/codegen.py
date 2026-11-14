@@ -1311,6 +1311,9 @@ class CodeGen:
                 self.loop_stack.pop()
             self.w(f"{v} = {v} + {by}")
             self.indent -= 1
+            # After the loop, SAS sets the index variable to the value that
+            # failed the condition (one step past the last executed value).
+            self.w(f"pdv[{s.var!r}] = {v}")
             return
         if s.kind == "while":
             self.w(f"while _r.truthy({self.gen_expr(s.cond)}):")
