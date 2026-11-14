@@ -2276,7 +2276,52 @@ class CodeGen:
                 val = float("nan")
             return val
 
-        if hold_all:
+        # Detect column-pointer input: any ptr_abs or ptr_rel items
+        has_col_ptr = inp.items and any(
+            item[0] in ("ptr_abs", "ptr_rel") for item in inp.items
+        )
+
+        if has_col_ptr:
+            # Column-pointer mode: use column positions from ptr_abs/ptr_rel items
+            for line in datalines.lines:
+                row = {}
+                col = 0
+                cur_lines = [line]
+                cur = 0
+                for item in inp.items:
+                    tag = item[0]
+                    if tag == "ptr_abs":
+                        col = max(int(item[1]) - 1, 0)
+                    elif tag == "ptr_rel":
+                        col = max(col + int(item[1]), 0)
+                    elif tag == "newline":
+                        cur += 1
+                        col = 0
+                    elif tag == "var":
+                        _, name, is_char, width, decimals, start, end, informat = item
+                        cur_line = cur_lines[cur] if cur < len(cur_lines) else ""
+                        if start is not None and end is not None:
+                            raw = cur_line[start - 1 : end]
+                            col = end
+                        elif width is not None:
+                            raw = cur_line[col : col + width]
+                            col += width
+                        else:
+                            # List input fallback: read next token
+                            raw = cur_line[col:].lstrip()
+                            end_pos = len(raw.split()[0]) if raw.split() else 0
+                            raw = raw[:end_pos] if raw else ""
+                            col += len(cur_line[col:]) - len(cur_line[col:].lstrip()) + end_pos
+                        raw_stripped = raw.strip()
+                        if not is_char and decimals and raw_stripped and raw_stripped.lstrip('-').replace('.', '', 1).isdigit() and '.' not in raw_stripped:
+                            try:
+                                row[name] = float(raw_stripped) / (10 ** decimals)
+                            except (ValueError, TypeError):
+                                row[name] = _parse_field(raw_stripped, name, is_char)
+                        else:
+                            row[name] = _parse_field(raw_stripped, name, is_char)
+                rows.append(row)
+        elif hold_all:
             # @@ mode: flatten all tokens, produce one row per INPUT call
             all_tokens = []
             for line in datalines.lines:
