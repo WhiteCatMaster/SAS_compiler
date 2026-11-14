@@ -10095,36 +10095,68 @@ def proc_gee_fit(df: pd.DataFrame, y: str, xs: list, subject_var: str,
     return result_df
 
 
-def proc_mixed_fit(df: pd.DataFrame, y: str, xs: list, subject_var: str):
-    """Fit a linear mixed-effects model with a single random intercept
-    (statsmodels MixedLM via the formula API) and print its summary.
+def proc_mixed_fit(
+    df: pd.DataFrame,
+    y: str,
+    xs: list,
+    subject_var: str | None,
+    class_vars: list | None = None,
+):
+    """Fit a linear mixed-effects model (statsmodels MixedLM or OLS).
 
-    Scoped down hard from real SAS PROC MIXED to exactly one shape:
-
-        MODEL y = x1 x2;
-        RANDOM INTERCEPT / SUBJECT=subjectvar;
-
-    i.e. ordinary numeric fixed-effect predictors (no CLASS-driven
-    dummy-encoding, matching PROC REG's plain-numeric baseline) plus a
-    single random-intercept grouping variable named by `subject_var`. No
-    random slopes, no multiple RANDOM statements, no REPEATED covariance
-    structures, no CLASS. Print-only (no OUTPUT OUT=/LSMEANS) -- always
-    returns None."""
+    Supports CLASS statement for dummy-encoding categorical fixed effects.
+    subject_var may be None when no RANDOM statement is given, in which case
+    a fixed-effects-only OLS model is fit (equivalent to PROC GLM). Print-only."""
     import statsmodels.formula.api as smf
+    import statsmodels.api as sm
 
-    cols = [y] + xs + [subject_var]
-    sub = df[cols].copy()
+    class_vars = class_vars or []
+    cols = [y] + xs + ([subject_var] if subject_var else []) + class_vars
+    cols = list(dict.fromkeys(c for c in cols if c))
+    sub = df[[c for c in cols if c in df.columns]].copy()
     sub[y] = pd.to_numeric(sub[y], errors="coerce")
     for c in xs:
-        sub[c] = pd.to_numeric(sub[c], errors="coerce")
+        if c not in class_vars:
+            sub[c] = pd.to_numeric(sub[c], errors="coerce")
     sub = sub.dropna()
 
-    n_groups = sub[subject_var].nunique()
+    # Dummy-encode CLASS variables
+    if class_vars:
+        dummies_list = []
+        for cv in class_vars:
+            if cv in sub.columns:
+                dm = pd.get_dummies(sub[cv], prefix=cv, drop_first=True).astype(float)
+                dummies_list.append(dm)
+        if dummies_list:
+            dummies = pd.concat(dummies_list, axis=1)
+            dummy_names = list(dummies.columns)
+            sub = pd.concat([sub.drop(columns=[c for c in class_vars if c in sub.columns]), dummies], axis=1)
+            # Replace class var names in xs with their dummy expansions
+            expanded_xs = []
+            for x in xs:
+                if x in class_vars:
+                    expanded_xs.extend([d for d in dummy_names if d.startswith(x + "_")])
+                else:
+                    expanded_xs.append(x)
+            xs = expanded_xs
+
     if len(sub) <= len(xs) + 1:
         raise RuntimeError(
             f"PROC MIXED: too few complete observations ({len(sub)}) to fit "
             f"a model with {len(xs)} fixed-effect predictor(s)"
         )
+
+    if subject_var is None or subject_var not in sub.columns:
+        # Fixed-effects only: use OLS
+        X = sm.add_constant(sub[xs].astype(float)) if xs else pd.DataFrame({"Intercept": [1.0] * len(sub)})
+        try:
+            model = sm.OLS(sub[y], X).fit()
+        except Exception as e:
+            raise RuntimeError(f"PROC MIXED: model fit failed: {e}") from e
+        print(model.summary())
+        return None
+
+    n_groups = sub[subject_var].nunique()
     if n_groups < 2:
         raise RuntimeError(
             "PROC MIXED: the SUBJECT= grouping variable has fewer than 2 "

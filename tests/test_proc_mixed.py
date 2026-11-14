@@ -96,7 +96,8 @@ def test_mixed_through_full_compile_pipeline():
 
 
 # ---------------- compile-time validation ----------------
-def test_mixed_requires_random_statement():
+def test_mixed_without_random_runs_fixed_effects_only():
+    # Real SAS PROC MIXED allows omitting RANDOM (fits fixed effects only / OLS).
     src = """
     data src;
       input subj x1 y;
@@ -111,8 +112,8 @@ def test_mixed_requires_random_statement():
       model y = x1;
     run;
     """
-    with pytest.raises(CodegenError, match="RANDOM"):
-        run_sas(src)
+    # Should not raise; runs as a fixed-effects OLS model
+    run_sas(src)
 
 
 def test_mixed_requires_model_statement():
@@ -162,7 +163,6 @@ def test_mixed_rejects_random_slope_not_bare_intercept():
 @pytest.mark.parametrize(
     ("statement", "pattern"),
     [
-        ("class group;", "CLASS"),
         ("repeated x1 / subject=subj;", "REPEATED"),
         ("output out=scored;", "OUTPUT"),
         ("lsmeans x1;", "LSMEANS"),
