@@ -1720,6 +1720,14 @@ class Parser:
                 # name= followed by $ format like $10.
                 if p2.type == TokType.OP and p2.value == "$":
                     return True, True, None
+                # name= followed by a string literal or @/COMMA/'/' — these
+                # cannot be a format spec, so x= is a name= shorthand and
+                # the next token is a separate PUT item
+                if p2.type in (TokType.STRING,):
+                    return True, False, None
+                # name= followed by LP '(' — cannot be a format spec
+                if p2.type == TokType.OP and p2.value == "(":
+                    return True, False, None
                 return False, False, None
 
             _is_sh, _has_fmt, _ = _is_name_eq_shorthand(self)
