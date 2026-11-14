@@ -7838,27 +7838,76 @@ def _build_class_design_matrix(df: pd.DataFrame, y: str, xs: list, class_vars: l
     """Shared by PROC GLM, LOGISTIC, and PROBIT: build a design matrix where
     predictors named in `class_vars` are dummy-encoded (drop_first) as
     categorical predictors, and every other predictor (plus `y`) is coerced
-    to numeric. Returns `(sub, X)` where `sub` is the cleaned (NaN-dropped)
-    input frame with `y` already numeric-coerced, and `X` is the design
-    matrix (with an added constant column) ready to pass to an sm fitter."""
+    to numeric. Interaction terms like 'a*b' are supported: each factor is
+    dummy-encoded if in class_vars, then all combinations are taken.
+    Returns `(sub, X)` where `sub` is the cleaned (NaN-dropped) input frame
+    with `y` already numeric-coerced, and `X` is the design matrix (with an
+    added constant column) ready to pass to an sm fitter."""
     import statsmodels.api as sm
+    from itertools import product as iproduct
 
     class_vars = class_vars or []
-    cont_vars = [x for x in xs if x not in class_vars]
+    # Separate simple vars from interaction terms
+    simple_xs = [x for x in xs if "*" not in x]
+    interaction_xs = [x for x in xs if "*" in x]
+    cont_vars = [x for x in simple_xs if x not in class_vars]
+    # Collect all base columns needed (from simple and interaction terms)
+    base_cols_needed = set(simple_xs)
+    for ixterm in interaction_xs:
+        for part in ixterm.split("*"):
+            base_cols_needed.add(part.strip())
+    base_cols_needed = [c for c in base_cols_needed if c in df.columns]
 
-    sub = df[[y] + xs].copy()
+    sub = df[[y] + base_cols_needed].copy()
     sub[y] = pd.to_numeric(sub[y], errors="coerce")
     for c in cont_vars:
-        sub[c] = pd.to_numeric(sub[c], errors="coerce")
+        if c in sub.columns:
+            sub[c] = pd.to_numeric(sub[c], errors="coerce")
     for c in class_vars:
-        sub[c] = sub[c].astype(str)
+        if c in sub.columns:
+            sub[c] = sub[c].astype(str)
     sub = sub.dropna()
 
     design_parts = []
     if cont_vars:
-        design_parts.append(sub[cont_vars].astype(float))
-    if class_vars:
-        design_parts.append(pd.get_dummies(sub[class_vars], drop_first=True, dtype=float))
+        present_cont = [c for c in cont_vars if c in sub.columns]
+        if present_cont:
+            design_parts.append(sub[present_cont].astype(float))
+
+    # Encode class-only simple vars that are in xs (not part of interaction only)
+    class_only_simple = [c for c in simple_xs if c in class_vars and c in sub.columns]
+    if class_only_simple:
+        design_parts.append(pd.get_dummies(sub[class_only_simple], drop_first=True, dtype=float))
+
+    # Build interaction terms
+    for ixterm in interaction_xs:
+        factors = [p.strip() for p in ixterm.split("*")]
+        # Encode each factor
+        encoded_factors = []
+        for f in factors:
+            if f in class_vars:
+                dm = pd.get_dummies(sub[f], prefix=f, drop_first=True, dtype=float)
+                encoded_factors.append(dm)
+            elif f in sub.columns:
+                encoded_factors.append(sub[[f]].astype(float))
+            else:
+                continue
+        if len(encoded_factors) >= 2:
+            # Compute all column-wise products for the interaction
+            interaction_df = None
+            for ef in encoded_factors:
+                if interaction_df is None:
+                    interaction_df = ef
+                else:
+                    new_cols = {}
+                    for c1 in interaction_df.columns:
+                        for c2 in ef.columns:
+                            col_name = f"{c1}:{c2}"
+                            new_cols[col_name] = interaction_df[c1] * ef[c2]
+                    interaction_df = pd.DataFrame(new_cols, index=sub.index)
+            if interaction_df is not None:
+                design_parts.append(interaction_df)
+
     X = pd.concat(design_parts, axis=1) if design_parts else pd.DataFrame(index=sub.index)
     X = sm.add_constant(X)
     return sub, X
