@@ -2987,23 +2987,39 @@ class CodeGen:
             # Determine is_char from fmtname prefix or type column
             self.w("_is_char = _cfmt.startswith('$') or _ctype == 'C'")
             self.w("_fkey = ('$' + _cfmt.lstrip('$')) if _is_char else _cfmt.lstrip('$')")
+            self.w("_chlo = str(_crow.get('hlo', '')).strip().upper()")
             self.w("if _fkey not in _r.USER_FORMATS:")
             self.indent += 1
             self.w("_r.USER_FORMATS[_fkey] = {'values': {}, 'other': ''} if _is_char else {'ranges': [], 'other': ''}")
             self.indent -= 1
             self.w("if _is_char:")
             self.indent += 1
+            self.w("if 'O' in _chlo or _cstart.upper() == 'OTHER':")
+            self.indent += 1
+            self.w("_r.USER_FORMATS[_fkey]['other'] = _clabel")
+            self.indent -= 1
+            self.w("else:")
+            self.indent += 1
             self.w("_r.USER_FORMATS[_fkey]['values'][_cstart] = _clabel")
+            self.indent -= 2
+            self.w("else:")
+            self.indent += 1
+            self.w("if 'O' in _chlo or _cstart.upper() == 'OTHER':")
+            self.indent += 1
+            self.w("_r.USER_FORMATS[_fkey]['other'] = _clabel")
             self.indent -= 1
             self.w("else:")
             self.indent += 1
             self.w("try:")
             self.indent += 1
-            self.w("_lo = float(_cstart); _hi = float(_cend)")
+            self.w("_lo = _r.MISSING if not _cstart or _cstart == '.' else float(_cstart)")
+            self.w("_hi = _r.MISSING if not _cend or _cend == '.' else float(_cend)")
+            self.w("if 'L' in _chlo: _lo = _r.MISSING")
+            self.w("if 'H' in _chlo: _hi = float('inf')")
             self.w("_r.USER_FORMATS[_fkey]['ranges'].append((_lo, _hi, _clabel))")
             self.indent -= 1
             self.w("except (ValueError, TypeError): pass")
-            self.indent -= 2  # exit else block and for-loop body
+            self.indent -= 3  # exit else+else block and for-loop body
             return
         for clause in proc.clauses:
             (kind, is_char, fmtname, entries, other_label) = clause
