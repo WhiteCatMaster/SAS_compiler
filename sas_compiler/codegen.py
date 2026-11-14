@@ -862,6 +862,13 @@ class CodeGen:
                     # Check compile-time char_vars set (exposed from DATA step context)
                     return f"('C' if isinstance(pdv.get({arg.name!r}, _r.MISSING), str) else 'N')"
             return "'N'"
+        if name == "vlabel":
+            # VLABEL(var) → the label of the variable, or the variable name if no label
+            if e.args:
+                arg = e.args[0]
+                if isinstance(arg, A.Var):
+                    return f"_var_lbl_meta.get({arg.name!r}, {arg.name!r})"
+            return repr("")
         if name in ("vlength", "vsize"):
             # VLENGTH(var) → storage length in bytes: 8 for numeric, declared length for char
             if e.args:
@@ -1770,6 +1777,12 @@ class CodeGen:
         self.w("_put_state = {}")
         self.w("_file_handles = {}")
         self.w("pdv = {}")
+        # Emit compile-time labels so VLABEL() can reference _var_lbl_meta
+        # inside the DATA step loop (must be initialized before first use)
+        if labels:
+            self.w(f"_var_lbl_meta = {dict(labels)!r}")
+        else:
+            self.w("_var_lbl_meta = {}")
         # Seed PDV in SAS declaration order: INPUT vars first (preserving their
         # declaration order so PROC PRINT columns match the INPUT statement),
         # then remaining character variables.
