@@ -2134,6 +2134,11 @@ class CodeGen:
                 f"keep={keep_list!r} or None, drop={drop_list!r} or None, "
                 f"rename={rename_map!r} or None, fallback_cols=list(pdv.keys()))"
             )
+            out_where = opts.get("where")
+            if out_where is not None:
+                # Generate where expression using row dict as the variable source
+                where_code = self.gen_expr(out_where, varmap="row")
+                self.w(f"_df = _df[_df.apply(lambda row: _r.truthy({where_code}), axis=1)].reset_index(drop=True)")
             if name != "_null_":
                 self.w(f"_DS[{name!r}] = _df")
                 last_name = name
