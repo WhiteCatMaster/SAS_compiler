@@ -2121,7 +2121,7 @@ class CodeGen:
                         in_flag_vars.add(flag)
         auto_drop = (
             {f"first_{v}" for v in by_vars} | {f"last_{v}" for v in by_vars}
-            | self.hidden_vars | temp_array_vars | {"_n_", "_iorc_"}
+            | self.hidden_vars | temp_array_vars | {"_n_", "_iorc_", "_infile_"}
             | in_flag_vars
         )
         last_name = None
@@ -2326,7 +2326,7 @@ class CodeGen:
         if has_col_ptr:
             # Column-pointer mode: use column positions from ptr_abs/ptr_rel items
             for line in datalines.lines:
-                row = {}
+                row = {"_infile_": line}
                 col = 0
                 cur_lines = [line]
                 cur = 0
@@ -2384,7 +2384,7 @@ class CodeGen:
                 # Build a flattened token list split at line boundaries
                 group_lines = [g.split() for g in group]
                 # Match vars to their line group based on newline markers
-                row = {}
+                row = {"_infile_": group[0] if group else ""}
                 line_idx = 0
                 field_idx = 0
                 for item in (inp.items or []):
@@ -2408,7 +2408,7 @@ class CodeGen:
                         fields = line.split(dlm)
                 else:
                     fields = line.split()
-                row = {}
+                row = {"_infile_": line}
                 for i, (name, is_char) in enumerate(inp.vars):
                     raw = fields[i].strip() if i < len(fields) else ""
                     row[name] = _parse_field(raw, name, is_char)
