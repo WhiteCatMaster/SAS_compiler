@@ -905,7 +905,7 @@ class CodeGen:
                     fmt = self._step_var_formats.get(vn.lower(), "")
                     if fmt:
                         return (f"(_r.sas_str(pdv.get({vn!r}, _r.MISSING)) if isinstance(pdv.get({vn!r}, _r.MISSING), str) else "
-                                f"_r.sas_str(_r.put_(pdv.get({vn!r}, _r.MISSING), {fmt!r})))")
+                                f"_r.sas_str(_r.put(pdv.get({vn!r}, _r.MISSING), {fmt!r})))")
                     return (f"(_r.sas_str(pdv.get({vn!r}, _r.MISSING)) if isinstance(pdv.get({vn!r}, _r.MISSING), str) else "
                             f"_r._sas_num_fmt(pdv.get({vn!r}, _r.MISSING)))")
                 if isinstance(arg, A.ArrayRef):
