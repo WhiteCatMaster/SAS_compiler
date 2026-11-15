@@ -3838,6 +3838,9 @@ class CodeGen:
             self.indent -= 1
         else:
             self.w("_print_pf(_df.copy())")
+        # N option: print the row count after the table
+        if proc.options.get("n") not in (None, False, "0", 0):
+            self.w(f"print(f'N = {{len(_df)}}')")
         self.w("for _f in _FOOTNOTES:")
         self.indent += 1
         self.w("if _f: print(_f)")
