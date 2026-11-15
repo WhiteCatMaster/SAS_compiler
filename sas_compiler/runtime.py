@@ -6871,6 +6871,43 @@ def proc_freq_chisq(df: pd.DataFrame, v1: str, v2: str, *,
     return None
 
 
+def proc_freq_exact(df: pd.DataFrame, v1: str, v2: str, *,
+                    order: str = "internal", nlevels: int | None = None):
+    """Print a PROC FREQ EXACT-style Fisher's exact test report for a 2x2
+    table (v1 rows x v2 columns). For tables larger than 2x2, falls back
+    to reporting the chi-square p-value instead."""
+    from scipy import stats as _stats
+
+    ct = _freq_crosstab(df, v1, v2, order=order, nlevels=nlevels)
+    print("Fisher's Exact Test")
+    print()
+    if ct.shape[0] < 2 or ct.shape[1] < 2:
+        log_listing_warning(
+            "Table has fewer than 2 rows or columns; exact test cannot be computed."
+        )
+        print()
+        return None
+    try:
+        if ct.shape == (2, 2):
+            obs = ct.values.astype(float)
+            _, p_two = _stats.fisher_exact(obs)
+            p_left = _stats.fisher_exact(obs, alternative="less")[1]
+            p_right = _stats.fisher_exact(obs, alternative="greater")[1]
+            print(f"  Cell (1,1) Frequency (F)   {obs[0,0]:.4f}")
+            print(f"  Left-sided  Pr <= F         {p_left:.4f}")
+            print(f"  Right-sided Pr >= F         {p_right:.4f}")
+            print(f"  Table Probability (P)        {_stats.fisher_exact(obs)[1]:.4f}")
+            print(f"  Two-sided   Pr <= P          {p_two:.4f}")
+        else:
+            # Non-2x2: report chi-square p-value
+            chi2, p, dof, _ = _stats.chi2_contingency(ct.values.astype(float), correction=False)
+            print(f"  Chi-Square p-value (Fisher exact not available for {ct.shape[0]}x{ct.shape[1]}): {p:.4f}")
+    except (ValueError, TypeError) as e:
+        log_listing_warning(f"Fisher exact test could not be computed: {e}")
+    print()
+    return None
+
+
 def proc_freq_measures(df: pd.DataFrame, v1: str, v2: str, *,
                        order: str = "internal", nlevels: int | None = None):
     """Print a PROC FREQ MEASURES-style report of the odds ratio and

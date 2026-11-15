@@ -4294,6 +4294,7 @@ class CodeGen:
                     option_text += f" {option_name}={option_value} "
 
             want_chisq = bool(re.search(r"(?i)\bchisq\b", option_text)) or testp is not None
+            want_exact = bool(re.search(r"(?i)\bexact\b", option_text))
             want_measures = bool(re.search(
                 r"(?i)\b(measures|relrisk|riskdiff)\b", option_text
             ))
@@ -4347,6 +4348,7 @@ class CodeGen:
                 "residual": want_residual,
                 "nlevels": nlevels,
                 "order": order,
+                "want_exact": want_exact,
             }
 
             # TABLES requests are separated by whitespace, but whitespace is
@@ -4413,6 +4415,7 @@ class CodeGen:
             want_chisq = options["want_chisq"]
             want_measures = options["want_measures"]
             want_agree = options["want_agree"]
+            want_exact = options.get("want_exact", False)
             # The runtime formatter returns long-form rows, including complete
             # percentage/cumulative/total metadata for OUTPUT OUT=.
             self.w(
@@ -4461,6 +4464,11 @@ class CodeGen:
                 if want_chisq:
                     self.w(
                         f"_r.proc_freq_chisq(_freq_df, {variables[0]!r}, {variables[1]!r}, "
+                        f"order={order!r}, nlevels={nlevels!r})"
+                    )
+                if want_exact:
+                    self.w(
+                        f"_r.proc_freq_exact(_freq_df, {variables[0]!r}, {variables[1]!r}, "
                         f"order={order!r}, nlevels={nlevels!r})"
                     )
                 if want_measures:
