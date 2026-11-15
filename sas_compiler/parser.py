@@ -2640,6 +2640,11 @@ class Parser:
             return A.Str(t.value)
         if t.type == TokType.OP and t.value == ".":
             self.advance()
+            # .a through .z and ._ are SAS "special missing" values; treat as Missing
+            if (self.peek().type == TokType.IDENT
+                    and len(self.peek().value) == 1
+                    and self.peek().value.lower() in "abcdefghijklmnopqrstuvwxyz_"):
+                self.advance()
             return A.Missing()
         if t.type == TokType.IDENT:
             name = t.value
