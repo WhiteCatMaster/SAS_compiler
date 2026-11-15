@@ -12447,6 +12447,12 @@ class CodeGen:
 
             if has_all_tok:
                 result.append(("_ALL_", None))
+                # Also emit the var*stat pair so col_var_stats is populated
+                # (e.g. all * sales * sum still contributes ('sales', 'sum'))
+                avars_in_all = [v for v in non_stats if v in avars_set]
+                for av in avars_in_all:
+                    for s in stats_in:
+                        result.append((av, s))
                 continue
 
             if not non_stats and stats_in:
@@ -12522,8 +12528,15 @@ class CodeGen:
         #   B) analysis_var * stat(s)            → old per-stat block behavior
         #   C) (var1 var2) * (stat1 stat2)       → multi-var side-by-side
 
-        # Use old split-based parse for the row axis (always class vars)
-        row_parts = self._split_tabulate_axis(row_text.strip()) if row_text.strip() else []
+        # Use old split-based parse for the row axis (always class vars).
+        # _split_tabulate_axis splits on '*'; also tokenize by spaces within
+        # each '*'-piece so that "dept all" (space-separated, no '*') yields
+        # ['dept', 'all'] rather than the single token 'dept all'.
+        _raw_row_parts = self._split_tabulate_axis(row_text.strip()) if row_text.strip() else []
+        row_parts = []
+        for _rp in _raw_row_parts:
+            for _tok in _rp.split():
+                row_parts.append(_tok.lower())
         row_classes = [p for p in row_parts if p not in self._TABULATE_STATS and p != "all"]
 
         # Parse column axis with the full expander (pass declared_vars to distinguish avars from class vars)
@@ -12572,8 +12585,9 @@ class CodeGen:
             col_var_stats = [(sorted(declared_vars)[0], "sum")]
 
         has_all = "all" in row_parts or any(
-            tok.strip().lower() == "all"
+            sub.strip().lower() == "all"
             for tok in self._split_tabulate_axis(col_text.strip())
+            for sub in tok.split()
         )
 
         # Determine the distinct analysis variable(s)
