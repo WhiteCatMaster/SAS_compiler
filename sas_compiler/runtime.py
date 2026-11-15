@@ -3438,6 +3438,17 @@ def apply_format(value, fmt: str) -> str:
 
     if is_char_fmt:
         s = sas_text(value)
+        # Named character formats that transform the value
+        if name == "upcase":
+            s = s.upper()
+        elif name in ("lowcase", "lowercase"):
+            s = s.lower()
+        elif name == "propcase":
+            s = s.title()
+        elif name == "quote":
+            s = f'"{s}"'
+        elif name == "bquote":
+            s = f"'{s}'"
         if width:
             s = s[:width]
         return s

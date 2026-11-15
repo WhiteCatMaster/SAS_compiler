@@ -114,11 +114,24 @@ def test_in_lists_reject_unsupported_or_malformed_forms(source, message):
         parse(source)
 
 
-@pytest.mark.parametrize("function_name", ["inputn", "putn"])
-def test_registry_backed_inputn_putn_are_rejected(function_name):
-    source = f'data out; x = {function_name}("1", "best12."); run;'
-    with pytest.raises(CodegenError, match=rf"{function_name.upper()}.*registry"):
+def test_registry_backed_inputn_is_rejected():
+    source = 'data out; x = inputn("1", "best12."); run;'
+    with pytest.raises(CodegenError, match=r"INPUTN.*registry"):
         generate(parse(source))
+
+
+def test_putn_and_putc_are_supported():
+    """PUTN/PUTC are PUT with explicit typing — they should compile and run."""
+    import io, sys
+    code = generate(parse('data out; n1 = putn(12345.678, "comma12.2"); c1 = putc("hello", "$upcase10."); output; run;'))
+    g = {}
+    buf = io.StringIO()
+    old = sys.stdout; sys.stdout = buf
+    exec(compile(code, "<t>", "exec"), g)
+    sys.stdout = old
+    row = g["_DS"]["out"].iloc[0]
+    assert row["n1"] == "12,345.68"
+    assert row["c1"] == "HELLO"
 
 
 def test_new_functions_validate_their_supported_arity():

@@ -153,7 +153,7 @@ _FUNC_ARITY = {
     "log10": (1, 1), "sign": (1, 1), "sum": (1, None), "mean": (1, None),
     "min": (1, None), "max": (1, None), "n": (1, None), "nmiss": (1, None),
     "std": (1, None), "missing": (1, 1), "round": (1, 2), "coalesce": (1, None),
-    "ifn": (3, 4), "input": (1, 2), "put": (1, 2),
+    "ifn": (3, 4), "input": (1, 2), "put": (1, 2), "putn": (2, 2), "putc": (2, 2),
     # date and time
     "year": (1, 1), "month": (1, 1), "day": (1, 1), "weekday": (1, 1),
     "today": (0, 0), "time": (0, 0), "datetime": (0, 0), "hour": (1, 1),
@@ -849,13 +849,11 @@ class CodeGen:
             args_code = self._fcmp_call_args_code(name, e.args, varmap)
             return f"_fcmp_{name}({args_code})"
 
-        # These are deliberately checked at code-generation time.  Letting a
-        # missing registry-backed function reach runtime.unsupported() would
-        # make a source program compile and fail only when the offending row
-        # is evaluated, which is especially easy to miss in a DATA step.
-        if name in ("inputn", "putn"):
+        # INPUTN() requires an informat at runtime that may not exist; keep
+        # the compile-time error.
+        if name == "inputn":
             raise CodegenError(
-                f"{name.upper()}() is not supported in DATA-step expressions: "
+                "INPUTN() is not supported in DATA-step expressions: "
                 "this compiler has no persistent informat/format registry"
             )
         if name == "symget":
@@ -977,6 +975,9 @@ class CodeGen:
                     return "_r.MISSING"
                 return f"float(len(_DS.get({flat_name!r}, _DS.get({flat_name.replace('work_', '')!r}, pd.DataFrame()))))"
             return "_r.MISSING"
+        # PUTN / PUTC are PUT with explicit numeric/char typing
+        if name in ("putn", "putc"):
+            return f"_r.put({args_code})"
         if name in _FUNC_MAP:
             return f"_r.{_FUNC_MAP[name]}({args_code})"
         if name in _DIRECT_FUNCS:
