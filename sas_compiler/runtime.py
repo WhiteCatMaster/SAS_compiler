@@ -4565,10 +4565,11 @@ def read_infile(path, varspec, dlm=None, dsd=False, firstobs=1, obs=None):
     for line in lines:
         if line.strip() == "":
             continue
-        if dlm is None:
+        if dlm is None and not dsd:
             fields = line.split()
         elif dsd:
-            fields = next(csv.reader([line], delimiter=dlm, skipinitialspace=True))
+            _dlm = dlm if dlm else ","
+            fields = next(csv.reader([line], delimiter=_dlm, quotechar='"', skipinitialspace=True))
         else:
             fields = [p.strip() for p in line.split(dlm) if p.strip() != ""]
         row = {}

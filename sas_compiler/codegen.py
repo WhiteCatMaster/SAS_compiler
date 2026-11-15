@@ -2493,12 +2493,13 @@ class CodeGen:
                 rows.append(row)
         else:
             for line in datalines.lines:
-                if dlm:
+                if dlm or dsd:
                     import csv as _csv_m
+                    _dlm = dlm if dlm else ","
                     if dsd:
-                        fields = next(_csv_m.reader([line], delimiter=dlm, quotechar='"', skipinitialspace=True))
+                        fields = next(_csv_m.reader([line], delimiter=_dlm, quotechar='"', skipinitialspace=True))
                     else:
-                        fields = line.split(dlm)
+                        fields = line.split(_dlm)
                 else:
                     fields = line.split()
                 _error_flag[0] = 0
