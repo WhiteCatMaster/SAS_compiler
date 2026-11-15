@@ -3040,6 +3040,11 @@ class CodeGen:
             self.indent += 1
             self.w("_r.USER_FORMATS[_fkey]['other'] = _clabel")
             self.indent -= 1
+            self.w("elif _cstart != _cend:")
+            self.indent += 1
+            # Character range: store in char_ranges list for range lookup
+            self.w("_r.USER_FORMATS[_fkey].setdefault('char_ranges', []).append((_cstart, _cend, _clabel))")
+            self.indent -= 1
             self.w("else:")
             self.indent += 1
             self.w("_r.USER_FORMATS[_fkey]['values'][_cstart] = _clabel")
