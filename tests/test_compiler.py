@@ -1476,10 +1476,12 @@ def test_proc_print_id_not_in_var_list(capsys):
     assert list(ds["a"].columns) == ["id", "name", "score"]
     out = capsys.readouterr().out
     # the id values become the row label (shown as integers via _sas_num_fmt);
-    # "id" isn't a second, duplicate data column in the printed table
+    # "id" is the index header (SAS shows it at the top-left), not a duplicate body column
     assert "1" in out and "2" in out
     header_line = out.splitlines()[0]
-    assert "id" not in header_line.split()
+    # "id" should appear exactly once — as the index header — not duplicated in the body
+    assert header_line.split().count("id") == 1
+    assert "name" in header_line and "score" in header_line
 
 
 def test_proc_print_by_not_in_var_list_groups_correctly(capsys):

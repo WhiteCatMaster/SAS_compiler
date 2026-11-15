@@ -3794,7 +3794,7 @@ class CodeGen:
             self.w("if _idcols:")
             self.indent += 1
             self.w("_pf.index = _pf[_idcols].apply(lambda s: ' '.join(_r._sas_num_fmt(v) if isinstance(v, float) else str(v) for v in s), axis=1)")
-            self.w("_pf.index.name = None")
+            self.w("_pf.index.name = ' '.join(_idcols)")
             # Drop ID columns from the data body — they are already the index.
             self.w("_pf = _pf.drop(columns=_idcols)")
             self.indent -= 1
