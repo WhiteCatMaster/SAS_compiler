@@ -218,7 +218,7 @@ _STAT_LABEL: dict[str, str] = {
     "kurtosis": "Kurtosis", "kurt": "Kurtosis",
     "nmiss": "N Miss", "nobs": "N Obs", "stderr": "Std Error",
     "cv": "CV", "uss": "USS", "css": "CSS",
-    "t": "T", "probt": "Prob>|t|",
+    "t": "T", "probt": "Prob>|t|", "prt": "Pr > |t|",
     "lclm": "Lower 95% CL Mean", "uclm": "Upper 95% CL Mean",
 }
 for _p in (1, 5, 10, 25, 50, 75, 90, 95, 99):
@@ -261,6 +261,7 @@ _STAT_EXPR = {
     "css":   "float((((_s - _s.mean()) ** 2).sum())) if len(_s) else float('nan')",
     "t":     "(_s.mean() / (_s.std() / len(_s) ** 0.5)) if len(_s) > 1 and _s.std() > 0 else float('nan')",
     "probt": "_r.t_probt(len(_s) - 1, _s.mean() / (_s.std() / len(_s) ** 0.5)) if len(_s) > 1 and _s.std() > 0 else float('nan')",
+    "prt":   "_r.t_probt(len(_s) - 1, _s.mean() / (_s.std() / len(_s) ** 0.5)) if len(_s) > 1 and _s.std() > 0 else float('nan')",
     "lclm": "_s.mean() - _r.t_crit(len(_s) - 1, alpha=_means_alpha) * (_s.std() / len(_s) ** 0.5) if len(_s) > 1 else float('nan')",
     "uclm": "_s.mean() + _r.t_crit(len(_s) - 1, alpha=_means_alpha) * (_s.std() / len(_s) ** 0.5) if len(_s) > 1 else float('nan')",
 }
