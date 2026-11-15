@@ -6378,6 +6378,7 @@ class CodeGen:
         y, xs = self._parse_model_stmt(model_raw)
         model_opts = model_raw.split("/", 1)[1] if "/" in model_raw else ""
         want_vif = bool(re.search(r"(?i)\bvif\b", model_opts))
+        want_clparm = bool(re.search(r"(?i)\bclparm\b", model_opts))
         selection_m = re.search(r"(?i)\bselection\s*=\s*(\w+)", model_opts)
         selection = selection_m.group(1).lower() if selection_m else None
         if selection not in (None, "backward", "forward", "stepwise"):
@@ -6400,8 +6401,8 @@ class CodeGen:
             out_stats_lit = repr(self._output_stat_dict(output_clause))
         self.w(
             f"_scored = _r.proc_reg_fit(_df, {y!r}, {xs!r}, out_stats={out_stats_lit}, "
-            f"vif={want_vif!r}, selection={selection!r}, slstay={slstay!r}, "
-            f"slentry={slentry!r})"
+            f"vif={want_vif!r}, clparm={want_clparm!r}, selection={selection!r}, "
+            f"slstay={slstay!r}, slentry={slentry!r})"
         )
         if out:
             self._store_out(output_clause.get("out_raw"), out, "_scored")

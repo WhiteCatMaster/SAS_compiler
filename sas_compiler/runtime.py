@@ -7662,7 +7662,7 @@ def _proc_reg_stepwise_select(sub: pd.DataFrame, y: str, xs: list,
     return current, model, X
 
 
-def _proc_reg_print_sas(model, y: str, xs: list, sub):
+def _proc_reg_print_sas(model, y: str, xs: list, sub, clparm: bool = False):
     """Print PROC REG output in SAS tabular format."""
     import math
     n = int(model.nobs)
@@ -7715,11 +7715,15 @@ def _proc_reg_print_sas(model, y: str, xs: list, sub):
     print()
     print("                     Parameter Estimates")
     print()
-    print(f"{'Variable':<16}{'DF':>4}{'Parameter Estimate':>22}{'Standard Error':>18}{'t Value':>10}{'Pr > |t|':>12}")
+    if clparm:
+        print(f"{'Variable':<16}{'DF':>4}{'Parameter Estimate':>22}{'Standard Error':>18}{'t Value':>10}{'Pr > |t|':>12}{'95% CL Parameter':>24}")
+    else:
+        print(f"{'Variable':<16}{'DF':>4}{'Parameter Estimate':>22}{'Standard Error':>18}{'t Value':>10}{'Pr > |t|':>12}")
     params = model.params
     bse = model.bse
     tvalues = model.tvalues
     pvalues = model.pvalues
+    conf_int = model.conf_int() if clparm else None
     param_names = list(params.index)
     for pname in param_names:
         label = "Intercept" if pname == "const" else pname
@@ -7727,12 +7731,17 @@ def _proc_reg_print_sas(model, y: str, xs: list, sub):
         se = float(bse[pname])
         t = float(tvalues[pname])
         p = float(pvalues[pname])
-        print(f"{label:<16}{1:>4}{b:>22.5f}{se:>18.5f}{t:>10.2f}{_fmtp(p):>12}")
+        if clparm and conf_int is not None:
+            lo = float(conf_int.loc[pname, 0])
+            hi = float(conf_int.loc[pname, 1])
+            print(f"{label:<16}{1:>4}{b:>22.5f}{se:>18.5f}{t:>10.2f}{_fmtp(p):>12}{lo:>12.5f}{hi:>12.5f}")
+        else:
+            print(f"{label:<16}{1:>4}{b:>22.5f}{se:>18.5f}{t:>10.2f}{_fmtp(p):>12}")
     print()
 
 
 def proc_reg_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None = None,
-                  vif: bool = False, selection: str | None = None,
+                  vif: bool = False, clparm: bool = False, selection: str | None = None,
                   slstay: float = 0.05, slentry: float = 0.05):
     """Fit an OLS regression (statsmodels), print its summary, and
     optionally return the input rows augmented with predicted/residual
@@ -7762,7 +7771,7 @@ def proc_reg_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None = No
         X = sm.add_constant(sub[xs])
         model = sm.OLS(sub[y], X).fit()
 
-    _proc_reg_print_sas(model, y, final_xs, sub)
+    _proc_reg_print_sas(model, y, final_xs, sub, clparm=clparm)
     if vif:
         from statsmodels.stats.outliers_influence import variance_inflation_factor
 
