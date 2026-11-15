@@ -165,7 +165,6 @@ def test_mixed_rejects_random_slope_not_bare_intercept():
     [
         ("repeated x1 / subject=subj;", "REPEATED"),
         ("output out=scored;", "OUTPUT"),
-        ("lsmeans x1;", "LSMEANS"),
         ("foo x1;", "FOO"),
     ],
 )

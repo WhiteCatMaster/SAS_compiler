@@ -8074,7 +8074,7 @@ class CodeGen:
         no multiple RANDOM statements, no REPEATED. Print-only (no
         OUTPUT OUT=/LSMEANS) -- see runtime.proc_mixed_fit's docstring."""
         self._validate_proc_options(proc, ("data", "obs", "firstobs"), "MIXED")
-        allowed_clauses = {"model", "random", "where", "class"}
+        allowed_clauses = {"model", "random", "where", "class", "lsmeans"}
         for kind, _payload in proc.clauses:
             if kind == "random_unsupported":
                 raise CodegenError(
@@ -8084,7 +8084,7 @@ class CodeGen:
             if kind not in allowed_clauses:
                 raise CodegenError(
                     f"PROC MIXED: unsupported {str(kind).upper()} statement; "
-                    "supported statements are CLASS, MODEL, RANDOM INTERCEPT / "
+                    "supported statements are CLASS, MODEL, LSMEANS, RANDOM INTERCEPT / "
                     "SUBJECT=<variable>, and WHERE"
                 )
         for statement in ("model", "random", "where"):
@@ -8119,10 +8119,32 @@ class CodeGen:
                     "PROC MIXED: the RANDOM statement must name one SUBJECT variable"
                 )
 
+        # Collect LSMEANS options (reuse GLM's raw-text parsing)
+        lsmeans_vars: list = []
+        lsmeans_opts: dict = {}
+        for kind, payload in proc.clauses:
+            if kind == "lsmeans" and isinstance(payload, str):
+                body = re.sub(r"(?i)^\s*lsmeans\s+", "", payload).rstrip(";").strip()
+                parts = body.split("/", 1)
+                var_part = parts[0].strip()
+                opt_part = parts[1] if len(parts) > 1 else ""
+                lsmeans_vars.extend(
+                    v.lower() for v in var_part.split() if re.match(r"^[A-Za-z_]\w*$", v)
+                )
+                if re.search(r"\bpdiff\b", opt_part, re.I):
+                    lsmeans_opts["pdiff"] = True
+                if re.search(r"\bstderr\b", opt_part, re.I):
+                    lsmeans_opts["stderr"] = True
+
         dsname = self._resolve_ds(proc)
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         self.w(f"_r.proc_mixed_fit(_df, {y!r}, {xs!r}, {subject_var!r}, class_vars={class_vars!r})")
+        if lsmeans_vars:
+            self.w(
+                f"_r.proc_glm_lsmeans(_df, {y!r}, {xs!r}, {class_vars!r}, "
+                f"{lsmeans_vars!r}, {lsmeans_opts!r})"
+            )
 
     def _gen_proc_varcomp(self, proc: A.ProcStep):
         """PROC VARCOMP, scoped down hard to the simplest, most common case:
