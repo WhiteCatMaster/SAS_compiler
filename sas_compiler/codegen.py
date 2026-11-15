@@ -4075,8 +4075,8 @@ class CodeGen:
                     "nobs":    "float(len(_grp[_v]))",
                     "min":     "_s.min() if len(_s) else float('nan')",
                     "max":     "_s.max() if len(_s) else float('nan')",
-                    "std":     "float((_sw * (_s - _wmean)**2).sum() / (_sw_sum * (len(_s)-1) / len(_s)) if len(_s) > 1 else float('nan'))**0.5 if len(_s) > 1 else float('nan')",
-                    "var":     "float((_sw * (_s - _wmean)**2).sum() / (_sw_sum * (len(_s)-1) / len(_s))) if len(_s) > 1 else float('nan')",
+                    "std":     "float((_sw * (_s - _wmean)**2).sum() / (_sw_sum - 1))**0.5 if len(_s) > 1 and _sw_sum > 1 else float('nan')",
+                    "var":     "float((_sw * (_s - _wmean)**2).sum() / (_sw_sum - 1)) if len(_s) > 1 and _sw_sum > 1 else float('nan')",
                     "median":  "_s.median() if len(_s) else float('nan')",
                 }
                 for stat in stat_names:
@@ -6204,6 +6204,22 @@ class CodeGen:
             self.w(f"_df = {self._proc_src(proc, dsname)}")
             self._gen_proc_filters(proc)
             self.w(f"_r.proc_anova_oneway_report(_df, {y!r}, {class_var!r})")
+            # Process MEANS clauses (same grammar as PROC GLM MEANS)
+            for kind, payload in proc.clauses:
+                if kind != "means" or not isinstance(payload, str):
+                    continue
+                body = re.sub(r"(?i)^\s*means\s+", "", payload).rstrip(";").strip()
+                parts = body.split("/", 1)
+                var_part = parts[0].strip()
+                opt_part = parts[1].strip().lower() if len(parts) > 1 else ""
+                means_vars = [v.strip().lower() for v in var_part.split() if v.strip()]
+                want_tukey = bool(re.search(r"\btukey\b", opt_part))
+                want_bon = bool(re.search(r"\bbon(ferroni)?\b", opt_part))
+                if means_vars:
+                    self.w(
+                        f"_r.proc_glm_means(_df, {y!r}, [{class_var!r}], [{class_var!r}], "
+                        f"{means_vars!r}, tukey={want_tukey!r}, bon={want_bon!r}, dunnett=False)"
+                    )
             return
 
         # -- multi-way path: 2+ CLASS variables --
@@ -6223,6 +6239,22 @@ class CodeGen:
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         self.w(f"_r.proc_anova_multiway_report(_df, {y!r}, {xs!r}, {class_vars!r})")
+        # Process MEANS clauses for multi-way ANOVA
+        for kind, payload in proc.clauses:
+            if kind != "means" or not isinstance(payload, str):
+                continue
+            body = re.sub(r"(?i)^\s*means\s+", "", payload).rstrip(";").strip()
+            parts = body.split("/", 1)
+            var_part = parts[0].strip()
+            opt_part = parts[1].strip().lower() if len(parts) > 1 else ""
+            means_vars = [v.strip().lower() for v in var_part.split() if v.strip()]
+            want_tukey = bool(re.search(r"\btukey\b", opt_part))
+            want_bon = bool(re.search(r"\bbon(ferroni)?\b", opt_part))
+            if means_vars:
+                self.w(
+                    f"_r.proc_glm_means(_df, {y!r}, {xs!r}, {class_vars!r}, "
+                    f"{means_vars!r}, tukey={want_tukey!r}, bon={want_bon!r}, dunnett=False)"
+                )
 
     def _gen_proc_nested(self, proc: A.ProcStep):
         self._validate_proc_options(proc, ("data", "obs", "firstobs"), "NESTED")
