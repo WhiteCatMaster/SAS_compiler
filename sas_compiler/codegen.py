@@ -1512,10 +1512,13 @@ class CodeGen:
             return
         if name in ("ranuni", "rannor", "normal", "ranexp"):
             # CALL RANUNI(seed, x) / CALL RANNOR(seed, x) —
-            # stores a random number in the second argument; seed ignored.
+            # stores a random number in the second argument.
             if len(s.args) >= 2 and isinstance(s.args[1], A.Var):
                 fn = {"ranuni": "ranuni", "rannor": "rannor",
                       "normal": "normal", "ranexp": "ranexp"}[name]
+                # When the seed is a numeric literal, seed the RNG first
+                if isinstance(s.args[0], A.Num) and s.args[0].value != 0:
+                    self.w(f"_r.streaminit_(int({s.args[0].value!r}))")
                 self.w(f"pdv[{s.args[1].name!r}] = _r.{fn}()")
             return
         if name == "streaminit":
