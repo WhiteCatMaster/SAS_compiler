@@ -1416,7 +1416,8 @@ class CodeGen:
                 # Preserve the historic behavior of a quoted PUT literal:
                 # emit it verbatim rather than routing it through a format or
                 # treating an empty string as a missing value.
-                parts.append(repr(expr.value))
+                # But still run gen_expr so LMV sentinels are resolved at runtime.
+                parts.append(self.gen_expr(expr))
             else:
                 # If this variable has an assigned FORMAT statement, apply it
                 # (real SAS PUT uses the variable's current format when none
