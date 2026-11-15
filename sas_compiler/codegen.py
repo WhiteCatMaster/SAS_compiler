@@ -3019,10 +3019,12 @@ class CodeGen:
             self.w("_cstart = str(_crow.get('start', '')).strip()")
             self.w("_cend = str(_crow.get('end', _cstart)).strip()")
             self.w("_clabel = str(_crow.get('label', '')).strip()")
-            self.w("_ctype = str(_crow.get('type', 'C')).strip().upper()")
-            # Determine is_char from fmtname prefix or type column
+            self.w("_ctype = str(_crow.get('type', '')).strip().upper()")
+            # Determine is_char from fmtname prefix or explicit type column;
+            # when type is absent, infer from fmtname prefix ('$' → char)
             self.w("_is_char = _cfmt.startswith('$') or _ctype == 'C'")
-            self.w("_fkey = ('$' + _cfmt.lstrip('$')) if _is_char else _cfmt.lstrip('$')")
+            # Lowercase the key to match the case-insensitive lookup in _lookup_user_format
+            self.w("_fkey = ('$' + _cfmt.lstrip('$').lower()) if _is_char else _cfmt.lstrip('$').lower()")
             self.w("_chlo = str(_crow.get('hlo', '')).strip().upper()")
             self.w("if _fkey not in _r.USER_FORMATS:")
             self.indent += 1
