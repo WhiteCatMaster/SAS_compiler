@@ -7680,7 +7680,7 @@ def _proc_reg_stepwise_select(sub: pd.DataFrame, y: str, xs: list,
     return current, model, X
 
 
-def _proc_reg_print_sas(model, y: str, xs: list, sub, clparm: bool = False):
+def _proc_reg_print_sas(model, y: str, xs: list, sub, clparm: bool = False, covb: bool = False):
     """Print PROC REG output in SAS tabular format."""
     import math
     n = int(model.nobs)
@@ -7756,10 +7756,22 @@ def _proc_reg_print_sas(model, y: str, xs: list, sub, clparm: bool = False):
         else:
             print(f"{label:<16}{1:>4}{b:>22.5f}{se:>18.5f}{t:>10.2f}{_fmtp(p):>12}")
     print()
+    if covb:
+        cov = model.cov_params()
+        param_names_cov = [("Intercept" if n == "const" else n) for n in cov.columns]
+        print("Estimated Covariance Matrix")
+        print()
+        w = max(10, max(len(n) for n in param_names_cov) + 2)
+        print("".rjust(w) + "".join(n.rjust(w) for n in param_names_cov))
+        for i, row_name in enumerate(param_names_cov):
+            vals = "".join(f"{float(cov.iloc[i, j]):>10.4f}" for j in range(len(param_names_cov)))
+            print(f"{row_name.rjust(w)}{vals}")
+        print()
 
 
 def proc_reg_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None = None,
-                  vif: bool = False, clparm: bool = False, selection: str | None = None,
+                  vif: bool = False, clparm: bool = False, covb: bool = False,
+                  selection: str | None = None,
                   slstay: float = 0.05, slentry: float = 0.05):
     """Fit an OLS regression (statsmodels), print its summary, and
     optionally return the input rows augmented with predicted/residual
@@ -7789,7 +7801,7 @@ def proc_reg_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None = No
         X = sm.add_constant(sub[xs])
         model = sm.OLS(sub[y], X).fit()
 
-    _proc_reg_print_sas(model, y, final_xs, sub, clparm=clparm)
+    _proc_reg_print_sas(model, y, final_xs, sub, clparm=clparm, covb=covb)
     if vif:
         from statsmodels.stats.outliers_influence import variance_inflation_factor
 
