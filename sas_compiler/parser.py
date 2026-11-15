@@ -4278,6 +4278,8 @@ class Parser:
                 self.advance()
                 if key == "out":
                     raw = self._read_dotted_name()
+                    if self.peek().type == TokType.LPAREN:
+                        raw = raw + self._consume_var_parenthesized()
                     info["out"] = normalize_dsname(raw)
                     info["out_raw"] = raw
                     continue
@@ -4555,11 +4557,9 @@ class Parser:
                         )
                     out_raw = self._read_dotted_name()
                     if self.peek().type == TokType.LPAREN:
-                        # Consume the malformed suffix so the next statement
-                        # is not mistaken for a PROC option; CodeGen will
-                        # report the unsupported dataset option.
-                        unsupported.append("OUT= dataset options")
-                        self._consume_var_parenthesized()
+                        # Preserve the parenthesized dataset options (DROP=, KEEP=, etc.)
+                        # so _store_out can apply them; append them to out_raw.
+                        out_raw = out_raw + self._consume_var_parenthesized()
                     continue
                 # Consume a value token for a useful diagnostic, while never
                 # treating an unknown OUTPUT keyword as an assignment.

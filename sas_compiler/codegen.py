@@ -2851,8 +2851,28 @@ class CodeGen:
 
     def _store_out(self, raw: str | None, flat: str, df_var: str):
         """Store a PROC OUT= result into _DS[flat] (and last_ds_name), with
-        write-through via db_write_table when OUT= names a LIBNAME table."""
-        self.w(f"_DS[{flat!r}] = {df_var}")
+        write-through via db_write_table when OUT= names a LIBNAME table.
+        Dataset options DROP=/KEEP= in parentheses after the name are applied."""
+        # Extract DROP= / KEEP= from parenthesized dataset options in raw name
+        ds_opts: dict = {}
+        if raw:
+            m_opts = re.search(r"\(([^)]*)\)", raw)
+            if m_opts:
+                opts_str = m_opts.group(1)
+                m_drop = re.search(r"(?i)\bdrop\s*=\s*([\w\s]+?)(?:\s+\w+=|\s*$)", opts_str + " ")
+                if m_drop:
+                    ds_opts["drop"] = m_drop.group(1).split()
+                m_keep = re.search(r"(?i)\bkeep\s*=\s*([\w\s]+?)(?:\s+\w+=|\s*$)", opts_str + " ")
+                if m_keep:
+                    ds_opts["keep"] = m_keep.group(1).split()
+        if ds_opts.get("drop"):
+            drop_cols = [c.lower() for c in ds_opts["drop"]]
+            self.w(f"_DS[{flat!r}] = {df_var}.drop(columns=[c for c in {drop_cols!r} if c in {df_var}.columns], errors='ignore')")
+        elif ds_opts.get("keep"):
+            keep_cols = [c.lower() for c in ds_opts["keep"]]
+            self.w(f"_DS[{flat!r}] = {df_var}[[c for c in {df_var}.columns if c.lower() in {keep_cols!r}]]")
+        else:
+            self.w(f"_DS[{flat!r}] = {df_var}")
         if isinstance(raw, str) and "." in raw:
             lib, tbl = raw.split(".", 1)
             if lib.lower() in self.db_libs and lib.lower() != "work":
