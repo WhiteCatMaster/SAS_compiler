@@ -4605,15 +4605,19 @@ class CodeGen:
             "and c != _idvar and pd.api.types.is_numeric_dtype(_grp[c])]"
         )
         self.indent -= 1
+        id_prefix = proc.options.get("prefix") or ""
+        if not isinstance(id_prefix, str):
+            id_prefix = ""
         self.w("if _idvar:")
         self.indent += 1
+        self.w(f"_idpfx = {id_prefix!r}")
         self.w("for _v in _vlist:")
         self.indent += 1
         self.w("_row = dict(zip(_byvars, _key))")
         self.w("_row['_name_'] = _v")
         self.w("for _rec in _recs:")
         self.indent += 1
-        self.w("_colname = _r.sas_text(_rec.get(_idvar))")
+        self.w("_colname = _idpfx + _r.sas_text(_rec.get(_idvar)).strip()")
         self.w("_row[_colname] = _rec.get(_v)")
         self.indent -= 1
         self.w("_rows.append(_row)")
