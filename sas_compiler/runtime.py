@@ -707,6 +707,28 @@ def fmtinfo(fmt_name: str, item: str) -> str:
     item_lc = item.lower() if isinstance(item, str) else ""
     entry = USER_FORMATS.get(name)
     if entry is None:
+        # Check if it's a known built-in format before giving up
+        is_char_builtin = name.startswith("$")
+        _known_builtin_numeric = {
+            "best", "date", "datetime", "ddmmyy", "dollar", "e", "f",
+            "float", "hex", "mmddyy", "mmyy", "monname", "month",
+            "monyy", "negparen", "paren", "percent", "pib", "pdv",
+            "pdvx", "rb", "roman", "s370fpf", "time", "tod", "weekdate",
+            "weekday", "worddate", "worddatx", "words", "year", "yymmdd",
+            "yymm", "yyq", "z",
+        }
+        # strip trailing digits (width/decimal) from name for lookup
+        import re as _re
+        _base = _re.sub(r'\d+$', '', name.lstrip("$"))
+        is_known_numeric = _base in _known_builtin_numeric
+        is_known_char = is_char_builtin
+        if item_lc == "fmtexist":
+            return "1" if (is_known_numeric or is_known_char) else "0"
+        if is_known_numeric or is_known_char:
+            if item_lc == "type":
+                return "C" if is_char_builtin else "N"
+            if item_lc == "fmttype":
+                return "C" if is_char_builtin else "N"
         # Unknown format — return empty / missing per SAS behavior
         if item_lc == "fmtexist":
             return "0"
