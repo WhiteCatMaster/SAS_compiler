@@ -254,6 +254,8 @@ class Parser:
                 steps.append(self.parse_proc_step())
             elif self.is_kw("libname"):
                 steps.append(self.parse_libname())
+            elif self.is_kw("filename"):
+                steps.append(self.parse_filename())
             elif self.is_kw("ods"):
                 stmt = self.parse_ods()
                 if stmt is not None:
@@ -302,7 +304,7 @@ class Parser:
                 token = self.peek()
                 raise self._err(
                     f"unsupported top-level statement {token.value.upper()}; "
-                    "only DATA, PROC, LIBNAME, ODS, TITLE/FOOTNOTE, and "
+                    "only DATA, PROC, LIBNAME, FILENAME, ODS, TITLE/FOOTNOTE, and "
                     "OPTIONS CMPLIB= globals are supported",
                     token.pos,
                 )
@@ -433,6 +435,17 @@ class Parser:
         else:
             self.db_librefs.discard(libref)
         return A.LibnameStmt(libref=libref, conn=conn)
+
+    def parse_filename(self) -> A.FilenameStmt:
+        """Parse: FILENAME fileref 'path'; or FILENAME fileref TEMP; / CLEAR;"""
+        self.advance()  # 'filename'
+        fileref = self.advance().value.lower()
+        path = None
+        if self.peek().type == TokType.STRING:
+            path = self.advance().value
+        # Consume rest (TEMP, CLEAR, pipe specs, etc.) up to semicolon
+        self.skip_to_semi()
+        return A.FilenameStmt(fileref=fileref, path=path)
 
     def _resolve_ds_ref(self, dotted_name: str):
         """Split a dotted dataset reference into (flat_name, db_info),

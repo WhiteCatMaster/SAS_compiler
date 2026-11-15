@@ -411,6 +411,7 @@ class CodeGen:
         self._step_var_formats: dict = {}  # format-stmt assignments for current DATA step
         self._step_var_labels: dict = {}   # label-stmt assignments for current DATA step
         self.db_libs: dict = {}  # libref -> conn string, in program order
+        self.filerefs: dict = {}  # fileref -> physical path, from FILENAME statements
         self.sgplot_counter = 0  # for default OUT= filenames (sgplot_1.png, ...)
         self.shewhart_counter = 0  # for default OUT= filenames (shewhart_1.png, ...)
         self.cusum_counter = 0  # for default OUT= filenames (cusum_1.png, ...)
@@ -566,6 +567,14 @@ class CodeGen:
             elif isinstance(step, A.LibnameStmt):
                 fname = self.gen_libname_step(step)
                 runnable_steps.append((fname, "LIBNAME", f"LIBNAME {step.libref}", ()))
+            elif isinstance(step, A.FilenameStmt):
+                # Register fileref in codegen state; emit no-op step
+                if step.path is not None:
+                    self.filerefs[step.fileref] = step.path
+                else:
+                    self.filerefs.pop(step.fileref, None)
+                fname = self._gen_noop_step()
+                runnable_steps.append((fname, "FILENAME", f"FILENAME {step.fileref}", ()))
             elif isinstance(step, A.TitleStmt):
                 fname = self.gen_title_step(step)
                 runnable_steps.append((fname, "TITLE", f"TITLE {step.number}", ()))
@@ -1393,12 +1402,14 @@ class CodeGen:
             mode = "log" if s.path.lower() == "log" else "listing"
             self.w(f"_put_mode = {mode!r}")
             return
-        self.w(f"if {s.path!r} not in _file_handles:")
+        # Resolve fileref to actual path; fall back to raw name if not registered
+        file_path = self.filerefs.get(s.path.lower(), s.path)
+        self.w(f"if {file_path!r} not in _file_handles:")
         self.indent += 1
         mode = "a" if s.mod else "w"
-        self.w(f"_file_handles[{s.path!r}] = open({s.path!r}, {mode!r})")
+        self.w(f"_file_handles[{file_path!r}] = open({file_path!r}, {mode!r})")
         self.indent -= 1
-        self.w(f"_put_target = _file_handles[{s.path!r}]")
+        self.w(f"_put_target = _file_handles[{file_path!r}]")
         self.w("_put_mode = 'file'")
         self.w(f"_put_sep = {(s.dlm or ' ')!r}")
 
@@ -1713,6 +1724,15 @@ class CodeGen:
             self.w(f"_r.ods_{stmt.destination}_open({stmt.path!r})")
         else:
             self.w(f"_r.ods_{stmt.destination}_close()")
+        self.indent -= 1
+        return fname
+
+    def _gen_noop_step(self) -> str:
+        self.step_idx += 1
+        fname = f"_step_{self.step_idx}"
+        self.w(f"def {fname}():")
+        self.indent += 1
+        self.w("pass")
         self.indent -= 1
         return fname
 
@@ -2032,17 +2052,19 @@ class CodeGen:
             rows_src = "[" + ", ".join(self._dict_literal(r) for r in rows) + "]"
             self.w(f"_iter = [(row, {{}}) for row in {rows_src}]")
         elif infile_stmt is not None and input_stmt is not None:
+            # Resolve fileref to actual path; fall back to raw name if not registered
+            infile_path = self.filerefs.get(infile_stmt.path.lower(), infile_stmt.path)
             if input_stmt.items is not None:
                 self.w(
                     f"_iter = [(row, {{}}) for row in _r.read_infile_columns("
-                    f"{infile_stmt.path!r}, {input_stmt.items!r}, "
+                    f"{infile_path!r}, {input_stmt.items!r}, "
                     f"firstobs={infile_stmt.firstobs!r}, obs={infile_stmt.obs!r})]"
                 )
             else:
                 varspec = [(n, c) for (n, c) in input_stmt.vars]
                 self.w(
                     f"_iter = [(row, {{}}) for row in _r.read_infile("
-                    f"{infile_stmt.path!r}, {varspec!r}, dlm={infile_stmt.dlm!r}, "
+                    f"{infile_path!r}, {varspec!r}, dlm={infile_stmt.dlm!r}, "
                     f"dsd={infile_stmt.dsd!r}, firstobs={infile_stmt.firstobs!r}, "
                     f"obs={infile_stmt.obs!r})]"
                 )

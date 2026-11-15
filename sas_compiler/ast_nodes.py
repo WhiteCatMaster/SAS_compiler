@@ -467,6 +467,12 @@ class LibnameStmt:
 
 
 @dataclass
+class FilenameStmt:
+    fileref: str
+    path: str | None  # None means "filename fileref clear;" or TEMP
+
+
+@dataclass
 class OdsStmt:
     """ODS HTML FILE="path"; / ODS HTML CLOSE; / bare ODS HTML;"""
     action: str  # 'open' or 'close'
