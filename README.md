@@ -1,5 +1,11 @@
 # sas-compiler
 
+> **Disclaimer:** SAS and SAS Studio are registered trademarks of SAS Institute Inc.,
+> Cary, NC, USA. This project is an independent open-source compiler for the SAS
+> language and is **not affiliated with, endorsed by, or in any way associated with
+> SAS Institute Inc.** The SAS language specification referenced here is derived
+> solely from publicly available SAS documentation.
+
 A compiler for (a substantial subset of) the SAS language: the macro
 language, the DATA step, and several common PROC steps. It compiles SAS
 source to plain Python (pandas + duckdb), which you can run directly.

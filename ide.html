@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SAS Studio</title>
+<title>sas-compiler IDE</title>
 
 <!-- CodeMirror core -->
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
@@ -493,8 +493,8 @@ body{
 <!-- ══ HEADER ══════════════════════════════════════════════════════ -->
 <div id="header">
   <div class="sas-logo">
-    <span class="sas-logo-box">SAS</span>
-    <span class="sas-app-name">Studio</span>
+    <span class="sas-logo-box">sasc</span>
+    <span class="sas-app-name">IDE</span>
     <span class="sas-app-sub">— sas-compiler</span>
   </div>
   <div id="hdr-right">
@@ -954,7 +954,7 @@ CodeMirror.defineMode("sas-studio", function() {
 CodeMirror.defineMIME("text/x-sas", "sas-studio");
 
 // ── Init editor ────────────────────────────────────────────────────
-const DEFAULT_SRC = `/* SAS Studio — sas-compiler IDE */
+const DEFAULT_SRC = `/* sas-compiler IDE */
 
 data work.people;
   input name $ age salary;
