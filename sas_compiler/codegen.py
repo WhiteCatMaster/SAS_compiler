@@ -5001,9 +5001,18 @@ class CodeGen:
         dsname = self._resolve_ds(proc)
         var_clause = self._clause(proc, "var")
         by_clause = self._clause(proc, "by")
+        freq_clause = self._clause(proc, "freq")
+        freq_var = freq_clause[0][0] if freq_clause else None
         by_vars = [n for n, _ in by_clause] if by_clause else []
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
+        # FREQ statement: expand rows by frequency weight before analysis
+        if freq_var:
+            self.w(f"if {freq_var!r} in _df.columns:")
+            self.indent += 1
+            self.w(f"_freq_wt = pd.to_numeric(_df[{freq_var!r}], errors='coerce').fillna(0).astype(int).clip(lower=0)")
+            self.w("_df = _df.loc[_df.index.repeat(_freq_wt)].reset_index(drop=True)")
+            self.indent -= 1
         if var_clause:
             var_list = [n for n, _ in var_clause]
         else:
