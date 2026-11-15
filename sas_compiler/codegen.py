@@ -9306,9 +9306,9 @@ class CodeGen:
         self._validate_proc_options(proc, ("data", "obs", "firstobs"), "GLM")
         self._validate_proc_clauses(
             proc,
-            ("model", "class", "output", "where"),
+            ("model", "class", "output", "where", "lsmeans"),
             "GLM",
-            "MODEL, CLASS, OUTPUT, and WHERE",
+            "MODEL, CLASS, LSMEANS, OUTPUT, and WHERE",
         )
         model_clauses = [payload for kind, payload in proc.clauses if kind == "model"]
         if len(model_clauses) != 1 or not model_clauses[0]:
@@ -9321,6 +9321,24 @@ class CodeGen:
         class_clause = self._clause(proc, "class")
         class_vars = [n for n, _ in class_clause] if class_clause else []
         output_clause = self._clause(proc, "output")
+        # Collect all lsmeans clauses: payload is raw text "lsmeans vars / opts;"
+        lsmeans_vars: list[str] = []
+        lsmeans_opts: dict = {}
+        for kind, payload in proc.clauses:
+            if kind == "lsmeans" and isinstance(payload, str):
+                # Strip the leading "lsmeans" keyword and trailing semicolon
+                body = re.sub(r"(?i)^\s*lsmeans\s+", "", payload).rstrip(";").strip()
+                # Split on "/" to separate vars from options
+                parts = body.split("/", 1)
+                var_part = parts[0].strip()
+                opt_part = parts[1] if len(parts) > 1 else ""
+                lsmeans_vars.extend(
+                    v.lower() for v in var_part.split() if re.match(r"^[A-Za-z_]\w*$", v)
+                )
+                if re.search(r"\bpdiff\b", opt_part, re.I):
+                    lsmeans_opts["pdiff"] = True
+                if re.search(r"\bstderr\b", opt_part, re.I):
+                    lsmeans_opts["stderr"] = True
         dsname = self._resolve_ds(proc)
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
@@ -9335,6 +9353,11 @@ class CodeGen:
         )
         if out:
             self._store_out(output_clause.get("out_raw"), out, "_scored")
+        if lsmeans_vars:
+            self.w(
+                f"_r.proc_glm_lsmeans(_df, {y!r}, {xs!r}, {class_vars!r}, "
+                f"{lsmeans_vars!r}, {lsmeans_opts!r})"
+            )
 
     def _gen_proc_phreg(self, proc: A.ProcStep):
         """PROC PHREG (Cox proportional hazards regression). The MODEL

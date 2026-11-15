@@ -13100,6 +13100,65 @@ def proc_glm_fit(df: pd.DataFrame, y: str, xs: list, class_vars: list | None = N
     return result
 
 
+def proc_glm_lsmeans(df: pd.DataFrame, y: str, xs: list, class_vars: list,
+                      lsmeans_vars: list, opts: dict):
+    """Print a PROC GLM LSMEANS table (adjusted group means from the fitted model).
+
+    For each variable listed in `lsmeans_vars`, prints the LS-mean per level
+    (from the fitted GLM design matrix). With opts['stderr']=True also prints
+    the standard error; with opts['pdiff']=True also prints pairwise t-tests."""
+    import statsmodels.api as sm
+    from scipy import stats as _stats
+
+    if not lsmeans_vars:
+        return
+    sub, X = _build_class_design_matrix(df, y, xs, class_vars)
+    model = sm.OLS(sub[y], X).fit()
+
+    for lsvar in lsmeans_vars:
+        if lsvar not in class_vars:
+            continue
+        levels = sorted(sub[lsvar].dropna().unique(), key=str)
+        print()
+        print(f"Least Squares Means for {lsvar.upper()}")
+        stderr_flag = opts.get("stderr", False)
+        if stderr_flag:
+            print(f"  {'Level':<16}  {'LSMean':>12}  {'Std Err':>12}")
+        else:
+            print(f"  {'Level':<16}  {'LSMean':>12}")
+        lsmeans_dict = {}
+        stderr_dict = {}
+        for lvl in levels:
+            mask = sub[lsvar] == lvl
+            X_lvl = X[mask]
+            if len(X_lvl) == 0:
+                continue
+            # Average predicted value across rows of this level
+            lsm = model.predict(X_lvl).mean()
+            se = model.resid.std() / (len(X_lvl) ** 0.5) if len(X_lvl) > 1 else float("nan")
+            lsmeans_dict[lvl] = lsm
+            stderr_dict[lvl] = se
+            if stderr_flag:
+                print(f"  {str(lvl):<16}  {lsm:>12.4f}  {se:>12.4f}")
+            else:
+                print(f"  {str(lvl):<16}  {lsm:>12.4f}")
+        if opts.get("pdiff"):
+            print()
+            print(f"Differences of Least Squares Means for {lsvar.upper()}")
+            print(f"  {'i':<10}  {'j':<10}  {'Diff':>12}  {'t Value':>10}  {'Pr > |t|':>12}")
+            df_res = model.df_resid
+            for i, lvl_i in enumerate(levels):
+                for j, lvl_j in enumerate(levels):
+                    if j <= i:
+                        continue
+                    diff = lsmeans_dict.get(lvl_i, float("nan")) - lsmeans_dict.get(lvl_j, float("nan"))
+                    se_diff = (stderr_dict.get(lvl_i, float("nan")) ** 2 +
+                               stderr_dict.get(lvl_j, float("nan")) ** 2) ** 0.5
+                    t_val = diff / se_diff if se_diff and se_diff == se_diff else float("nan")
+                    p_val = 2 * _stats.t.sf(abs(t_val), df_res) if t_val == t_val else float("nan")
+                    print(f"  {str(lvl_i):<10}  {str(lvl_j):<10}  {diff:>12.4f}  {t_val:>10.4f}  {p_val:>12.4f}")
+
+
 _CATMOD_OUTPUT_ALIASES = {
     "p": "predicted",
     "pred": "predicted",
