@@ -8828,7 +8828,7 @@ def _proc_logistic_print_sas(model, y: str, sub, X):
 
 def proc_logistic_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None = None,
                        class_vars: list | None = None, selection: str | None = None,
-                       slstay: float = 0.05, slentry: float = 0.05):
+                       covb: bool = False, slstay: float = 0.05, slentry: float = 0.05):
     """Fit a binary logistic regression (statsmodels), print its summary,
     and optionally return predicted-probability columns per `out_stats`.
     Predictors named in `class_vars` are dummy-encoded (drop_first) as
@@ -8849,6 +8849,18 @@ def proc_logistic_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None
     else:
         model = sm.Logit(sub[y], X).fit(disp=0)
     _proc_logistic_print_sas(model, y, sub, X)
+    if covb:
+        cov = model.cov_params()
+        param_names = [("Intercept" if n == "const" else n) for n in cov.columns]
+        print()
+        print("Estimated Covariance Matrix")
+        print()
+        w = max(10, max(len(n) for n in param_names) + 2)
+        print("".rjust(w) + "".join(n.rjust(w) for n in param_names))
+        for i, row_name in enumerate(param_names):
+            vals = "".join(f"{float(cov.iloc[i, j]):>10.4f}" for j in range(len(param_names)))
+            print(f"{row_name.rjust(w)}{vals}")
+        print()
     predicted_probs = model.predict(X)
     if not out_stats:
         return None

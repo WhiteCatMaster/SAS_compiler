@@ -8272,6 +8272,7 @@ class CodeGen:
         slstay = float(slstay_m.group(1)) if slstay_m else 0.05
         slentry_m = re.search(r"(?i)\bslentry\s*=\s*([\d.]+)", model_opts)
         slentry = float(slentry_m.group(1)) if slentry_m else 0.05
+        want_covb = bool(re.search(r"(?i)\bcovb\b", model_opts))
         class_clause = self._clause(proc, "class")
         class_vars = [n for n, _ in class_clause] if class_clause else []
         output_clause = self._clause(proc, "output")
@@ -8286,7 +8287,7 @@ class CodeGen:
         self.w(
             f"_scored = _r.proc_logistic_fit(_df, {y!r}, {xs!r}, out_stats={out_stats_lit}, "
             f"class_vars={class_vars!r}, selection={selection!r}, "
-            f"slstay={slstay!r}, slentry={slentry!r})"
+            f"covb={want_covb!r}, slstay={slstay!r}, slentry={slentry!r})"
         )
         if out:
             self._store_out(output_clause.get("out_raw"), out, "_scored")
