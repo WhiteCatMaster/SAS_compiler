@@ -5862,10 +5862,11 @@ class CodeGen:
             methods.append("spearman")
         if proc.options.get("kendall") not in (None, False, "0"):
             methods.append("kendall")
+        noprint = bool(proc.options.get("noprint"))
         if with_cols:
-            self.w(f"_corr = _r.proc_corr_with_report(_df, {cl}, {with_cols!r}, methods={methods!r})")
+            self.w(f"_corr = _r.proc_corr_with_report(_df, {cl}, {with_cols!r}, methods={methods!r}, noprint={noprint!r})")
         else:
-            self.w(f"_corr = _r.proc_corr_report(_df, {cl}, methods={methods!r})")
+            self.w(f"_corr = _r.proc_corr_report(_df, {cl}, methods={methods!r}, noprint={noprint!r})")
         out = proc.options.get("out") or proc.options.get("outp")
         raw_out = out
         if isinstance(out, str):

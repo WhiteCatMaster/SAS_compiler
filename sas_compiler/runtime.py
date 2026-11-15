@@ -4936,79 +4936,96 @@ def _corr_print_matrix(cols, sub, method_fn, title, n):
     return corr
 
 
-def proc_corr_report(df: pd.DataFrame, cols: list, methods: list | None = None):
+def proc_corr_report(df: pd.DataFrame, cols: list, methods: list | None = None,
+                      noprint: bool = False):
     """Print a PROC CORR-style Pearson (and optionally Spearman/Kendall)
     correlation report and return the Pearson correlation matrix as a DataFrame."""
     from scipy import stats as _stats
+    import io as _io
 
     sub = df[cols].apply(pd.to_numeric, errors="coerce")
-    print(f"{len(cols)} Variables: " + "  ".join(cols))
-    print()
-    corr = _corr_print_matrix(cols, sub, _stats.pearsonr,
-                              "Pearson Correlation Coefficients", len(sub))
-    for m in (methods or []):
-        if m == "spearman":
-            _corr_print_matrix(cols, sub, _stats.spearmanr,
-                               "Spearman Correlation Coefficients", len(sub))
-        elif m == "kendall":
-            _corr_print_matrix(cols, sub, _stats.kendalltau,
-                               "Kendall Tau-b Correlation Coefficients", len(sub))
+    if noprint:
+        import sys as _sys
+        _old = _sys.stdout; _sys.stdout = _io.StringIO()
+    try:
+        print(f"{len(cols)} Variables: " + "  ".join(cols))
+        print()
+        corr = _corr_print_matrix(cols, sub, _stats.pearsonr,
+                                  "Pearson Correlation Coefficients", len(sub))
+        for m in (methods or []):
+            if m == "spearman":
+                _corr_print_matrix(cols, sub, _stats.spearmanr,
+                                   "Spearman Correlation Coefficients", len(sub))
+            elif m == "kendall":
+                _corr_print_matrix(cols, sub, _stats.kendalltau,
+                                   "Kendall Tau-b Correlation Coefficients", len(sub))
+    finally:
+        if noprint:
+            _sys.stdout = _old
     return corr
 
 
 def proc_corr_with_report(df: pd.DataFrame, cols: list, with_cols: list,
-                           methods: list | None = None):
+                           methods: list | None = None, noprint: bool = False):
     """PROC CORR with a WITH statement: Pearson r (and optionally Spearman/Kendall)
     of each VAR variable against each WITH variable."""
     from scipy import stats as _stats
 
     allc = list(dict.fromkeys(cols + with_cols))
     sub = df[allc].apply(pd.to_numeric, errors="coerce")
-    print(f"Variables: {'  '.join(cols)}")
-    print(f"With Variables: {'  '.join(with_cols)}")
-    print()
-    width = max(10, max(len(c) for c in allc) + 2)
-    print("".rjust(width) + "".join(c.rjust(width) for c in with_cols))
-    out = pd.DataFrame(index=cols, columns=with_cols, dtype=float)
-    for c1 in cols:
-        rvals, pvals = [], []
-        for c2 in with_cols:
-            pair = sub[[c1, c2]].dropna()
-            if c1 == c2:
-                r, p = 1.0, 0.0
-            elif len(pair) < 2:
-                r, p = float("nan"), float("nan")
-            else:
-                r, p = _stats.pearsonr(pair[c1], pair[c2])
-            out.loc[c1, c2] = r
-            rvals.append(r)
-            pvals.append(p)
-        print(c1.rjust(width) + "".join(f"{v:.4f}".rjust(width) for v in rvals))
-        print("".rjust(width) + "".join(f"<{p:.4f}>".rjust(width) for p in pvals))
-    print()
-    for m in (methods or []):
-        if m == "spearman":
-            fn = _stats.spearmanr
-            print("Spearman Correlation Coefficients")
-        elif m == "kendall":
-            fn = _stats.kendalltau
-            print("Kendall Tau-b Correlation Coefficients")
-        else:
-            continue
+    if noprint:
+        import sys as _sys, io as _io
+        _old = _sys.stdout; _sys.stdout = _io.StringIO()
+    try:
+        out = None
+        print(f"Variables: {'  '.join(cols)}")
+        print(f"With Variables: {'  '.join(with_cols)}")
+        print()
+        width = max(10, max(len(c) for c in allc) + 2)
         print("".rjust(width) + "".join(c.rjust(width) for c in with_cols))
+        out = pd.DataFrame(index=cols, columns=with_cols, dtype=float)
         for c1 in cols:
-            rvals2, pvals2 = [], []
+            rvals, pvals = [], []
             for c2 in with_cols:
                 pair = sub[[c1, c2]].dropna()
-                if len(pair) < 2:
-                    r2, p2 = float("nan"), float("nan")
+                if c1 == c2:
+                    r, p = 1.0, 0.0
+                elif len(pair) < 2:
+                    r, p = float("nan"), float("nan")
                 else:
-                    r2, p2 = fn(pair[c1], pair[c2])
-                rvals2.append(r2)
-                pvals2.append(p2)
-            print(c1.rjust(width) + "".join(f"{v:.4f}".rjust(width) for v in rvals2))
-            print("".rjust(width) + "".join(f"<{p:.4f}>".rjust(width) for p in pvals2))
+                    r, p = _stats.pearsonr(pair[c1], pair[c2])
+                out.loc[c1, c2] = r
+                rvals.append(r)
+                pvals.append(p)
+            print(c1.rjust(width) + "".join(f"{v:.4f}".rjust(width) for v in rvals))
+            print("".rjust(width) + "".join(f"<{p:.4f}>".rjust(width) for p in pvals))
         print()
+        for m in (methods or []):
+            if m == "spearman":
+                fn = _stats.spearmanr
+                print("Spearman Correlation Coefficients")
+            elif m == "kendall":
+                fn = _stats.kendalltau
+                print("Kendall Tau-b Correlation Coefficients")
+            else:
+                continue
+            print("".rjust(width) + "".join(c.rjust(width) for c in with_cols))
+            for c1 in cols:
+                rvals2, pvals2 = [], []
+                for c2 in with_cols:
+                    pair = sub[[c1, c2]].dropna()
+                    if len(pair) < 2:
+                        r2, p2 = float("nan"), float("nan")
+                    else:
+                        r2, p2 = fn(pair[c1], pair[c2])
+                    rvals2.append(r2)
+                    pvals2.append(p2)
+                print(c1.rjust(width) + "".join(f"{v:.4f}".rjust(width) for v in rvals2))
+                print("".rjust(width) + "".join(f"<{p:.4f}>".rjust(width) for p in pvals2))
+            print()
+    finally:
+        if noprint:
+            _sys.stdout = _old
     return out
 
 
