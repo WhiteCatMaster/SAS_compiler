@@ -4030,6 +4030,8 @@ class CodeGen:
                     bits |= (1 << (len(cl) - 1 - i))
             return bits
 
+        chartype = bool(proc.options.get("chartype"))
+
         self.w(f"_means_alpha = {alpha!r}")
         self.w("_rows = []")
         for combo in combos:
@@ -4044,7 +4046,11 @@ class CodeGen:
                 self.indent += 1
                 self.w("_row = {}")
             if not by_only_mode:
-                self.w(f"_row['_type_'] = {type_val}")
+                if chartype and class_list:
+                    type_str = format(type_val, f"0{len(class_list)}b")
+                    self.w(f"_row['_type_'] = {type_str!r}")
+                else:
+                    self.w(f"_row['_type_'] = {type_val}")
                 self.w("_row['_freq_'] = len(_grp)")
             self.w(f"for _v in {vl}:")
             self.indent += 1
