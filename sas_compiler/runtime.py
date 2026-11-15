@@ -4904,15 +4904,10 @@ def finalize_dataset(rows, keep=None, drop=None, rename=None, fallback_cols=None
 
 
 # ---------------- statistical PROCs (CORR / REG / LOGISTIC) ----------------
-def proc_corr_report(df: pd.DataFrame, cols: list):
-    """Print a PROC CORR-style Pearson correlation report (r and p-value
-    per pair) and return the correlation matrix as a DataFrame."""
+def _corr_print_matrix(cols, sub, method_fn, title, n):
+    """Helper: print one correlation matrix block (Pearson, Spearman, or Kendall)."""
     from scipy import stats as _stats
-
-    sub = df[cols].apply(pd.to_numeric, errors="coerce")
-    print(f"{len(cols)} Variables: " + "  ".join(cols))
-    print()
-    print("Pearson Correlation Coefficients, N = " + str(len(sub)))
+    print(title + ", N = " + str(n))
     print("Prob > |r| under H0: Rho=0")
     print()
     width = max(10, max(len(c) for c in cols) + 2)
@@ -4927,7 +4922,7 @@ def proc_corr_report(df: pd.DataFrame, cols: list):
             elif len(pair) < 2:
                 r, p = float("nan"), float("nan")
             else:
-                r, p = _stats.pearsonr(pair[c1], pair[c2])
+                r, p = method_fn(pair[c1], pair[c2])
             corr.loc[c1, c2] = r
             rvals.append(r)
             pvals.append(p)
@@ -4940,10 +4935,30 @@ def proc_corr_report(df: pd.DataFrame, cols: list):
     return corr
 
 
-def proc_corr_with_report(df: pd.DataFrame, cols: list, with_cols: list):
-    """PROC CORR with a WITH statement: Pearson r (and p-value) of each
-    VAR variable against each WITH variable. Returns the r DataFrame
-    (index=VAR vars, columns=WITH vars)."""
+def proc_corr_report(df: pd.DataFrame, cols: list, methods: list | None = None):
+    """Print a PROC CORR-style Pearson (and optionally Spearman/Kendall)
+    correlation report and return the Pearson correlation matrix as a DataFrame."""
+    from scipy import stats as _stats
+
+    sub = df[cols].apply(pd.to_numeric, errors="coerce")
+    print(f"{len(cols)} Variables: " + "  ".join(cols))
+    print()
+    corr = _corr_print_matrix(cols, sub, _stats.pearsonr,
+                              "Pearson Correlation Coefficients", len(sub))
+    for m in (methods or []):
+        if m == "spearman":
+            _corr_print_matrix(cols, sub, _stats.spearmanr,
+                               "Spearman Correlation Coefficients", len(sub))
+        elif m == "kendall":
+            _corr_print_matrix(cols, sub, _stats.kendalltau,
+                               "Kendall Tau-b Correlation Coefficients", len(sub))
+    return corr
+
+
+def proc_corr_with_report(df: pd.DataFrame, cols: list, with_cols: list,
+                           methods: list | None = None):
+    """PROC CORR with a WITH statement: Pearson r (and optionally Spearman/Kendall)
+    of each VAR variable against each WITH variable."""
     from scipy import stats as _stats
 
     allc = list(dict.fromkeys(cols + with_cols))
@@ -4970,6 +4985,29 @@ def proc_corr_with_report(df: pd.DataFrame, cols: list, with_cols: list):
         print(c1.rjust(width) + "".join(f"{v:.4f}".rjust(width) for v in rvals))
         print("".rjust(width) + "".join(f"<{p:.4f}>".rjust(width) for p in pvals))
     print()
+    for m in (methods or []):
+        if m == "spearman":
+            fn = _stats.spearmanr
+            print("Spearman Correlation Coefficients")
+        elif m == "kendall":
+            fn = _stats.kendalltau
+            print("Kendall Tau-b Correlation Coefficients")
+        else:
+            continue
+        print("".rjust(width) + "".join(c.rjust(width) for c in with_cols))
+        for c1 in cols:
+            rvals2, pvals2 = [], []
+            for c2 in with_cols:
+                pair = sub[[c1, c2]].dropna()
+                if len(pair) < 2:
+                    r2, p2 = float("nan"), float("nan")
+                else:
+                    r2, p2 = fn(pair[c1], pair[c2])
+                rvals2.append(r2)
+                pvals2.append(p2)
+            print(c1.rjust(width) + "".join(f"{v:.4f}".rjust(width) for v in rvals2))
+            print("".rjust(width) + "".join(f"<{p:.4f}>".rjust(width) for p in pvals2))
+        print()
     return out
 
 
@@ -7712,12 +7750,10 @@ def proc_reg_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None = No
     if not out_stats:
         return None
     result = df.loc[sub.index].copy()
-    for key in ("p", "pred", "predicted"):
-        for name in out_stats.get(key, []):
-            result[name] = model.predict(X)
-    for key in ("r", "residual"):
-        for name in out_stats.get(key, []):
-            result[name] = model.resid
+    for name in out_stats.get("p", []):
+        result[name] = model.predict(X)
+    for name in out_stats.get("r", []):
+        result[name] = model.resid
     return result
 
 

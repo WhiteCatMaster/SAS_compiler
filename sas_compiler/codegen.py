@@ -5825,10 +5825,15 @@ class CodeGen:
         cl = repr(cols) if cols is not None else "_cols"
         with_clause = self._clause(proc, "with")
         with_cols = [n for n, _ in with_clause] if with_clause else None
+        methods = []
+        if proc.options.get("spearman") not in (None, False, "0"):
+            methods.append("spearman")
+        if proc.options.get("kendall") not in (None, False, "0"):
+            methods.append("kendall")
         if with_cols:
-            self.w(f"_corr = _r.proc_corr_with_report(_df, {cl}, {with_cols!r})")
+            self.w(f"_corr = _r.proc_corr_with_report(_df, {cl}, {with_cols!r}, methods={methods!r})")
         else:
-            self.w(f"_corr = _r.proc_corr_report(_df, {cl})")
+            self.w(f"_corr = _r.proc_corr_report(_df, {cl}, methods={methods!r})")
         out = proc.options.get("out") or proc.options.get("outp")
         raw_out = out
         if isinstance(out, str):
