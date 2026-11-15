@@ -4274,7 +4274,23 @@ class Parser:
             self.peek().type not in (TokType.SEMI, TokType.EOF)
             and not self.is_kw_any({"run", "quit", "data", "proc"})
         ):
-            if self.peek().type == TokType.IDENT and self.peek(1).type == TokType.OP and self.peek(1).value == "=":
+            # Match stat(var)=name form: IDENT LPAREN IDENT RPAREN OP=
+            _is_stat_paren_form = (
+                self.peek().type == TokType.IDENT
+                and self.peek(1).type == TokType.LPAREN
+                and self.peek(2).type == TokType.IDENT
+                and self.peek(3).type == TokType.RPAREN
+                and self.peek(4).type == TokType.OP and self.peek(4).value == "="
+            )
+            if _is_stat_paren_form:
+                key = self.advance().value.lower()       # stat keyword (e.g. "mean")
+                self.advance()                            # consume LPAREN
+                var = self.advance().value.lower()        # variable name
+                self.advance()                            # consume RPAREN
+                self.advance()                            # consume "="
+                newname = self.advance().value if self.peek().type == TokType.IDENT else key
+                info["stats"].append((key, var, newname))
+            elif self.peek().type == TokType.IDENT and self.peek(1).type == TokType.OP and self.peek(1).value == "=":
                 key = self.advance().value.lower()
                 self.advance()
                 if key == "out":
