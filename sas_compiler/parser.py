@@ -676,6 +676,7 @@ class Parser:
             "datalines": self._parse_datalines,
             "cards": self._parse_datalines,
             "delete": self._parse_delete,
+            "remove": self._parse_delete,  # REMOVE is DELETE in MODIFY context
             "return": self._parse_return,
             "declare": self._parse_declare_hash,
             "goto": self._parse_goto,
