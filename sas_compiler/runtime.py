@@ -678,7 +678,18 @@ def _apply_picture_template(value: float, template: str, pic_opts: dict | None =
             out[i] = ' '
         elif ch == '0':
             out[i] = '0'
-    s = ''.join(out)
+    # Suppress literal punctuation (comma, period, slash, etc.) that is
+    # not preceded by a significant digit — SAS PICTURE rule.
+    s_chars = out[:]
+    seen_digit = False
+    for i, ch in enumerate(s_chars):
+        if ch.isdigit() and ch != ' ':
+            seen_digit = True
+        elif not ch.isdigit() and ch not in (' ', '-', '+'):
+            # punctuation literal: suppress if no significant digit seen yet
+            if not seen_digit:
+                s_chars[i] = ' '
+    s = ''.join(s_chars)
     # If negative, replace leading space with '-'
     if neg:
         for i, ch in enumerate(s):
