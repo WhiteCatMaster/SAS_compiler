@@ -4329,6 +4329,7 @@ class CodeGen:
             show_frequency = not bool(re.search(r"(?i)\bnofreq\b", option_text))
             show_percent = not bool(re.search(r"(?i)\bnopercent\b", option_text))
             cumcol = bool(re.search(r"(?i)\bcumcol\b", option_text))
+            want_list = bool(re.search(r"(?i)\blist\b", option_text))
             want_expected = bool(re.search(r"(?i)\bexpected\b", option_text))
             want_cellchi2 = bool(re.search(r"(?i)\bcellchi2\b", option_text))
             want_deviation = bool(re.search(r"(?i)\bdeviation\b", option_text))
@@ -4371,6 +4372,7 @@ class CodeGen:
                 "nlevels": nlevels,
                 "order": order,
                 "want_exact": want_exact,
+                "want_list": want_list,
             }
 
             # TABLES requests are separated by whitespace, but whitespace is
@@ -4451,7 +4453,7 @@ class CodeGen:
                 f"cellchi2={options['cellchi2']!r}, deviation={options['deviation']!r}, "
                 f"residual={options['residual']!r}, testp={options['testp']!r}, "
                 f"order={order!r}, nlevels={nlevels!r}, "
-                f"weight_var={weight_var!r})"
+                f"weight_var={weight_var!r}, list_format={options['want_list']!r})"
             )
             if has_cell_output:
                 if by_vars:

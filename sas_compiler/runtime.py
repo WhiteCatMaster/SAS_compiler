@@ -6302,7 +6302,7 @@ def proc_freq_table(df: pd.DataFrame, variables, *, include_missing: bool = Fals
                     cellchi2: bool = False, deviation: bool = False,
                     residual: bool = False, testp=None,
                     order: str = "internal", nlevels: int | None = None,
-                    weight_var: str | None = None):
+                    weight_var: str | None = None, list_format: bool = False):
     """Print a complete SAS-style one- or two-way FREQ table and return rows.
 
     ``variables`` is either ``[var]`` or ``[row_var, column_var]``.  The
@@ -6671,6 +6671,49 @@ def proc_freq_table(df: pd.DataFrame, variables, *, include_missing: bool = Fals
     if not noprint:
         print(f"Table: {row_var}*{col_var}")
         print()
+
+        if list_format:
+            # LIST option: flat cell listing (like n-way format) instead of matrix
+            headers = [row_var, col_var]
+            if show_frequency:
+                headers.append("Frequency")
+            if show_percent:
+                headers.append("Percent")
+            if not nocum and show_frequency:
+                headers.append("Cumulative Frequency")
+            if not nocum and show_percent:
+                headers.append("Cumulative Percent")
+            rows = []
+            running = 0
+            for ri, (row_value, _rt) in enumerate(row_levels):
+                for ci, (col_value, _ct) in enumerate(col_levels):
+                    count = counts[ri][ci]
+                    running += count
+                    pct = 100.0 * count / n if n else 0.0
+                    cpct = 100.0 * running / n if n else 0.0
+                    row = [_freq_text(row_value), _freq_text(col_value)]
+                    if show_frequency:
+                        row.append(str(count))
+                    if show_percent:
+                        row.append(f"{pct:.2f}")
+                    if not nocum and show_frequency:
+                        row.append(str(running))
+                    if not nocum and show_percent:
+                        row.append(f"{cpct:.2f}")
+                    rows.append(row)
+            total_row = ["", "Total"]
+            if show_frequency:
+                total_row.append(str(n))
+            if show_percent:
+                total_row.append(f"{100.0 if n else 0.0:.2f}")
+            if not nocum and show_frequency:
+                total_row.append(str(n))
+            if not nocum and show_percent:
+                total_row.append(f"{100.0 if n else 0.0:.2f}")
+            rows.append(total_row)
+            _freq_print_grid(headers, rows)
+            print()
+            return records
 
         def print_matrix(title: str, values, *, integer: bool = False,
                          total_values=None, grand_total=None,
