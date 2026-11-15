@@ -11400,6 +11400,7 @@ class CodeGen:
 
         allowed_options = {
             "data", "out", "method", "delta", "limit", "extrapolate",
+            "from", "to",  # calendar frequency conversion
             # These are the standard dataset options understood by the
             # common PROC filter helper and are harmless here.
             "obs", "firstobs",
@@ -11409,7 +11410,7 @@ class CodeGen:
             raise CodegenError(
                 "PROC EXPAND: unsupported option(s) "
                 + ", ".join(name.upper() + "=" for name in unknown_options)
-                + "; supported options are DATA=, OUT=, METHOD=, DELTA=, "
+                + "; supported options are DATA=, OUT=, FROM=, TO=, METHOD=, DELTA=, "
                 "LIMIT=, and EXTRAPOLATE"
             )
 
@@ -11622,12 +11623,15 @@ class CodeGen:
                 f"PROC EXPAND: unsupported statement {str(key).upper()!r}{detail}"
             )
 
+        from_freq = (proc.options.get("from") or "").strip().lower() or None
+        to_freq = (proc.options.get("to") or "").strip().lower() or None
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         self.w(
             f"_df = _r.proc_expand(_df, {id_var!r}, {specs!r}, "
             f"method={method!r}, delta={delta!r}, limit={limit!r}, "
-            f"extrapolate={extrapolate!r}, by_vars={by_vars!r}, methods={methods!r})"
+            f"extrapolate={extrapolate!r}, by_vars={by_vars!r}, methods={methods!r}, "
+            f"from_freq={from_freq!r}, to_freq={to_freq!r})"
         )
         self._store_out(out_raw, out, "_df")
 

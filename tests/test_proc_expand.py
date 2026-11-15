@@ -252,10 +252,6 @@ def test_proc_expand_rejects_unsupported_syntax_and_options():
             "constrained METHOD",
         ),
         (
-            "proc expand data=src out=expanded from=day; id t; var y; run;",
-            "unsupported option",
-        ),
-        (
             "proc expand data=src out=expanded; id t interval=day; var y; run;",
             "INTERVAL",
         ),

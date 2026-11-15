@@ -17427,6 +17427,8 @@ def proc_expand(
     extrapolate: bool = False,
     by_vars: list | None = None,
     methods: dict | None = None,
+    from_freq: str | None = None,
+    to_freq: str | None = None,
 ) -> pd.DataFrame:
     """Expand numeric time series onto a regular ID grid.
 
@@ -17453,6 +17455,37 @@ def proc_expand(
         raise ValueError("PROC EXPAND: DATA= has duplicate column names")
     if len(df) == 0:
         raise ValueError("PROC EXPAND: DATA= has no observations")
+
+    # FROM= / TO= calendar frequency conversion: convert SAS date integer
+    # column to a regular DatetimeIndex, resample, then write back as SAS dates.
+    _SAS_FREQ_MAP = {
+        "day": "D", "week": "W-MON", "semimonth": "SMS", "month": "MS",
+        "qtr": "QS", "quarter": "QS", "semiyear": "2QS", "year": "YS",
+        "tenday": "10D",
+    }
+    if from_freq and to_freq:
+        from_pd = _SAS_FREQ_MAP.get(from_freq.lower())
+        to_pd = _SAS_FREQ_MAP.get(to_freq.lower())
+        if from_pd and to_pd:
+            _sas_epoch = pd.Timestamp("1960-01-01")
+            df = df.copy()
+            # Convert SAS date integer to Timestamps
+            df["__dt__"] = pd.to_datetime(
+                df[id_var].apply(lambda v: _sas_epoch + pd.Timedelta(days=int(v)) if pd.notna(v) else pd.NaT)
+            )
+            df = df.set_index("__dt__")
+            # Determine which columns to interpolate
+            numeric_cols = [c for c in df.columns if c != id_var and pd.api.types.is_numeric_dtype(df[c])]
+            # Resample to target frequency with linear interpolation
+            df_resampled = df[numeric_cols].resample(to_pd).interpolate(method="time")
+            # Write back the SAS date as the id_var
+            df_resampled[id_var] = df_resampled.index.map(
+                lambda dt: (dt - _sas_epoch).days
+            ).astype(float)
+            df_resampled = df_resampled.reset_index(drop=True)
+            # Reorder columns to put id_var first
+            cols_order = [id_var] + [c for c in df_resampled.columns if c != id_var]
+            return df_resampled[cols_order]
 
     method_names = {"linear", "spline", "step", "none"}
     method_aliases = {"join": "linear"}
