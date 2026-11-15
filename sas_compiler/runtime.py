@@ -7712,10 +7712,12 @@ def proc_reg_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None = No
     if not out_stats:
         return None
     result = df.loc[sub.index].copy()
-    for name in out_stats.get("p", []):
-        result[name] = model.predict(X)
-    for name in out_stats.get("r", []):
-        result[name] = model.resid
+    for key in ("p", "pred", "predicted"):
+        for name in out_stats.get(key, []):
+            result[name] = model.predict(X)
+    for key in ("r", "residual"):
+        for name in out_stats.get(key, []):
+            result[name] = model.resid
     return result
 
 
