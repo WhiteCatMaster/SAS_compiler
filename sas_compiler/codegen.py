@@ -3745,6 +3745,12 @@ class CodeGen:
             self.w("_miss = [c for c in _req if c.lower() not in _col_map]")
             self.w("if _miss: print(f\"warning: PROC PRINT VAR not found: {', '.join(_miss)}\")")
             self.w(f"_df = _df[[_col_map[c.lower()] for c in {keep_cols!r} if c.lower() in _col_map]]")
+        if proc.options.get("round") is True:
+            self.w("_df = _df.copy()")
+            self.w("for _rc in _df.select_dtypes(include='number').columns:")
+            self.indent += 1
+            self.w("_df[_rc] = _df[_rc].round(0)")
+            self.indent -= 1
         self.w(f"_fmts = dict(_FMT.get({dsname!r}, {{}}))")
         fmt_clause = self._clause(proc, "format")
         if fmt_clause:
