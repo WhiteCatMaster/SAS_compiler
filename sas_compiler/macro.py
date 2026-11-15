@@ -1217,8 +1217,12 @@ class MacroProcessor:
                         continue
                 if ch == '&':
                     m_v = _re.match(r'&([A-Za-z_]\w*)\.?', text[i:])
-                    if m_v and not self.has_var(m_v.group(1).lower()):
-                        return True
+                    if m_v:
+                        vl = m_v.group(1).lower()
+                        # Defer if var is undefined OR if it may be overwritten at
+                        # runtime by CALL SYMPUT/SYMPUTX (even when %let defines it)
+                        if not self.has_var(vl) or vl in self._runtime_macro_vars:
+                            return True
                     i += 1
                     continue
                 i += 1
