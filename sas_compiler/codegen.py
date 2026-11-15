@@ -9395,9 +9395,9 @@ class CodeGen:
         self._validate_proc_options(proc, ("data", "obs", "firstobs"), "GLM")
         self._validate_proc_clauses(
             proc,
-            ("model", "class", "output", "where", "lsmeans"),
+            ("model", "class", "output", "where", "lsmeans", "means"),
             "GLM",
-            "MODEL, CLASS, LSMEANS, OUTPUT, and WHERE",
+            "MODEL, CLASS, LSMEANS, MEANS, OUTPUT, and WHERE",
         )
         model_clauses = [payload for kind, payload in proc.clauses if kind == "model"]
         if len(model_clauses) != 1 or not model_clauses[0]:
@@ -9447,6 +9447,24 @@ class CodeGen:
                 f"_r.proc_glm_lsmeans(_df, {y!r}, {xs!r}, {class_vars!r}, "
                 f"{lsmeans_vars!r}, {lsmeans_opts!r})"
             )
+        # MEANS clause: compute and display group means per listed CLASS var
+        for kind, payload in proc.clauses:
+            if kind != "means" or not isinstance(payload, str):
+                continue
+            body = re.sub(r"(?i)^\s*means\s+", "", payload).rstrip(";").strip()
+            parts = body.split("/", 1)
+            var_part = parts[0].strip()
+            opt_part = parts[1].strip().lower() if len(parts) > 1 else ""
+            means_vars = [v.strip().lower() for v in var_part.split() if v.strip()]
+            want_tukey = bool(re.search(r"\btukey\b", opt_part))
+            want_bon = bool(re.search(r"\bbon(ferroni)?\b", opt_part))
+            want_dunnett = bool(re.search(r"\bdunnett\b", opt_part))
+            if means_vars:
+                self.w(
+                    f"_r.proc_glm_means(_df, {y!r}, {xs!r}, {class_vars!r}, "
+                    f"{means_vars!r}, tukey={want_tukey!r}, bon={want_bon!r}, "
+                    f"dunnett={want_dunnett!r})"
+                )
 
     def _gen_proc_phreg(self, proc: A.ProcStep):
         """PROC PHREG (Cox proportional hazards regression). The MODEL

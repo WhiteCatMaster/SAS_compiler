@@ -13304,6 +13304,86 @@ def proc_glm_lsmeans(df: pd.DataFrame, y: str, xs: list, class_vars: list,
                     print(f"  {str(lvl_i):<10}  {str(lvl_j):<10}  {diff:>12.4f}  {t_val:>10.4f}  {p_val:>12.4f}")
 
 
+def proc_glm_means(df: pd.DataFrame, y: str, xs: list, class_vars: list,
+                   means_vars: list, *, tukey: bool = False,
+                   bon: bool = False, dunnett: bool = False):
+    """PROC GLM MEANS: print observed group means and optional multiple comparisons."""
+    import statsmodels.api as sm
+    from scipy import stats as _stats
+
+    sub, X = _build_class_design_matrix(df, y, xs, class_vars)
+    model = sm.OLS(sub[y], X).fit()
+    mse = model.mse_resid
+    df_error = model.df_resid
+
+    for mvar in means_vars:
+        if mvar not in df.columns:
+            continue
+        groups = sub.groupby(mvar)[y]
+        levels = sorted(groups.groups.keys(), key=str)
+        group_means = {lvl: groups.get_group(lvl).mean() for lvl in levels}
+        group_ns = {lvl: len(groups.get_group(lvl)) for lvl in levels}
+        group_stds = {lvl: groups.get_group(lvl).std(ddof=1) for lvl in levels}
+
+        print()
+        print(f"Level of  N         Mean       Std Dev")
+        print(f"{mvar.upper()}")
+        for lvl in levels:
+            n = group_ns[lvl]
+            m = group_means[lvl]
+            s = group_stds[lvl] if n > 1 else float("nan")
+            print(f"  {str(lvl):<10}  {n:>3}  {m:>12.6f}  {float(s) if s==s else 0.0:>12.6f}")
+
+        # Tukey HSD multiple comparison
+        if tukey and len(levels) >= 2:
+            print()
+            print(f"Tukey's Studentized Range (HSD) Test for {y.upper()}")
+            print(f"  Alpha                       0.05")
+            print(f"  Error Degrees of Freedom    {int(df_error)}")
+            print(f"  Error Mean Square           {mse:.6f}")
+            # Pairwise comparisons
+            print()
+            print(f"Comparisons significant at the 0.05 level are indicated by ***.")
+            print()
+            print(f"  {'Comparison':<25}  {'Difference':>12}  {'95% CL':>20}")
+            q_crit = _stats.studentized_range.ppf(0.95, len(levels), df_error)
+            for i, lvl_i in enumerate(levels):
+                for j, lvl_j in enumerate(levels):
+                    if j == i:
+                        continue
+                    n_i = group_ns[lvl_i]
+                    n_j = group_ns[lvl_j]
+                    diff = group_means[lvl_i] - group_means[lvl_j]
+                    se = (mse * (1/n_i + 1/n_j) / 2) ** 0.5
+                    hsd = q_crit * se
+                    sig = "***" if abs(diff) > hsd else ""
+                    comp = f"{str(lvl_i)!s} - {str(lvl_j)!s}"
+                    print(f"  {comp:<25}  {diff:>12.4f}  "
+                          f"[{diff-hsd:>8.4f}, {diff+hsd:>8.4f}]  {sig}")
+
+        # Bonferroni
+        if bon and len(levels) >= 2:
+            print()
+            print(f"Bonferroni (Dunn) t Tests for {y.upper()}")
+            k = len(levels)
+            n_comp = k * (k - 1) // 2
+            alpha_adj = 0.05 / n_comp
+            for i, lvl_i in enumerate(levels):
+                for j, lvl_j in enumerate(levels):
+                    if j <= i:
+                        continue
+                    n_i = group_ns[lvl_i]
+                    n_j = group_ns[lvl_j]
+                    diff = group_means[lvl_i] - group_means[lvl_j]
+                    se = (mse * (1/n_i + 1/n_j)) ** 0.5
+                    t_val = diff / se if se else float("nan")
+                    p_val = 2 * _stats.t.sf(abs(t_val), df_error) * n_comp
+                    p_val = min(p_val, 1.0)
+                    comp = f"{str(lvl_i)!s} - {str(lvl_j)!s}"
+                    sig = "***" if p_val < 0.05 else ""
+                    print(f"  {comp:<25}  diff={diff:>10.4f}  t={t_val:>8.4f}  p={p_val:>8.4f}  {sig}")
+
+
 _CATMOD_OUTPUT_ALIASES = {
     "p": "predicted",
     "pred": "predicted",
