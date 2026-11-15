@@ -10387,7 +10387,8 @@ GENMOD_LINK_NAMES = frozenset({"identity", "log", "logit"})
 
 
 def proc_genmod_fit(df: pd.DataFrame, y: str, xs: list, dist: str = "normal",
-                     link: str | None = None):
+                     link: str | None = None, trials: str | None = None,
+                     class_vars: list | None = None):
     """Fit a generalized linear model (statsmodels GLM) and print its
     summary. Generalizes PROC REG (Gaussian/identity) and PROC LOGISTIC
     (Binomial/logit) to other exponential-family distributions with a
@@ -10439,12 +10440,25 @@ def proc_genmod_fit(df: pd.DataFrame, y: str, xs: list, dist: str = "normal",
             )
         link_obj = link_cls()
 
-    sub = df[[y] + xs].apply(pd.to_numeric, errors="coerce").dropna()
-    X = sm.add_constant(sub[xs])
+    if class_vars:
+        sub, X = _build_class_design_matrix(df, y, xs, class_vars)
+        if trials and trials in df.columns:
+            sub = sub.copy()
+            sub[trials] = pd.to_numeric(df.loc[sub.index, trials], errors="coerce")
+            sub = sub.dropna(subset=[trials])
+            X = X.loc[sub.index]
+    else:
+        cols_needed = [y] + xs + ([trials] if trials and trials in df.columns else [])
+        sub = df[cols_needed].apply(pd.to_numeric, errors="coerce").dropna()
+        X = sm.add_constant(sub[xs])
 
     try:
         family_obj = family_cls(link=link_obj) if link_obj is not None else family_cls()
-        model = sm.GLM(sub[y], X, family=family_obj).fit()
+        if trials and trials in sub.columns and dist_key in ("binomial", "bin"):
+            endog = sub[[y, trials]].values
+        else:
+            endog = sub[y]
+        model = sm.GLM(endog, X, family=family_obj).fit()
     except Exception as e:
         raise ValueError(
             f"PROC GENMOD: GLM fit failed for DIST={dist!r} LINK={link!r}: {e}"

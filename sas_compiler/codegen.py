@@ -6750,6 +6750,17 @@ class CodeGen:
         model_raw = self._clause(proc, "model")
         if not model_raw:
             raise CodegenError("PROC GENMOD requires a MODEL statement")
+        # Handle events/trials syntax: "y/n = ..." before the "=" sign
+        # Normalize it to "y = ..." for _parse_model_stmt and extract trials
+        trials_var = None
+        _lhs_match = re.match(r"(?i)\s*([A-Za-z_]\w*)\s*/\s*([A-Za-z_]\w*)\s*=", model_raw)
+        if _lhs_match:
+            trials_var = _lhs_match.group(2).lower()
+            model_raw = re.sub(
+                r"(?i)([A-Za-z_]\w*)\s*/\s*([A-Za-z_]\w*)\s*=",
+                lambda m: m.group(1) + " =",
+                model_raw, count=1,
+            )
         y, xs = self._parse_model_stmt(model_raw)
         model_opts = model_raw.split("/", 1)[1] if "/" in model_raw else ""
 
@@ -6774,10 +6785,14 @@ class CodeGen:
                 "links are IDENTITY, LOG, LOGIT"
             )
 
+        class_clause = self._clause(proc, "class")
+        class_vars = [n for n, _ in class_clause] if class_clause else []
+
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         self.w(
-            f"_r.proc_genmod_fit(_df, {y!r}, {xs!r}, dist={dist!r}, link={link!r})"
+            f"_r.proc_genmod_fit(_df, {y!r}, {xs!r}, dist={dist!r}, link={link!r}, "
+            f"trials={trials_var!r}, class_vars={class_vars!r})"
         )
 
     def _gen_proc_gee(self, proc: A.ProcStep):
