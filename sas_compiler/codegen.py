@@ -5753,10 +5753,18 @@ class CodeGen:
 
     @staticmethod
     def _output_stat_dict(output_clause: dict) -> dict:
+        # Normalize long-form aliases to the short canonical keys used by runtimes.
+        # Note: "pred" is NOT normalized because PROC COUNTREG specifically uses
+        # out_stats.get("pred", []); only "predicted" → "p" and "residual" → "r".
+        _aliases = {
+            "predicted": "p",
+            "residual": "r",
+        }
         out_stats: dict = {}
         for (statkw, var, names) in output_clause.get("stats", []):
             if var is None and isinstance(names, list):
-                out_stats.setdefault(statkw, []).extend(names)
+                key = _aliases.get(statkw.lower(), statkw)
+                out_stats.setdefault(key, []).extend(names)
         return out_stats
 
     def _src_for_option(self, proc: A.ProcStep, key: str) -> tuple:
