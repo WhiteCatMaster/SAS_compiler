@@ -16612,6 +16612,13 @@ def proc_svmachine_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
 
         result = df.loc[mask].copy()
         result["_INTO_"] = pred
+        proba = svm.predict_proba(X)
+        for i, cls in enumerate(svm.classes_):
+            try:
+                cls_lbl = str(int(float(cls))) if float(cls) == int(float(cls)) else str(cls)
+            except (ValueError, OverflowError):
+                cls_lbl = str(cls)
+            result[f"P_{cls_lbl}"] = proba[:, i]
         return result
 
 
@@ -16768,6 +16775,13 @@ def proc_gradboost_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
 
         result = df.loc[mask].copy()
         result["_INTO_"] = pred
+        proba = gb.predict_proba(X)
+        for i, cls in enumerate(gb.classes_):
+            try:
+                cls_lbl = str(int(float(cls))) if float(cls) == int(float(cls)) else str(cls)
+            except (ValueError, OverflowError):
+                cls_lbl = str(cls)
+            result[f"P_{cls_lbl}"] = proba[:, i]
         return result
 
 
@@ -21201,7 +21215,7 @@ def proc_http_fetch(url: str, out_path: str, method: str = "GET",
 # New procedures, part 2: statistics (STDIZE, NESTED, SEVERITY).
 # ---------------------------------------------------------------------------
 
-_STDIZE_METHODS = ("std", "mean", "median", "range", "maxabs", "sum")
+_STDIZE_METHODS = ("std", "mean", "median", "range", "maxabs", "sum", "iqr", "l1")
 
 
 def proc_stdize(df: pd.DataFrame, var_names: list, method: str = "std",
@@ -21246,6 +21260,13 @@ def proc_stdize(df: pd.DataFrame, var_names: list, method: str = "std",
         elif method == "maxabs":
             loc_dflt = 0.0
             sc_dflt = float(clean.abs().max()) if len(clean) else float("nan")
+        elif method == "iqr":
+            loc_dflt = float(clean.median()) if len(clean) else float("nan")
+            sc_dflt = float(clean.quantile(0.75) - clean.quantile(0.25)) if len(clean) else float("nan")
+        elif method == "l1":
+            med = float(clean.median()) if len(clean) else float("nan")
+            loc_dflt = med
+            sc_dflt = float((clean - med).abs().median()) if len(clean) else float("nan")
         else:  # sum
             loc_dflt = 0.0
             sc_dflt = float(clean.sum()) if len(clean) else float("nan")
@@ -21278,6 +21299,137 @@ def proc_stdize(df: pd.DataFrame, var_names: list, method: str = "std",
         })
     stats_df = pd.DataFrame(stat_rows)
     return result, stats_df
+
+
+def proc_transreg_fit(df: pd.DataFrame, dep_var: str, indep_vars: list,
+                      transform: str = "boxcox",
+                      convenient: bool = False,
+                      out_var: str | None = None) -> pd.DataFrame:
+    """PROC TRANSREG — Box-Cox and power transformation search.
+
+    Finds the maximum-likelihood Box-Cox lambda for dep_var, prints a table
+    of lambda vs log-likelihood, and adds a transformed column to the output
+    dataset. transform='identity' leaves the variable unchanged.
+    If convenient=True, rounds lambda to the nearest 0.5. out_var names the
+    new column; default is 'T_<dep_var>'.
+    """
+    from scipy import stats as _sp_stats
+    import math as _math
+
+    print("                           The TRANSREG Procedure")
+    print()
+
+    result = df.copy()
+    out_col = out_var if out_var else f"T_{dep_var}"
+    dep = pd.to_numeric(df[dep_var], errors="coerce").dropna()
+
+    if transform == "identity" or len(dep) == 0:
+        result[out_col] = pd.to_numeric(df[dep_var], errors="coerce")
+        print(f"NOTE: TRANSREG used METHOD=MORALS to find optimal transformations.")
+        return result
+
+    # Box-Cox requires all positive values
+    mn = float(dep.min())
+    shift = 0.0
+    if mn <= 0:
+        shift = abs(mn) + 1.0
+        dep = dep + shift
+        print(f"NOTE: Added constant {shift:.4f} to {dep_var} to make all values positive.")
+
+    # Grid search for lambda
+    lambdas = [round(v * 0.25, 2) for v in range(-8, 13)]  # -2 to 3 by 0.25
+    best_lam = 1.0
+    best_ll = -1e30
+    rows = []
+    arr = dep.to_numpy()
+    for lam in lambdas:
+        ll = float(_sp_stats.boxcox_llf(lam, arr))
+        rows.append((lam, ll))
+        if ll > best_ll:
+            best_ll = ll
+            best_lam = lam
+
+    if convenient:
+        best_lam = round(best_lam * 2) / 2
+
+    print(f"{'Lambda':<12} {'Log Likelihood':<20}")
+    print("-" * 32)
+    for lam, ll in rows:
+        marker = " <---" if lam == best_lam else ""
+        print(f"{lam:<12.2f} {ll:<20.4f}{marker}")
+    print()
+    print(f"NOTE: Best Box-Cox Lambda = {best_lam:.2f} (Log Likelihood = {best_ll:.4f})")
+    print()
+
+    # Apply transform
+    dep_full = pd.to_numeric(df[dep_var], errors="coerce")
+    if shift > 0:
+        dep_full = dep_full + shift
+    if best_lam == 0:
+        result[out_col] = dep_full.apply(lambda x: _math.log(x) if x > 0 else float("nan"))
+    else:
+        result[out_col] = dep_full.apply(
+            lambda x: (x ** best_lam - 1) / best_lam if x > 0 else float("nan")
+        )
+    return result
+
+
+def proc_hpdmdb_fit(df: pd.DataFrame, class_vars: list, var_names: list,
+                     id_vars: list, maxlevels: int = 25) -> pd.DataFrame:
+    """PROC HPDMDB — High-Performance Data Model Database.
+
+    Profiles CLASS and VAR variables to produce a metadata dataset used by
+    SAS scoring workflows.  Returns a summary DataFrame with one row per
+    variable; also prints a compact summary table.
+    """
+    print("                           The HPDMDB Procedure")
+    print()
+    all_vars = list(dict.fromkeys(class_vars + var_names))
+
+    rows = []
+    print(f"{'Variable':<20} {'Type':<10} {'N':<8} {'NMiss':<8} {'Mean/Levels':<20}")
+    print("-" * 68)
+
+    for col in all_vars:
+        if col not in df.columns:
+            continue
+        series = df[col]
+        n_obs = int(series.notna().sum())
+        n_miss = int(series.isna().sum())
+        is_class = col in class_vars
+
+        if is_class:
+            levels = series.dropna().astype(str).unique()
+            n_lev = len(levels)
+            truncated = n_lev > maxlevels
+            lev_str = f"{n_lev} levels" + (" (truncated)" if truncated else "")
+            rows.append({
+                "_NAME_": col, "_TYPE_": "CLASS",
+                "_NOBS_": n_obs + n_miss, "_FREQ_": n_obs, "_NMISS_": n_miss,
+                "_MEAN_": float("nan"), "_STD_": float("nan"),
+                "_MIN_": float("nan"), "_MAX_": float("nan"),
+                "_NLEVELS_": n_lev,
+            })
+            print(f"{col:<20} {'CLASS':<10} {n_obs:<8} {n_miss:<8} {lev_str:<20}")
+        else:
+            num = pd.to_numeric(series, errors="coerce")
+            clean = num.dropna()
+            mn = float(clean.mean()) if len(clean) else float("nan")
+            sd = float(clean.std(ddof=1)) if len(clean) > 1 else float("nan")
+            mi = float(clean.min()) if len(clean) else float("nan")
+            mx = float(clean.max()) if len(clean) else float("nan")
+            mean_str = f"{mn:.4f}" if mn == mn else "."
+            rows.append({
+                "_NAME_": col, "_TYPE_": "INTERVAL",
+                "_NOBS_": n_obs + n_miss, "_FREQ_": n_obs, "_NMISS_": n_miss,
+                "_MEAN_": mn, "_STD_": sd, "_MIN_": mi, "_MAX_": mx,
+                "_NLEVELS_": 0,
+            })
+            print(f"{col:<20} {'INTERVAL':<10} {n_obs:<8} {n_miss:<8} {mean_str:<20}")
+
+    print()
+    print(f"NOTE: PROC HPDMDB processed {len(all_vars)} variable(s), {len(df)} observations.")
+    return pd.DataFrame(rows)
 
 
 def _nested_group_stats(values: pd.Series, keys: list[pd.Series]):

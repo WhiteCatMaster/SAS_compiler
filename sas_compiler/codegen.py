@@ -2700,6 +2700,10 @@ class CodeGen:
             self._gen_proc_standard(proc)
         elif name == "stdize":
             self._gen_proc_stdize(proc)
+        elif name == "transreg":
+            self._gen_proc_transreg(proc)
+        elif name == "hpdmdb":
+            self._gen_proc_hpdmdb(proc)
         elif name == "optex":
             self._gen_proc_optex(proc)
         elif name == "timeid":
@@ -13727,6 +13731,21 @@ class CodeGen:
         by_clause = self._clause(proc, "by")
         ascending = not proc.options.get("descending")
 
+        # TIES= maps to pandas rank method
+        ties_map = {"mean": "average", "low": "min", "high": "max",
+                    "dense": "dense", "split": "first"}
+        ties_raw = str(proc.options.get("ties", "mean")).lower()
+        pandas_method = ties_map.get(ties_raw, "average")
+
+        # NORMAL= inverse-normal transformation
+        normal_raw = str(proc.options.get("normal", "")).lower()
+        normal_valid = {"blom", "tukey", "vw", "rankit"}
+        if normal_raw and normal_raw not in normal_valid:
+            raise CodegenError(
+                f"PROC RANK: NORMAL={normal_raw.upper()} is not supported "
+                f"(supported: {', '.join(v.upper() for v in sorted(normal_valid))})"
+            )
+
         self.w(f"_df = ({self._proc_src(proc, dsname)}).copy()")
         self._gen_proc_filters(proc)
         groups = proc.options.get("groups")
@@ -13742,8 +13761,20 @@ class CodeGen:
             # GROUPS=n: 0-based ntile buckets from the average ranks
             self.w(f"_ranked = _rank_src.rank(method='average', ascending={ascending!r}, na_option='keep')")
             self.w(f"_ranked = (((_ranked - 1) * {ngroups} // _ranked.count()).clip(upper={ngroups - 1}).astype('Int64'))")
+        elif normal_raw:
+            # Compute fractional ranks then apply inverse-normal formula
+            self.w(f"_ranked = _rank_src.rank(method={pandas_method!r}, ascending={ascending!r}, na_option='keep')")
+            self.w(f"_n = _ranked.count()")
+            if normal_raw == "blom":
+                self.w(f"_p = (_ranked - 0.375) / (_n + 0.25)")
+            elif normal_raw == "tukey":
+                self.w(f"_p = (_ranked - 1/3) / (_n + 1/3)")
+            else:  # vw or rankit
+                self.w(f"_p = (_ranked - 0.5) / _n")
+            self.w(f"import scipy.stats as _sst")
+            self.w(f"_ranked = _p.apply(lambda s: s.apply(lambda x: _sst.norm.ppf(x) if (x == x and 0 < x < 1) else float('nan')))")
         else:
-            self.w(f"_ranked = _rank_src.rank(method='average', ascending={ascending!r}, na_option='keep')")
+            self.w(f"_ranked = _rank_src.rank(method={pandas_method!r}, ascending={ascending!r}, na_option='keep')")
         for v, rn in zip(var_list, rank_names):
             self.w(f"_df[{rn!r}] = _ranked[{v!r}]")
         self._store_out(
@@ -13787,10 +13818,10 @@ class CodeGen:
         if not isinstance(method_raw, str) or not method_raw:
             raise CodegenError("PROC STDIZE METHOD= requires a method name")
         method = method_raw.lower()
-        if method not in ("std", "ustd", "mean", "median", "range", "maxabs", "sum"):
+        if method not in ("std", "ustd", "mean", "median", "range", "maxabs", "sum", "iqr", "l1"):
             raise CodegenError(
                 f"PROC STDIZE METHOD={method_raw.upper()} is not supported "
-                "(supported: STD, MEAN, MEDIAN, RANGE, MAXABS, SUM)"
+                "(supported: STD, MEAN, MEDIAN, RANGE, MAXABS, SUM, IQR, L1)"
             )
         location = scale = None
         for key in ("location", "scale"):
@@ -13832,6 +13863,97 @@ class CodeGen:
             proc.options.get("out") if isinstance(proc.options.get("out"), str) else None,
             out, "_df",
         )
+
+    def _gen_proc_transreg(self, proc: A.ProcStep):
+        """PROC TRANSREG — transformation regression / Box-Cox search."""
+        self._validate_proc_options(
+            proc,
+            ("data", "out", "obs", "firstobs"),
+            "TRANSREG",
+        )
+        self._validate_proc_clauses(proc, ("model", "where"), "TRANSREG", "MODEL, WHERE")
+        dsname = self._resolve_ds(proc)
+        out = normalize_dsname(proc.options["out"]) if isinstance(proc.options.get("out"), str) else dsname
+
+        model_raw = self._clause(proc, "model")
+        if not isinstance(model_raw, str) or not model_raw.strip():
+            raise CodegenError("PROC TRANSREG requires a MODEL statement")
+
+        model_txt = re.sub(r"/\*.*?\*/", " ", model_raw, flags=re.S).strip().lower()
+
+        # Parse MODEL: lhs_transform(dep_var /option) = rhs_transform(x1 x2 ...)
+        model_match = re.match(
+            r"(\w+)\s*\(\s*(\w+)([^)]*)\)\s*=\s*(\w+)\s*\(([^)]+)\)", model_txt
+        )
+        if not model_match:
+            raise CodegenError(
+                "PROC TRANSREG MODEL statement must be: "
+                "transform(depvar /options) = identity(x1 x2 ...) or similar"
+            )
+        lhs_fn = model_match.group(1).strip()
+        dep_var = model_match.group(2).strip()
+        lhs_opts = model_match.group(3).strip()
+        indep_vars = model_match.group(5).split()
+
+        convenient = "convenient" in lhs_opts or "c" in lhs_opts.split()
+        out_var = None
+        out_match = re.search(r"out\s*=\s*(\w+)", lhs_opts)
+        if out_match:
+            out_var = out_match.group(1)
+
+        if lhs_fn not in ("boxcox", "identity", "log", "logit"):
+            raise CodegenError(
+                f"PROC TRANSREG: transform {lhs_fn.upper()} is not supported "
+                "(supported: BOXCOX, IDENTITY, LOG, LOGIT)"
+            )
+
+        self.w(f"_df = ({self._proc_src(proc, dsname)}).copy()")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_df = _r.proc_transreg_fit(_df, {dep_var!r}, {indep_vars!r}, "
+            f"transform={lhs_fn!r}, convenient={convenient!r}, out_var={out_var!r})"
+        )
+        self._store_out(
+            proc.options.get("out") if isinstance(proc.options.get("out"), str) else None,
+            out, "_df",
+        )
+
+    def _gen_proc_hpdmdb(self, proc: A.ProcStep):
+        """PROC HPDMDB — High-Performance Data Model Database / data profiling."""
+        self._validate_proc_options(
+            proc,
+            ("data", "out", "outclass", "maxlevels", "obs", "firstobs"),
+            "HPDMDB",
+        )
+        self._validate_proc_clauses(proc, ("class", "var", "id", "where"), "HPDMDB", "CLASS, VAR, ID, WHERE")
+        dsname = self._resolve_ds(proc)
+        out_raw = proc.options.get("out") or proc.options.get("outclass")
+        out = normalize_dsname(out_raw) if isinstance(out_raw, str) else None
+
+        class_clause = self._clause(proc, "class")
+        class_vars = [n for n, _ in class_clause] if class_clause else []
+        var_clause = self._clause(proc, "var")
+        var_names = [n for n, _ in var_clause] if var_clause else []
+        id_clause = self._clause(proc, "id")
+        id_vars = [n for n, _ in id_clause] if id_clause else []
+
+        if not class_vars and not var_names:
+            raise CodegenError("PROC HPDMDB requires at least one CLASS or VAR statement")
+
+        maxlevels_raw = proc.options.get("maxlevels", 25)
+        try:
+            maxlevels = int(maxlevels_raw)
+        except (TypeError, ValueError):
+            raise CodegenError("PROC HPDMDB MAXLEVELS= requires an integer")
+
+        self.w(f"_df = ({self._proc_src(proc, dsname)}).copy()")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_dmdb_out = _r.proc_hpdmdb_fit(_df, {class_vars!r}, {var_names!r}, "
+            f"{id_vars!r}, maxlevels={maxlevels!r})"
+        )
+        if out:
+            self._store_out(out_raw, out, "_dmdb_out")
 
     def _gen_proc_optex(self, proc: A.ProcStep):
         """Generate a focused D-optimal exact design with PROC OPTEX."""
