@@ -2744,6 +2744,8 @@ class CodeGen:
             self._gen_proc_hpclus(proc)
         elif name == "hpreg":
             self._gen_proc_hpreg(proc)
+        elif name == "hplogistic":
+            self._gen_proc_hplogistic(proc)
         elif name == "svmachine":
             self._gen_proc_svmachine(proc)
         elif name == "gradboost":
@@ -11071,6 +11073,100 @@ class CodeGen:
         if out:
             self._store_out(out_raw, out, "_clustered")
 
+    def _gen_proc_hplogistic(self, proc: A.ProcStep):
+        """PROC HPLOGISTIC — high-performance logistic regression.
+
+        Syntax:
+          proc hplogistic data=ds;
+            class y;              /* names the response variable */
+            model y = x1 x2;     /* or INPUT/TARGET form */
+            selection method=stepwise; /* optional selection statement */
+            output out=scored p=p_y;   /* probability column */
+          run;
+
+        Options (proc-level):
+          EVENT='value'      event class (default: highest numeric level)
+          SELECTION=method   STEPWISE|FORWARD|BACKWARD (proc option or SELECTION stmt)
+          SLENTRY=<v>        entry significance (default 0.05)
+          SLSTAY=<v>         stay significance (default 0.05)
+
+        OUTPUT statement: OUT= dataset, P=<colname> renames the P_<event> column.
+        """
+        dsname = self._resolve_ds(proc)
+        class_clause = self._clause(proc, "class")
+        model_raw = self._clause(proc, "model")
+
+        if not model_raw:
+            raise CodegenError("PROC HPLOGISTIC requires a MODEL statement")
+        y, xs = self._parse_model_stmt(model_raw)
+
+        # CLASS var must match MODEL response (like HPSPLIT)
+        if class_clause:
+            if len(class_clause) != 1:
+                raise CodegenError(
+                    "PROC HPLOGISTIC CLASS statement must name exactly one variable"
+                )
+            class_var = class_clause[0][0]
+            if y != class_var:
+                raise CodegenError(
+                    f"PROC HPLOGISTIC: MODEL response {y!r} must match CLASS variable {class_var!r}"
+                )
+        else:
+            class_var = y
+
+        # Event specification
+        event_raw = proc.options.get("event")
+        event = str(event_raw).strip("'\"") if event_raw else None
+
+        # Variable selection — from SELECTION statement or proc option
+        sel_clause = self._clause(proc, "selection")
+        if sel_clause:
+            sel_text = str(sel_clause).rstrip(";").strip()
+            m = re.search(r"\bmethod\s*=\s*(\w+)", sel_text, re.I)
+            selection = m.group(1).lower() if m else None
+        else:
+            sel_raw = proc.options.get("selection")
+            selection = str(sel_raw).lower() if sel_raw else None
+
+        slentry_raw = proc.options.get("slentry")
+        slentry = float(slentry_raw) if slentry_raw is not None else 0.05
+        slstay_raw = proc.options.get("slstay")
+        slstay = float(slstay_raw) if slstay_raw is not None else 0.05
+
+        # OUTPUT statement
+        output_clause = self._clause(proc, "output")
+        out = None
+        out_raw = None
+        out_pred_col = None
+        if output_clause:
+            if hasattr(output_clause, "get"):
+                if output_clause.get("out"):
+                    out = output_clause["out"]
+                    out_raw = output_clause.get("out_raw")
+                # p=<colname> is stored as stats=[('p', None, [colname]), ...]
+                for stat_name, _fmt, stat_cols in (output_clause.get("stats") or []):
+                    if str(stat_name).lower() == "p" and stat_cols:
+                        out_pred_col = str(stat_cols[0]).lower()
+                        break
+            else:
+                # raw string form: parse p=<name>
+                m = re.search(r"\bp\s*=\s*(\w+)", str(output_clause), re.I)
+                if m:
+                    out_pred_col = m.group(1).lower()
+        elif isinstance(proc.options.get("out"), str):
+            out = normalize_dsname(proc.options["out"])
+            out_raw = proc.options["out"]
+
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_scored = _r.proc_hplogistic_fit(_df, {class_var!r}, {xs!r}, "
+            f"selection={selection!r}, slentry={slentry!r}, slstay={slstay!r}, "
+            f"event={event!r}, out_pred_col={out_pred_col!r})"
+        )
+        if out:
+            self._store_out(out_raw, out, "_scored")
+
     def _gen_proc_hpreg(self, proc: A.ProcStep):
         """PROC HPREG — high-performance linear regression.
 
@@ -13677,7 +13773,7 @@ class CodeGen:
     def _gen_proc_stdize(self, proc: A.ProcStep):
         self._validate_proc_options(
             proc,
-            ("data", "out", "method", "location", "scale", "replace", "missing", "obs", "firstobs"),
+            ("data", "out", "outstat", "method", "location", "scale", "replace", "missing", "obs", "firstobs"),
             "STDIZE",
         )
         self._validate_proc_clauses(proc, ("var", "where"), "STDIZE", "VAR, WHERE")
@@ -13716,12 +13812,22 @@ class CodeGen:
             except (TypeError, ValueError):
                 raise CodegenError("PROC STDIZE MISSING= requires a numeric value")
         replace = bool(proc.options.get("replace"))
+        outstat_raw = proc.options.get("outstat")
+        outstat_name = normalize_dsname(outstat_raw) if isinstance(outstat_raw, str) else None
         self.w(f"_df = ({self._proc_src(proc, dsname)}).copy()")
         self._gen_proc_filters(proc)
-        self.w(
-            f"_df = _r.proc_stdize(_df, {var_list!r}, method={method!r}, "
-            f"location={location!r}, scale={scale!r}, replace={replace!r}, missing={missing!r})"
-        )
+        if outstat_name:
+            self.w(
+                f"_df, _stdize_stats = _r.proc_stdize(_df, {var_list!r}, method={method!r}, "
+                f"location={location!r}, scale={scale!r}, replace={replace!r}, "
+                f"missing={missing!r}, outstat=True)"
+            )
+            self._store_out(outstat_raw, outstat_name, "_stdize_stats")
+        else:
+            self.w(
+                f"_df = _r.proc_stdize(_df, {var_list!r}, method={method!r}, "
+                f"location={location!r}, scale={scale!r}, replace={replace!r}, missing={missing!r})"
+            )
         self._store_out(
             proc.options.get("out") if isinstance(proc.options.get("out"), str) else None,
             out, "_df",
@@ -14150,14 +14256,27 @@ class CodeGen:
 
         method_opt = proc.options.get("method")
         method = str(method_opt).lower() if method_opt is not None and method_opt is not True else "bucket"
-        if method not in ("bucket", "quantile"):
+        if method not in ("bucket", "quantile", "woe"):
             raise CodegenError(
-                f"PROC HPBIN METHOD={method.upper()} is not supported (only METHOD=BUCKET and METHOD=QUANTILE)"
+                f"PROC HPBIN METHOD={method.upper()} is not supported "
+                "(supported: BUCKET, QUANTILE, WOE)"
             )
+
+        # WoE requires a TARGET variable
+        target_raw = proc.options.get("target")
+        target = str(target_raw).lower() if isinstance(target_raw, str) else None
+        if method == "woe" and not target:
+            raise CodegenError("PROC HPBIN METHOD=WOE requires TARGET=<response-variable>")
+
+        event_raw = proc.options.get("event")
+        event = str(event_raw).strip("'\"") if event_raw else "1"
 
         self.w(f"_df = ({self._proc_src(proc, dsname)}).copy()")
         self._gen_proc_filters(proc)
-        self.w(f"_df = _r.proc_hpbin_fit(_df, {var_list!r}, {numbin!r}, {method!r})")
+        self.w(
+            f"_df = _r.proc_hpbin_fit(_df, {var_list!r}, {numbin!r}, {method!r}, "
+            f"target={target!r}, event={event!r})"
+        )
         self._store_out(
             proc.options.get("out") if isinstance(proc.options.get("out"), str) else None,
             out, "_df",

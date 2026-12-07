@@ -15966,6 +15966,13 @@ def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
 
         result = df.loc[mask].copy()
         result["_INTO_"] = pred
+        proba = tree.predict_proba(X)
+        for i, cls in enumerate(tree.classes_):
+            try:
+                cls_lbl = str(int(float(cls))) if float(cls) == int(float(cls)) else str(cls)
+            except (ValueError, OverflowError):
+                cls_lbl = str(cls)
+            result[f"P_{cls_lbl}"] = proba[:, i]
         return result
 
 
@@ -16129,6 +16136,13 @@ def proc_hpforest_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
 
         result = df.loc[mask].copy()
         result["_INTO_"] = pred
+        proba = forest.predict_proba(X)
+        for i, cls in enumerate(forest.classes_):
+            try:
+                cls_lbl = str(int(float(cls))) if float(cls) == int(float(cls)) else str(cls)
+            except (ValueError, OverflowError):
+                cls_lbl = str(cls)
+            result[f"P_{cls_lbl}"] = proba[:, i]
         return result
 
 
@@ -16344,6 +16358,13 @@ def proc_hpneural_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
         score_pred = mlp.predict(X)
         result = df.loc[mask].copy()
         result["_INTO_"] = score_pred
+        proba = mlp.predict_proba(X)
+        for i, cls in enumerate(mlp.classes_):
+            try:
+                cls_lbl = str(int(float(cls))) if float(cls) == int(float(cls)) else str(cls)
+            except (ValueError, OverflowError):
+                cls_lbl = str(cls)
+            result[f"P_{cls_lbl}"] = proba[:, i]
         return result
 
 
@@ -16758,6 +16779,11 @@ def proc_assess(df: pd.DataFrame, response: str, prob_col: str,
     print("                           The ASSESS Procedure")
     print()
 
+    # Case-insensitive column lookup for both response and prob_col
+    col_map = {c.lower(): c for c in df.columns}
+    response = col_map.get(response.lower(), response)
+    prob_col = col_map.get(prob_col.lower(), prob_col)
+
     y_raw = df[response].astype(str).str.strip()
     p_raw = pd.to_numeric(df[prob_col], errors="coerce")
     mask = y_raw.notna() & p_raw.notna()
@@ -16926,6 +16952,101 @@ def proc_hpreg_fit(df: pd.DataFrame, y: str, xs: list,
         slentry=slentry,
         _proc_title="The HPREG Procedure",
     )
+
+
+def proc_hplogistic_fit(df: pd.DataFrame, class_var: str, var_names: list,
+                          selection: str | None = None,
+                          slentry: float = 0.05,
+                          slstay: float = 0.05,
+                          event: str | None = None,
+                          out_pred_col: str | None = None) -> pd.DataFrame:
+    """PROC HPLOGISTIC — high-performance binary logistic regression.
+
+    Thin wrapper around the PROC LOGISTIC internals with an HPLOGISTIC header.
+    Returns the input rows (complete cases) with:
+      - P_<event>  predicted probability of the event class
+      - _YHAT_     predicted class label (threshold 0.5)
+
+    class_var: response column (binary after coercion to numeric).
+    event: value to treat as the positive class; defaults to the highest numeric level.
+    out_pred_col: custom name for the probability column (overrides P_<event>).
+    selection: 'backward'|'forward'|'stepwise' variable selection.
+    """
+    import math as _math
+    import statsmodels.api as sm
+
+    sub = df[[class_var] + var_names].copy()
+    for col in var_names:
+        sub[col] = pd.to_numeric(sub[col], errors="coerce")
+    sub[class_var] = pd.to_numeric(sub[class_var], errors="coerce")
+    sub = sub.dropna()
+
+    if len(sub) == 0:
+        raise RuntimeError("PROC HPLOGISTIC: no complete observations")
+
+    levels = sorted(sub[class_var].unique())
+    if len(levels) < 2:
+        raise RuntimeError("PROC HPLOGISTIC: response must have at least 2 distinct levels")
+
+    # Determine event value
+    if event is not None:
+        try:
+            event_val = float(event)
+        except (ValueError, TypeError):
+            event_val = event
+    else:
+        event_val = levels[-1]
+
+    y_bin = (sub[class_var] == event_val).astype(int)
+    sub_bin = sub.copy()
+    sub_bin[class_var] = y_bin
+
+    if y_bin.sum() == 0 or y_bin.sum() == len(y_bin):
+        raise RuntimeError(
+            f"PROC HPLOGISTIC: event class {event_val!r} has no variation "
+            "(all observations in one class)"
+        )
+
+    X = sm.add_constant(sub_bin[var_names], has_constant="add")
+
+    if selection == "backward":
+        _, model, X = _proc_logistic_backward_select(sub_bin, class_var, var_names, slstay)
+    elif selection == "forward":
+        _, model, X = _proc_logistic_forward_select(sub_bin, class_var, var_names, slentry)
+    elif selection == "stepwise":
+        _, model, X = _proc_logistic_stepwise_select(sub_bin, class_var, var_names, slentry, slstay)
+    else:
+        model = sm.Logit(sub_bin[class_var], X).fit(disp=0)
+
+    print("                        The HPLOGISTIC Procedure")
+    print()
+    print(f"{'Number of Observations Read':>36}{len(sub):>14}")
+    print(f"{'Number of Observations Used':>36}{len(sub):>14}")
+    print()
+
+    # Response profile
+    n_event = int(y_bin.sum())
+    n_nonevent = len(y_bin) - n_event
+    ev_lbl = str(int(event_val)) if isinstance(event_val, float) and event_val == int(event_val) else str(event_val)
+    nev_lbl = str(int(levels[0])) if isinstance(levels[0], float) and levels[0] == int(levels[0]) else str(levels[0])
+    print("                              Response Profile")
+    print()
+    print(f"{'Ordered':>26}")
+    print(f"{'Value':>26}    {class_var:<12}{'Total Frequency':>18}")
+    print(f"{'1':>26}    {ev_lbl:<12}{n_event:>18}")
+    print(f"{'2':>26}    {nev_lbl:<12}{n_nonevent:>18}")
+    print()
+    print(f"Probability modeled is {class_var}={ev_lbl}.")
+    print()
+
+    _proc_logistic_print_sas(model, class_var, sub_bin, X)
+
+    pred_probs = model.predict(X).values
+    result = df.loc[sub.index].copy()
+    p_col = out_pred_col if out_pred_col else f"P_{ev_lbl}"
+    result[p_col] = pred_probs
+    result["_YHAT_"] = (pred_probs >= 0.5).astype(int)
+    return result
 
 
 # SAS METHOD= name (lowercased) -> scipy.cluster.hierarchy.linkage method=
@@ -17537,7 +17658,9 @@ def _surveyselect_sample(group: pd.DataFrame, n: int | None, samprate: float | N
 
 
 def proc_hpbin_fit(df: pd.DataFrame, var_names: list, numbin: int = 10,
-                    method: str = "bucket") -> pd.DataFrame:
+                    method: str = "bucket",
+                    target: str | None = None,
+                    event: str = "1") -> pd.DataFrame:
     """PROC HPBIN: discretizes each VAR column into NUMBIN= bins, adding a
     1-based `<var>_bin` bin-index column per variable to the returned
     dataset (this compiler's own output-naming convention -- real SAS
@@ -17561,8 +17684,70 @@ def proc_hpbin_fit(df: pd.DataFrame, var_names: list, numbin: int = 10,
     Prints a "The HPBIN Procedure" header followed by, for each VAR
     variable, a small binning summary (bin number, lower/upper edge,
     observation count in that bin)."""
+    import math as _math
+
     result = df.copy()
     print("The HPBIN Procedure")
+
+    # WoE method needs a binary target
+    if method == "woe" and target is not None:
+        tgt = df[target].astype(str).str.strip()
+        y_bin = (tgt == str(event)).astype(int)
+        total_events = int(y_bin.sum())
+        total_nonevents = len(y_bin) - total_events
+        if total_events == 0 or total_nonevents == 0:
+            raise RuntimeError(
+                f"PROC HPBIN METHOD=WOE: target {target!r} has no variation "
+                "(all events or all non-events)"
+            )
+        print()
+        print(f"{'Target Variable:':<20} {target}    Event: {event}")
+        print(f"{'Total Events:':<20} {total_events}    Non-Events: {total_nonevents}")
+        print()
+        for name in var_names:
+            col = pd.to_numeric(df[name], errors="coerce")
+            # equal-frequency binning for WoE
+            _, bin_edges = pd.qcut(col.dropna(), q=min(numbin, col.dropna().nunique()),
+                                   retbins=True, duplicates="drop")
+            codes = pd.cut(col, bins=bin_edges, labels=False, include_lowest=True)
+            codes = pd.Series(codes, index=df.index)
+            nbins_actual = len(bin_edges) - 1
+
+            rows = []
+            total_iv = 0.0
+            woe_map = {}
+            for b in range(nbins_actual):
+                mask = codes == b
+                n_ev = int(y_bin[mask].sum())
+                n_nev = int((~y_bin.astype(bool))[mask].sum())
+                # Laplace smoothing to avoid log(0)
+                pct_ev = (n_ev + 0.5) / (total_events + 0.5)
+                pct_nev = (n_nev + 0.5) / (total_nonevents + 0.5)
+                woe = _math.log(pct_ev / pct_nev)
+                iv_contrib = (pct_ev - pct_nev) * woe
+                total_iv += iv_contrib
+                woe_map[b] = woe
+                rows.append({
+                    "Bin": b + 1,
+                    "Lower": round(float(bin_edges[b]), 4),
+                    "Upper": round(float(bin_edges[b + 1]), 4),
+                    "Events": n_ev,
+                    "NonEvents": n_nev,
+                    "WoE": round(woe, 4),
+                    "IV": round(iv_contrib, 6),
+                })
+            summary = pd.DataFrame(rows)
+            iv_label = "Very Strong" if total_iv > 0.5 else ("Strong" if total_iv > 0.3 else
+                       ("Medium" if total_iv > 0.1 else ("Weak" if total_iv > 0.02 else "Useless")))
+            print(f"Variable: {name}  (Method: WOE, Bins: {nbins_actual})  "
+                  f"IV={total_iv:.4f} [{iv_label}]")
+            print(summary.to_string(index=False))
+            print()
+            # Store WoE-transformed column
+            result[f"{name}_woe"] = codes.map(woe_map)
+            result[f"{name}_bin"] = (codes + 1).astype("Int64")
+        return result
+
     for name in var_names:
         col = pd.to_numeric(df[name], errors="coerce")
         non_missing = col.dropna()
@@ -21021,7 +21206,8 @@ _STDIZE_METHODS = ("std", "mean", "median", "range", "maxabs", "sum")
 
 def proc_stdize(df: pd.DataFrame, var_names: list, method: str = "std",
                 location: float | None = None, scale: float | None = None,
-                replace: bool = False, missing: float | None = None) -> pd.DataFrame:
+                replace: bool = False, missing: float | None = None,
+                outstat: bool = False):
     """PROC STDIZE: standardize VAR columns by location/scale.
 
     METHOD= selects the centering/scaling (STD/USTD z-score, MEAN or
@@ -21077,7 +21263,21 @@ def proc_stdize(df: pd.DataFrame, var_names: list, method: str = "std",
         else:
             result[name] = (col - loc) / sc
     print(f"NOTE: PROC STDIZE standardized {len(var_names)} variable(s) with METHOD={method.upper()}.")
-    return result
+    if not outstat:
+        return result
+    # Build OUTSTAT dataset (one row per variable with _NAME_, _MEAN_, _STD_, _MIN_, _MAX_)
+    stat_rows = []
+    for name in var_names:
+        col = pd.to_numeric(df[name], errors="coerce").dropna()
+        stat_rows.append({
+            "_NAME_": name,
+            "_MEAN_": float(col.mean()) if len(col) else float("nan"),
+            "_STD_": float(col.std(ddof=1)) if len(col) > 1 else float("nan"),
+            "_MIN_": float(col.min()) if len(col) else float("nan"),
+            "_MAX_": float(col.max()) if len(col) else float("nan"),
+        })
+    stats_df = pd.DataFrame(stat_rows)
+    return result, stats_df
 
 
 def _nested_group_stats(values: pd.Series, keys: list[pd.Series]):
