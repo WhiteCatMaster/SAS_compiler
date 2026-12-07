@@ -15846,7 +15846,8 @@ def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
                       criterion: str | None = None,
                       ccp_alpha: float = 0.0,
                       outvarimp: bool = False,
-                      crossvalidate: int = 0):
+                      crossvalidate: int = 0,
+                      store: "str | None" = None):
     """PROC HPSPLIT — decision tree via scikit-learn, SAS-matched output."""
     import math
 
@@ -15929,6 +15930,8 @@ def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
 
         result = df.loc[mask].copy()
         result["_PREDICTED_"] = pred
+        if store:
+            proc_plm_store(store, tree)
         if outvarimp:
             varimp_df = _make_varimp_df(var_names, raw_imp)
             return result, varimp_df
@@ -16028,6 +16031,8 @@ def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
             except (ValueError, OverflowError):
                 cls_lbl = str(cls)
             result[f"P_{cls_lbl}"] = proba[:, i]
+        if store:
+            proc_plm_store(store, tree)
         if outvarimp:
             varimp_df = _make_varimp_df(var_names, raw_imp)
             return result, varimp_df
@@ -16042,7 +16047,8 @@ def proc_hpforest_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
                        leafsize: int | None = None,
                        oob: bool = False,
                        outvarimp: bool = False,
-                       crossvalidate: int = 0):
+                       crossvalidate: int = 0,
+                       store: "str | None" = None):
     """PROC HPFOREST — random forest via scikit-learn, SAS-matched output."""
     import math
 
@@ -16122,6 +16128,8 @@ def proc_hpforest_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
 
         result = df.loc[mask].copy()
         result["_PREDICTED_"] = pred
+        if store:
+            proc_plm_store(store, forest)
         if outvarimp:
             varimp_df = _make_varimp_df(var_names, raw_imp)
             return result, varimp_df
@@ -16219,6 +16227,8 @@ def proc_hpforest_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
             except (ValueError, OverflowError):
                 cls_lbl = str(cls)
             result[f"P_{cls_lbl}"] = proba[:, i]
+        if store:
+            proc_plm_store(store, forest)
         if outvarimp:
             varimp_df = _make_varimp_df(var_names, raw_imp)
             return result, varimp_df
@@ -16713,7 +16723,8 @@ def proc_gradboost_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
                         max_features: int | None = None,
                         loss: str | None = None,
                         outvarimp: bool = False,
-                        crossvalidate: int = 0):
+                        crossvalidate: int = 0,
+                        store: "str | None" = None):
     """PROC GRADBOOST — Gradient Boosting (sklearn), SAS-matched output."""
     import math
 
@@ -16792,6 +16803,8 @@ def proc_gradboost_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
 
         result = df.loc[mask].copy()
         result["_PREDICTED_"] = pred
+        if store:
+            proc_plm_store(store, gb)
         if outvarimp:
             varimp_df = _make_varimp_df(var_names, raw_imp)
             return result, varimp_df
@@ -16884,6 +16897,8 @@ def proc_gradboost_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
             except (ValueError, OverflowError):
                 cls_lbl = str(cls)
             result[f"P_{cls_lbl}"] = proba[:, i]
+        if store:
+            proc_plm_store(store, gb)
         if outvarimp:
             varimp_df = _make_varimp_df(var_names, raw_imp)
             return result, varimp_df
@@ -23405,3 +23420,132 @@ def proc_glmselect_cv(df: pd.DataFrame, y: str, xs: list,
     print(f"Cross-Validation R-Square ({nfolds}-fold): {cv_r2:.4f}")
     print()
     return result
+
+
+# ── PROC ADAPTIVEREG (MARS approximation) ──────────────────────────────────
+
+def proc_adaptivereg_fit(df: "pd.DataFrame", y: str, xs: list,
+                         degree: int = 1, nk: int = 21,
+                         out_stats: "dict | None" = None) -> "pd.DataFrame":
+    """PROC ADAPTIVEREG — Multivariate Adaptive Regression Splines (MARS).
+
+    Approximated via sklearn's pipeline with piecewise linear basis
+    functions (degree=1) or hinge interactions (degree=2).  Uses
+    sklearn.preprocessing.SplineTransformer + Ridge when py-earth is
+    unavailable, giving a regularised basis-expansion that behaves like
+    MARS in the linear case.
+
+    Parameters
+    ----------
+    df : DataFrame
+        Input data.
+    y : str
+        Response column.
+    xs : list
+        Predictor columns.
+    degree : int
+        Maximum interaction degree (1 = additive, 2 = pairwise).
+    nk : int
+        Maximum number of basis functions (knots per predictor ≈ nk //
+        len(xs); clipped to [3, 10]).
+    out_stats : dict or None
+        ``{"p": col}`` to add predicted-value column.
+
+    Returns
+    -------
+    DataFrame with optional predicted column.
+    """
+    import numpy as np
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import SplineTransformer
+    from sklearn.linear_model import Ridge
+
+    sub = df.dropna(subset=[y] + xs).copy()
+    X = sub[xs].values.astype(float)
+    y_vals = sub[y].values.astype(float)
+
+    n_knots = max(3, min(10, nk // max(len(xs), 1)))
+    pipe = Pipeline([
+        ("splines", SplineTransformer(n_knots=n_knots, degree=max(1, degree),
+                                      include_bias=True)),
+        ("ridge", Ridge(alpha=1e-3)),
+    ])
+    pipe.fit(X, y_vals)
+    preds = pipe.predict(X)
+    residuals = y_vals - preds
+    ss_res = float(np.sum(residuals ** 2))
+    ss_tot = float(np.sum((y_vals - y_vals.mean()) ** 2))
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
+    n, p = len(y_vals), X.shape[1]
+    rmse = float(np.sqrt(ss_res / max(n, 1)))
+
+    n_basis = pipe.named_steps["splines"].transform(X[:1]).shape[1]
+    print("PROC ADAPTIVEREG (MARS approximation)")
+    print(f"  Response       : {y}")
+    print(f"  Predictors     : {', '.join(xs)}")
+    print(f"  Degree         : {degree}")
+    print(f"  Basis functions: {n_basis}")
+    print(f"  R-Square       : {r2:.4f}")
+    print(f"  RMSE           : {rmse:.4f}")
+    print()
+
+    out = sub.copy()
+    if out_stats:
+        pred_col_raw = out_stats.get("p") or out_stats.get("predicted")
+        if pred_col_raw:
+            pred_col = pred_col_raw[0] if isinstance(pred_col_raw, list) else pred_col_raw
+            out[pred_col] = preds
+    return out
+
+
+# ── PROC PLM (stored-model scoring) ───────────────────────────────────────
+
+_PLM_STORE: "dict" = {}
+
+
+def proc_plm_store(item_name: str, model_obj: object) -> None:
+    """Store a fitted model under item_name for later PROC PLM scoring."""
+    _PLM_STORE[item_name.upper()] = model_obj
+
+
+def proc_plm_score(df: "pd.DataFrame", item_name: str,
+                   out_pred_col: "str | None" = None) -> "pd.DataFrame":
+    """Score a dataset using a previously stored model (PROC PLM SCORE).
+
+    The stored object must expose a ``predict`` method (sklearn / statsmodels
+    compatible).  Looks up the model by ITEM= name (case-insensitive).
+
+    Parameters
+    ----------
+    df : DataFrame
+        Dataset to score.
+    item_name : str
+        Name passed to ITEM= in the PLM STORE statement.
+    out_pred_col : str or None
+        Column name for predicted values (default ``"_PREDICTED_"``).
+
+    Returns
+    -------
+    DataFrame with predicted column appended.
+    """
+    model = _PLM_STORE.get(item_name.upper())
+    if model is None:
+        raise RuntimeError(
+            f"PROC PLM: no model stored under item name {item_name!r}. "
+            "Use STORE statement in a modelling proc before PROC PLM."
+        )
+    col = out_pred_col or "_PREDICTED_"
+    out = df.copy()
+    # sklearn models store feature_names_in_ after fitting with named data
+    if hasattr(model, "feature_names_in_"):
+        feature_cols = list(model.feature_names_in_)
+        X = out[feature_cols].apply(pd.to_numeric, errors="coerce").fillna(0)
+    else:
+        # statsmodels or plain array-based: use all numeric columns
+        X = out.select_dtypes(include="number")
+    preds = model.predict(X)
+    out[col] = preds
+    print(f"PROC PLM: scored {len(out)} rows using stored model {item_name!r}")
+    print(f"  Predicted column: {col}")
+    print()
+    return out

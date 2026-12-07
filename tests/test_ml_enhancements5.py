@@ -542,3 +542,166 @@ def test_glmselect_nfolds_prints_cv_r2():
         sys.stdout = sys.__stdout__
     out = buf.getvalue()
     assert "Cross-Validation" in out or "CV" in out
+
+
+# ── PROC ADAPTIVEREG ────────────────────────────────────────────────────────
+
+ADAPTIVEREG_SAS = """
+data regdat;
+  input x1 x2 y;
+  datalines;
+1 2  3.5
+2 3  5.1
+3 4  7.0
+4 5  9.2
+5 6 11.1
+6 7 13.3
+7 8 15.0
+8 9 17.2
+9 10 19.4
+10 11 21.0
+;
+run;
+
+proc adaptivereg data=regdat degree=1 nk=10;
+  model y = x1 x2;
+  output out=ar_out p=p_y;
+run;
+"""
+
+
+def test_adaptivereg_runs():
+    _run(ADAPTIVEREG_SAS)
+
+
+def test_adaptivereg_output_dataset():
+    ds = _run(ADAPTIVEREG_SAS)
+    assert "ar_out" in ds
+
+
+def test_adaptivereg_predicted_col():
+    ds = _run(ADAPTIVEREG_SAS)
+    assert "p_y" in ds["ar_out"].columns
+
+
+def test_adaptivereg_prints_rsquare():
+    import io, sys
+    buf = io.StringIO()
+    sys.stdout = buf
+    try:
+        _run(ADAPTIVEREG_SAS)
+    finally:
+        sys.stdout = sys.__stdout__
+    out = buf.getvalue()
+    assert "R-Square" in out or "ADAPTIVEREG" in out
+
+
+def test_adaptivereg_degree2():
+    SAS = """
+data regdat;
+  input x1 x2 y;
+  datalines;
+1 2  3.5
+2 3  5.1
+3 4  7.0
+4 5  9.2
+5 6 11.1
+6 7 13.3
+7 8 15.0
+8 9 17.2
+;
+run;
+
+proc adaptivereg data=regdat degree=2 nk=15;
+  model y = x1 x2;
+run;
+"""
+    _run(SAS)
+
+
+# ── PROC PLM ───────────────────────────────────────────────────────────────
+
+PLM_STORE_SCORE_SAS = """
+data train;
+  input x1 x2 y;
+  datalines;
+1 2 0
+3 4 1
+5 6 0
+7 8 1
+2 3 0
+4 5 1
+6 7 0
+8 9 1
+;
+run;
+
+data test;
+  input x1 x2;
+  datalines;
+1 1
+4 4
+7 7
+;
+run;
+
+proc hpforest data=train ntrees=5 store=mymodel;
+  class y;
+  model y = x1 x2;
+run;
+
+proc plm restore=mymodel;
+  score data=test out=plm_scored predicted=p_hat;
+run;
+"""
+
+
+def test_plm_creates_output():
+    ds = _run(PLM_STORE_SCORE_SAS)
+    assert "plm_scored" in ds
+
+
+def test_plm_has_predicted_col():
+    ds = _run(PLM_STORE_SCORE_SAS)
+    assert "p_hat" in ds["plm_scored"].columns
+
+
+def test_plm_rows_match_test():
+    ds = _run(PLM_STORE_SCORE_SAS)
+    assert len(ds["plm_scored"]) == 3
+
+
+def test_plm_hpsplit_store():
+    SAS = """
+data train;
+  input x1 x2 y;
+  datalines;
+1 2 0
+3 4 1
+5 6 0
+7 8 1
+2 3 0
+4 5 1
+;
+run;
+
+data test;
+  input x1 x2;
+  datalines;
+2 2
+5 5
+;
+run;
+
+proc hpsplit data=train store=splitmodel;
+  class y;
+  model y = x1 x2;
+run;
+
+proc plm restore=splitmodel;
+  score data=test out=split_scored;
+run;
+"""
+    ds = _run(SAS)
+    assert "split_scored" in ds
+    assert "_PREDICTED_" in ds["split_scored"].columns

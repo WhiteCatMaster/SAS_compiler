@@ -2858,6 +2858,10 @@ class CodeGen:
             self._gen_proc_plan(proc)
         elif name == "score":
             self._gen_proc_score(proc)
+        elif name in ("adaptivereg", "mars"):
+            self._gen_proc_adaptivereg(proc)
+        elif name == "plm":
+            self._gen_proc_plm(proc)
         elif name == "catmod":
             self._gen_proc_catmod(proc)
         elif name == "reliability":
@@ -10752,6 +10756,16 @@ class CodeGen:
         scoredata_ds = normalize_dsname(str(scoredata_raw)) if scoredata_raw else None
         scoreout_raw = proc.options.get("scoreout")
         scoreout_ds = normalize_dsname(str(scoreout_raw)) if scoreout_raw else None
+        # STORE statement: STORE OUT=item_name; (saves model for PROC PLM)
+        store_clause = self._clause(proc, "store")
+        store_item = None
+        if store_clause:
+            store_text = str(store_clause).rstrip(";")
+            sm = re.search(r"\bout\s*=\s*(\w+)", store_text, re.I) or \
+                 re.search(r"(\w+)", store_text)
+            store_item = sm.group(1) if sm else None
+        elif proc.options.get("store"):
+            store_item = str(proc.options["store"]).strip("'\"")
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         if scoredata_ds:
@@ -10769,7 +10783,8 @@ class CodeGen:
                 f"_classified, _varimp = _r.proc_hpsplit_fit(_df, {class_var!r}, {xs!r}, "
                 f"max_depth={max_depth!r}, mode={mode!r}, minnodes={minnodes!r}, "
                 f"minleafsize={minleafsize!r}, criterion={criterion!r}, "
-                f"ccp_alpha={ccp_alpha!r}, outvarimp=True, crossvalidate={crossvalidate!r})"
+                f"ccp_alpha={ccp_alpha!r}, outvarimp=True, crossvalidate={crossvalidate!r}, "
+                f"store={store_item!r})"
             )
             self._store_out(str(outvarimp_raw), outvarimp_ds, "_varimp")
         else:
@@ -10777,7 +10792,8 @@ class CodeGen:
                 f"_classified = _r.proc_hpsplit_fit(_df, {class_var!r}, {xs!r}, "
                 f"max_depth={max_depth!r}, mode={mode!r}, minnodes={minnodes!r}, "
                 f"minleafsize={minleafsize!r}, criterion={criterion!r}, "
-                f"ccp_alpha={ccp_alpha!r}, crossvalidate={crossvalidate!r})"
+                f"ccp_alpha={ccp_alpha!r}, crossvalidate={crossvalidate!r}, "
+                f"store={store_item!r})"
             )
         if out:
             self._store_out(out_raw, out, "_classified")
@@ -10884,6 +10900,16 @@ class CodeGen:
         scoredata_ds = normalize_dsname(str(scoredata_raw)) if scoredata_raw else None
         scoreout_raw = proc.options.get("scoreout")
         scoreout_ds = normalize_dsname(str(scoreout_raw)) if scoreout_raw else None
+        # STORE OUT=item — save fitted model for PROC PLM
+        store_clause = self._clause(proc, "store")
+        store_item = None
+        if store_clause:
+            store_text = str(store_clause).rstrip(";")
+            sm = re.search(r"\bout\s*=\s*(\w+)", store_text, re.I) or \
+                 re.search(r"(\w+)", store_text)
+            store_item = sm.group(1) if sm else None
+        elif proc.options.get("store"):
+            store_item = str(proc.options["store"]).strip("'\"")
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         if scoredata_ds:
@@ -10900,7 +10926,7 @@ class CodeGen:
                 f"_classified, _varimp = _r.proc_hpforest_fit(_df, {class_var!r}, {xs!r}, "
                 f"max_depth={max_depth!r}, n_estimators={n_estimators!r}, mode={mode!r}, "
                 f"vars_to_try={vars_to_try!r}, leafsize={leafsize!r}, oob={oob!r}, "
-                f"outvarimp=True, crossvalidate={crossvalidate!r})"
+                f"outvarimp=True, crossvalidate={crossvalidate!r}, store={store_item!r})"
             )
             self._store_out(str(outvarimp_raw), outvarimp_ds, "_varimp")
         else:
@@ -10908,7 +10934,7 @@ class CodeGen:
                 f"_classified = _r.proc_hpforest_fit(_df, {class_var!r}, {xs!r}, "
                 f"max_depth={max_depth!r}, n_estimators={n_estimators!r}, mode={mode!r}, "
                 f"vars_to_try={vars_to_try!r}, leafsize={leafsize!r}, oob={oob!r}, "
-                f"crossvalidate={crossvalidate!r})"
+                f"crossvalidate={crossvalidate!r}, store={store_item!r})"
             )
         if out:
             self._store_out(out_raw, out, "_classified")
@@ -11545,6 +11571,16 @@ class CodeGen:
             out = normalize_dsname(proc.options["out"])
             out_raw = proc.options["out"]
 
+        # STORE OUT=item — save fitted model for PROC PLM
+        store_clause = self._clause(proc, "store")
+        store_item = None
+        if store_clause:
+            store_text = str(store_clause).rstrip(";")
+            sm = re.search(r"\bout\s*=\s*(\w+)", store_text, re.I) or \
+                 re.search(r"(\w+)", store_text)
+            store_item = sm.group(1) if sm else None
+        elif proc.options.get("store"):
+            store_item = str(proc.options["store"]).strip("'\"")
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         if scoredata_ds:
@@ -11563,7 +11599,7 @@ class CodeGen:
                 f"mode={mode!r}, ntrees={ntrees!r}, max_depth={max_depth!r}, "
                 f"learning_rate={learning_rate!r}, subsample={subsample!r}, "
                 f"max_features={max_features!r}, loss={loss!r}, outvarimp=True, "
-                f"crossvalidate={crossvalidate!r})"
+                f"crossvalidate={crossvalidate!r}, store={store_item!r})"
             )
             self._store_out(str(outvarimp_raw), outvarimp_ds, "_varimp")
         else:
@@ -11572,7 +11608,7 @@ class CodeGen:
                 f"mode={mode!r}, ntrees={ntrees!r}, max_depth={max_depth!r}, "
                 f"learning_rate={learning_rate!r}, subsample={subsample!r}, "
                 f"max_features={max_features!r}, loss={loss!r}, "
-                f"crossvalidate={crossvalidate!r})"
+                f"crossvalidate={crossvalidate!r}, store={store_item!r})"
             )
         if out:
             self._store_out(out_raw, out, "_scored")
@@ -14265,6 +14301,97 @@ class CodeGen:
         self.w(
             f"_scored = _r.proc_scorecard_fit(_df, {y!r}, {xs!r}, "
             f"pdo={pdo!r}, odds={odds!r}, points={points!r})"
+        )
+        if out:
+            self._store_out(out_raw, out, "_scored")
+
+    def _gen_proc_adaptivereg(self, proc: A.ProcStep):
+        """PROC ADAPTIVEREG — Multivariate Adaptive Regression Splines (MARS).
+
+        Syntax:
+          proc adaptivereg data=ds;
+            model y = x1 x2 / degree=2 nk=21;
+            output out=predicted p=p_y;
+          run;
+
+        Options (proc-level or MODEL slash options):
+          DEGREE=<n>     maximum interaction degree (1=additive, 2=pairwise)
+          NK=<n>         maximum number of knots (default 21)
+
+        OUTPUT OUT= adds predicted-value column (P= names it)."""
+        dsname = self._resolve_ds(proc)
+        model_raw = self._clause(proc, "model")
+        if not model_raw:
+            raise CodegenError("PROC ADAPTIVEREG requires a MODEL statement")
+        y, xs = self._parse_model_stmt(model_raw)
+        model_text = str(model_raw).rstrip(";")
+        # DEGREE= and NK= from model /option text or proc options
+        degree_raw = proc.options.get("degree")
+        if degree_raw is None:
+            m = re.search(r"\bdegree\s*=\s*(\d+)", model_text, re.I)
+            degree_raw = m.group(1) if m else None
+        degree = int(degree_raw) if degree_raw is not None else 1
+        nk_raw = proc.options.get("nk") or proc.options.get("maxknots")
+        if nk_raw is None:
+            m = re.search(r"\bnk\s*=\s*(\d+)", model_text, re.I)
+            nk_raw = m.group(1) if m else None
+        nk = int(nk_raw) if nk_raw is not None else 21
+        output_clause = self._clause(proc, "output")
+        out = None
+        out_raw = None
+        out_stats_lit = "None"
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            out_raw = output_clause.get("out_raw")
+            out_stats_lit = repr(self._output_stat_dict(output_clause))
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_scored = _r.proc_adaptivereg_fit(_df, {y!r}, {xs!r}, "
+            f"degree={degree!r}, nk={nk!r}, out_stats={out_stats_lit})"
+        )
+        if out:
+            self._store_out(out_raw, out, "_scored")
+
+    def _gen_proc_plm(self, proc: A.ProcStep):
+        """PROC PLM — score data using a previously stored model.
+
+        Syntax:
+          proc plm restore=item_name;
+            score data=ds out=scored predicted=p_y;
+          run;
+
+        RESTORE= names the item stored via STORE statement in a prior
+        modelling proc (HPSPLIT/HPFOREST/etc.).  The SCORE statement's
+        OUT= names the output dataset; PREDICTED= names the prediction
+        column (default _PREDICTED_)."""
+        item_raw = proc.options.get("restore") or proc.options.get("item")
+        if not item_raw:
+            raise CodegenError("PROC PLM requires a RESTORE= (or ITEM=) option")
+        item = str(item_raw).strip("'\"")
+        # SCORE statement: DATA= (overrides proc DATA=), OUT=, PREDICTED=
+        score_clause = self._clause(proc, "score")
+        score_text = str(score_clause).rstrip(";") if score_clause else ""
+        # DATA= in SCORE statement overrides proc-level DATA=
+        score_data_m = re.search(
+            r"\bdata\s*=\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)", score_text, re.I
+        )
+        if score_data_m:
+            dsname = normalize_dsname(score_data_m.group(1))
+        else:
+            dsname = self._resolve_ds(proc)
+        pred_m = re.search(r"\bpredicted\s*=\s*(\w+)", score_text, re.I)
+        pred_col = pred_m.group(1).lower() if pred_m else None
+        out_m = re.search(
+            r"\bout\s*=\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)", score_text, re.I
+        )
+        out = normalize_dsname(out_m.group(1)) if out_m else None
+        out_raw = out_m.group(1) if out_m else None
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_scored = _r.proc_plm_score(_df, {item!r}, "
+            f"out_pred_col={pred_col!r})"
         )
         if out:
             self._store_out(out_raw, out, "_scored")
