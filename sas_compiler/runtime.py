@@ -7767,7 +7767,8 @@ def _proc_reg_stepwise_select(sub: pd.DataFrame, y: str, xs: list,
     return current, model, X
 
 
-def _proc_reg_print_sas(model, y: str, xs: list, sub, clparm: bool = False, covb: bool = False):
+def _proc_reg_print_sas(model, y: str, xs: list, sub, clparm: bool = False, covb: bool = False,
+                         _proc_title: str = "The REG Procedure"):
     """Print PROC REG output in SAS tabular format."""
     import math
     n = int(model.nobs)
@@ -7800,7 +7801,7 @@ def _proc_reg_print_sas(model, y: str, xs: list, sub, clparm: bool = False, covb
         return f"{v:.4f}".rstrip("0").rstrip(".")
 
     print()
-    print("                       The REG Procedure")
+    print(f"                       {_proc_title}")
     print(f"               Dependent Variable: {y}")
     print()
     print(f"Number of Observations Read{n:>14}")
@@ -7859,7 +7860,9 @@ def _proc_reg_print_sas(model, y: str, xs: list, sub, clparm: bool = False, covb
 def proc_reg_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None = None,
                   vif: bool = False, clparm: bool = False, covb: bool = False,
                   selection: str | None = None,
-                  slstay: float = 0.05, slentry: float = 0.05):
+                  slstay: float = 0.05, slentry: float = 0.05,
+                  noint: bool = False,
+                  _proc_title: str = "The REG Procedure"):
     """Fit an OLS regression (statsmodels), print its summary, and
     optionally return the input rows augmented with predicted/residual
     columns per `out_stats` (e.g. {'p': ['pred'], 'r': ['resid']}). When
@@ -7888,7 +7891,8 @@ def proc_reg_fit(df: pd.DataFrame, y: str, xs: list, out_stats: dict | None = No
         X = sm.add_constant(sub[xs])
         model = sm.OLS(sub[y], X).fit()
 
-    _proc_reg_print_sas(model, y, final_xs, sub, clparm=clparm, covb=covb)
+    _proc_reg_print_sas(model, y, final_xs, sub, clparm=clparm, covb=covb,
+                         _proc_title=_proc_title)
     if vif:
         from statsmodels.stats.outliers_influence import variance_inflation_factor
 
@@ -15557,333 +15561,440 @@ def proc_stepdisc_fit(df: pd.DataFrame, class_var: str, var_names: list,
     return selected
 
 
-def proc_hpsplit_fit(df: pd.DataFrame, class_var: str, var_names: list,
-                      max_depth: int | None = None) -> pd.DataFrame:
-    """PROC HPSPLIT (decision tree classification via scikit-learn's
-    DecisionTreeClassifier). Structurally close to proc_discrim_fit:
-    `class_var` is the single required categorical response (coerced to a
-    string, like PROC DISCRIM's CLASS variable); `var_names` are the
-    numeric predictors, coerced with `pd.to_numeric` and treated as plain
-    numeric only -- no dummy-encoding of categorical predictors (matching
-    PROC REG's plain-numeric baseline, a deliberate scope cut versus
-    GLM/LOGISTIC's CLASS-driven predictor dummy-encoding; trees split
-    numeric thresholds natively so this isn't a real limitation). Rows
-    with any missing value among `var_names` or `class_var` are dropped
-    before fitting, same masking pattern as proc_discrim_fit.
+def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
+                      max_depth: int | None = None,
+                      mode: str = "classification") -> pd.DataFrame:
+    """PROC HPSPLIT — decision tree via scikit-learn.
 
-    `max_depth`: None (MAXDEPTH= omitted) passes straight through to
-    scikit-learn's own default (unlimited depth), matching real SAS
-    HPSPLIT's own default of unlimited depth up to its stopping criteria.
+    Classification mode (mode='classification', CLASS present):
+      Uses DecisionTreeClassifier. Output column: _INTO_.
+    Regression mode (mode='regression', no CLASS):
+      Uses DecisionTreeRegressor. Output column: _PREDICTED_.
+      Prints RMSE and R² instead of a confusion matrix.
 
-    Prints "The HPSPLIT Procedure", the same resubstitution classification
-    summary shape as proc_discrim_fit (a confusion matrix via
-    `pd.crosstab(actual, predicted)` plus overall resubstitution
-    accuracy/error rate), and a feature-importance table
-    (`model.feature_importances_`, one row per predictor) -- HPSPLIT's
-    most useful summary output in practice, pairing naturally with the
-    tree-fitting approach.
+    max_depth: None → scikit-learn default (unlimited).
+    """
+    if mode == "regression":
+        from sklearn.tree import DecisionTreeRegressor
+        import math
+        sub = df[var_names].apply(pd.to_numeric, errors="coerce").copy()
+        y_raw = pd.to_numeric(df[class_var], errors="coerce")
+        sub[class_var] = y_raw
+        mask = sub.notna().all(axis=1)
+        clean = sub[mask]
+        X = clean[var_names]
+        y = clean[class_var]
+        if len(clean) == 0:
+            raise RuntimeError("PROC HPSPLIT: no complete observations to fit a model")
+        tree = DecisionTreeRegressor(max_depth=max_depth, random_state=0)
+        tree.fit(X, y)
+        pred = tree.predict(X)
+        mse = float(((pred - y.to_numpy()) ** 2).mean())
+        rmse = math.sqrt(mse)
+        ss_res = float(((y.to_numpy() - pred) ** 2).sum())
+        ss_tot = float(((y.to_numpy() - float(y.mean())) ** 2).sum())
+        r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
+        print("The HPSPLIT Procedure")
+        print()
+        print("Fit Statistics (Resubstitution)")
+        fit_df = pd.DataFrame({"Statistic": ["RMSE", "R-Square"], "Value": [rmse, r2]})
+        print(fit_df.to_string(index=False))
+        print()
+        print("Variable Importance")
+        imp = pd.DataFrame({
+            "Variable": var_names,
+            "Importance": tree.feature_importances_,
+        }).sort_values("Importance", ascending=False).reset_index(drop=True)
+        print(imp.to_string(index=False))
+        print()
+        result = df.loc[mask].copy()
+        result["_PREDICTED_"] = pred
+        return result
+    else:
+        from sklearn.tree import DecisionTreeClassifier
+        sub = df[var_names].apply(pd.to_numeric, errors="coerce").copy()
+        sub[class_var] = df[class_var].astype(str)
+        mask = sub.notna().all(axis=1) & df[class_var].notna()
+        clean = sub[mask]
+        X = clean[var_names]
+        y = clean[class_var]
+        levels = sorted(y.unique())
+        if len(levels) < 2:
+            raise RuntimeError(
+                "PROC HPSPLIT: the CLASS variable has fewer than 2 non-missing "
+                f"levels ({len(levels)}) -- classification requires at least 2 classes"
+            )
+        if len(clean) == 0:
+            raise RuntimeError("PROC HPSPLIT: no complete observations to fit a model")
+        tree = DecisionTreeClassifier(max_depth=max_depth, random_state=0)
+        tree.fit(X, y)
+        pred = tree.predict(X)
+        print("The HPSPLIT Procedure")
+        print()
+        print("Classification Summary (Resubstitution)")
+        ct = pd.crosstab(pd.Series(y.to_numpy(), name="Actual Class"),
+                          pd.Series(pred, name="Predicted Class"))
+        print(ct.to_string())
+        print()
+        accuracy = float((pred == y.to_numpy()).mean())
+        print(f"Resubstitution Accuracy: {accuracy:.4f}")
+        print(f"Resubstitution Error Rate: {1.0 - accuracy:.4f}")
+        print()
+        print("Variable Importance")
+        imp = pd.DataFrame({
+            "Variable": var_names,
+            "Importance": tree.feature_importances_,
+        }).sort_values("Importance", ascending=False).reset_index(drop=True)
+        print(imp.to_string(index=False))
+        print()
+        result = df.loc[mask].copy()
+        result["_INTO_"] = pred
+        return result
 
-    Returns the fit-subset rows augmented with a predicted-class column
-    (`_INTO_`, mirroring PROC DISCRIM's naming choice for the same kind
-    of column -- not necessarily real SAS HPSPLIT's own output variable
-    naming).
 
-    Scope cuts: classification only (a CLASS statement is required; real
-    SAS HPSPLIT also supports regression trees when the target isn't a
-    CLASS variable, out of scope here), resubstitution error rate only
-    (no cross-validated pruning / PRUNE=, matching PROC DISCRIM's own
-    scope cut), MAXDEPTH= is the only supported tuning option (no
-    MAXBRANCH=, MINLEAFSIZE=, SPLITCRIT=, ...), no CODE=/RULES= scoring-
-    code export, and no tree-plot/ODS graphics output."""
-    from sklearn.tree import DecisionTreeClassifier
-
-    sub = df[var_names].apply(pd.to_numeric, errors="coerce")
-    sub[class_var] = df[class_var].astype(str)
-    mask = sub.notna().all(axis=1) & df[class_var].notna()
-    clean = sub[mask]
-
-    X = clean[var_names]
-    y = clean[class_var]
-
-    levels = sorted(y.unique())
-    if len(levels) < 2:
-        raise RuntimeError(
-            "PROC HPSPLIT: the CLASS variable has fewer than 2 non-missing "
-            f"levels ({len(levels)}) -- classification requires at least "
-            "2 classes"
-        )
-    if len(clean) == 0:
-        raise RuntimeError(
-            "PROC HPSPLIT: no complete observations to fit a model"
-        )
-
-    tree = DecisionTreeClassifier(max_depth=max_depth, random_state=0)
-    tree.fit(X, y)
-    pred = tree.predict(X)
-
-    print("The HPSPLIT Procedure")
-    print()
-    print("Classification Summary (Resubstitution)")
-    ct = pd.crosstab(pd.Series(y.to_numpy(), name="Actual Class"),
-                      pd.Series(pred, name="Predicted Class"))
-    print(ct.to_string())
-    print()
-    accuracy = float((pred == y.to_numpy()).mean())
-    print(f"Resubstitution Accuracy: {accuracy:.4f}")
-    print(f"Resubstitution Error Rate: {1.0 - accuracy:.4f}")
-    print()
-    print("Variable Importance")
-    imp = pd.DataFrame({
-        "Variable": var_names,
-        "Importance": tree.feature_importances_,
-    }).sort_values("Importance", ascending=False).reset_index(drop=True)
-    print(imp.to_string(index=False))
-    print()
-
-    result = df.loc[mask].copy()
-    result["_INTO_"] = pred
-    return result
-
-
-def proc_hpforest_fit(df: pd.DataFrame, class_var: str, var_names: list,
+def proc_hpforest_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
                        max_depth: int | None = None,
-                       n_estimators: int | None = None) -> pd.DataFrame:
-    """PROC HPFOREST (random forest classification via scikit-learn's
-    RandomForestClassifier). Structurally close to proc_hpsplit_fit (its
-    direct template) -- an ensemble of trees rather than a single tree.
-    `class_var` is the single required categorical response (coerced to
-    a string, like proc_hpsplit_fit's class_var); `var_names` are the
-    numeric predictors, coerced with `pd.to_numeric` and treated as
-    plain numeric only -- no dummy-encoding of categorical predictors
-    (matching proc_hpsplit_fit's own plain-numeric baseline; trees split
-    numeric thresholds natively so this isn't a real limitation). Rows
-    with any missing value among `var_names` or `class_var` are dropped
-    before fitting, same masking pattern as proc_hpsplit_fit.
+                       n_estimators: int | None = None,
+                       mode: str = "classification") -> pd.DataFrame:
+    """PROC HPFOREST — random forest via scikit-learn.
 
-    `max_depth`: None (MAXDEPTH= omitted) passes straight through to
-    scikit-learn's own default (unlimited depth), same as
-    proc_hpsplit_fit. `n_estimators`: None (NTREES= omitted) passes
-    straight through to scikit-learn's own default (100 trees), matching
-    this compiler's "let scikit-learn's own default stand in for the
-    real SAS default" philosophy used elsewhere.
+    Classification mode (mode='classification', CLASS present):
+      Uses RandomForestClassifier. Output column: _INTO_.
+    Regression mode (mode='regression', no CLASS):
+      Uses RandomForestRegressor. Output column: _PREDICTED_.
+      Prints RMSE and R² instead of a confusion matrix.
 
-    A fixed `random_state` is passed to RandomForestClassifier so that
-    compiled output is deterministic across runs -- unlike a single
-    unconstrained decision tree (proc_hpsplit_fit), a random forest
-    draws bootstrap samples and random feature subsets per split, so it
-    is nondeterministic unless seeded.
-
-    Prints "The HPFOREST Procedure", the same resubstitution
-    classification summary shape as proc_hpsplit_fit (a confusion matrix
-    via `pd.crosstab(actual, predicted)` plus overall resubstitution
-    accuracy/error rate), and a feature-importance table
-    (`model.feature_importances_`, one row per predictor -- for a forest
-    this is scikit-learn's own average of each tree's importance, no
-    extra computation needed here).
-
-    Returns the fit-subset rows augmented with a predicted-class column
-    (`_INTO_`, mirroring proc_hpsplit_fit's naming choice for the same
-    kind of column -- not necessarily real SAS HPFOREST's own output
-    variable naming).
-
-    Scope cuts: classification only (a CLASS statement is required;
-    real SAS HPFOREST also supports regression forests when the target
-    isn't a CLASS variable, out of scope here), resubstitution error
-    rate only -- no out-of-bag (OOB) error estimate and no cross-
-    validation (matching proc_hpsplit_fit's own scope cut), MAXDEPTH=/
-    NTREES= are the only supported tuning options (no MTRY=, VOTE=,
-    LEAFSIZE=, ...), no CODE= scoring-code export, and no tree-plot/ODS
-    graphics output."""
-    from sklearn.ensemble import RandomForestClassifier
-
-    sub = df[var_names].apply(pd.to_numeric, errors="coerce")
-    sub[class_var] = df[class_var].astype(str)
-    mask = sub.notna().all(axis=1) & df[class_var].notna()
-    clean = sub[mask]
-
-    X = clean[var_names]
-    y = clean[class_var]
-
-    levels = sorted(y.unique())
-    if len(levels) < 2:
-        raise RuntimeError(
-            "PROC HPFOREST: the CLASS variable has fewer than 2 non-missing "
-            f"levels ({len(levels)}) -- classification requires at least "
-            "2 classes"
-        )
-    if len(clean) == 0:
-        raise RuntimeError(
-            "PROC HPFOREST: no complete observations to fit a model"
-        )
-
+    max_depth: None → unlimited. n_estimators: None → 100 (sklearn default).
+    """
     kwargs = {"max_depth": max_depth, "random_state": 0}
     if n_estimators is not None:
         kwargs["n_estimators"] = n_estimators
-    forest = RandomForestClassifier(**kwargs)
-    forest.fit(X, y)
-    pred = forest.predict(X)
 
-    print("The HPFOREST Procedure")
-    print()
-    print("Classification Summary (Resubstitution)")
-    ct = pd.crosstab(pd.Series(y.to_numpy(), name="Actual Class"),
-                      pd.Series(pred, name="Predicted Class"))
-    print(ct.to_string())
-    print()
-    accuracy = float((pred == y.to_numpy()).mean())
-    print(f"Resubstitution Accuracy: {accuracy:.4f}")
-    print(f"Resubstitution Error Rate: {1.0 - accuracy:.4f}")
-    print()
-    print("Variable Importance")
-    imp = pd.DataFrame({
-        "Variable": var_names,
-        "Importance": forest.feature_importances_,
-    }).sort_values("Importance", ascending=False).reset_index(drop=True)
-    print(imp.to_string(index=False))
-    print()
+    if mode == "regression":
+        from sklearn.ensemble import RandomForestRegressor
+        import math
+        sub = df[var_names].apply(pd.to_numeric, errors="coerce").copy()
+        y_raw = pd.to_numeric(df[class_var], errors="coerce")
+        sub[class_var] = y_raw
+        mask = sub.notna().all(axis=1)
+        clean = sub[mask]
+        X = clean[var_names]
+        y = clean[class_var]
+        if len(clean) == 0:
+            raise RuntimeError("PROC HPFOREST: no complete observations to fit a model")
+        forest = RandomForestRegressor(**kwargs)
+        forest.fit(X, y)
+        pred = forest.predict(X)
+        mse = float(((pred - y.to_numpy()) ** 2).mean())
+        rmse = math.sqrt(mse)
+        ss_res = float(((y.to_numpy() - pred) ** 2).sum())
+        ss_tot = float(((y.to_numpy() - float(y.mean())) ** 2).sum())
+        r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
+        print("The HPFOREST Procedure")
+        print()
+        print("Fit Statistics (Resubstitution)")
+        fit_df = pd.DataFrame({"Statistic": ["RMSE", "R-Square"], "Value": [rmse, r2]})
+        print(fit_df.to_string(index=False))
+        print()
+        print("Variable Importance")
+        imp = pd.DataFrame({
+            "Variable": var_names,
+            "Importance": forest.feature_importances_,
+        }).sort_values("Importance", ascending=False).reset_index(drop=True)
+        print(imp.to_string(index=False))
+        print()
+        result = df.loc[mask].copy()
+        result["_PREDICTED_"] = pred
+        return result
+    else:
+        from sklearn.ensemble import RandomForestClassifier
+        sub = df[var_names].apply(pd.to_numeric, errors="coerce").copy()
+        sub[class_var] = df[class_var].astype(str)
+        mask = sub.notna().all(axis=1) & df[class_var].notna()
+        clean = sub[mask]
+        X = clean[var_names]
+        y = clean[class_var]
+        levels = sorted(y.unique())
+        if len(levels) < 2:
+            raise RuntimeError(
+                "PROC HPFOREST: the CLASS variable has fewer than 2 non-missing "
+                f"levels ({len(levels)}) -- classification requires at least 2 classes"
+            )
+        if len(clean) == 0:
+            raise RuntimeError("PROC HPFOREST: no complete observations to fit a model")
+        forest = RandomForestClassifier(**kwargs)
+        forest.fit(X, y)
+        pred = forest.predict(X)
+        print("The HPFOREST Procedure")
+        print()
+        print("Classification Summary (Resubstitution)")
+        ct = pd.crosstab(pd.Series(y.to_numpy(), name="Actual Class"),
+                          pd.Series(pred, name="Predicted Class"))
+        print(ct.to_string())
+        print()
+        accuracy = float((pred == y.to_numpy()).mean())
+        print(f"Resubstitution Accuracy: {accuracy:.4f}")
+        print(f"Resubstitution Error Rate: {1.0 - accuracy:.4f}")
+        print()
+        print("Variable Importance")
+        imp = pd.DataFrame({
+            "Variable": var_names,
+            "Importance": forest.feature_importances_,
+        }).sort_values("Importance", ascending=False).reset_index(drop=True)
+        print(imp.to_string(index=False))
+        print()
+        result = df.loc[mask].copy()
+        result["_INTO_"] = pred
+        return result
 
-    result = df.loc[mask].copy()
-    result["_INTO_"] = pred
-    return result
+
+def proc_hpneural_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
+                       hidden: int | list = 10,
+                       train_frac: float | None = None,
+                       mode: str = "classification") -> pd.DataFrame:
+    """PROC HPNEURAL — feedforward neural network via scikit-learn.
+
+    Classification mode (mode='classification', CLASS present):
+      Uses MLPClassifier. Output column: _INTO_.
+    Regression mode (mode='regression', no CLASS):
+      Uses MLPRegressor. Output column: _PREDICTED_. Prints RMSE/R².
+
+    hidden: single int (one hidden layer) or list of ints (multi-layer).
+      Real SAS HPNEURAL supports multiple HIDDEN statements; each
+      statement contributes one entry to hidden_layer_sizes.
+    train_frac: PARTITION FRACTION(TRAIN=n) for train/validation split.
+    """
+    if isinstance(hidden, int):
+        hidden_sizes = (hidden,)
+    else:
+        hidden_sizes = tuple(int(h) for h in hidden)
+
+    sub = df[var_names].apply(pd.to_numeric, errors="coerce").copy()
+    if mode == "regression":
+        y_raw = pd.to_numeric(df[class_var], errors="coerce")
+        sub[class_var] = y_raw
+        mask = sub.notna().all(axis=1)
+    else:
+        sub[class_var] = df[class_var].astype(str)
+        mask = sub.notna().all(axis=1) & df[class_var].notna()
+    clean = sub[mask]
+    X_raw = clean[var_names]
+
+    mean_ = X_raw.mean()
+    std_ = X_raw.std(ddof=1).replace(0, 1)
+    X = (X_raw - mean_) / std_
+
+    if mode == "regression":
+        from sklearn.neural_network import MLPRegressor
+        import math
+        y = clean[class_var]
+        if len(clean) == 0:
+            raise RuntimeError("PROC HPNEURAL: no complete observations to fit a model")
+        if train_frac is not None and 0 < train_frac < 1:
+            from sklearn.model_selection import train_test_split
+            idx = X.index.to_numpy()
+            train_idx, val_idx = train_test_split(
+                idx, train_size=train_frac, random_state=0
+            )
+            X_train, X_val = X.loc[train_idx], X.loc[val_idx]
+            y_train, y_val = y.loc[train_idx], y.loc[val_idx]
+        else:
+            X_train, X_val = X, None
+            y_train, y_val = y, None
+        mlp = MLPRegressor(hidden_layer_sizes=hidden_sizes, random_state=0, max_iter=2000)
+        mlp.fit(X_train, y_train)
+        print("The HPNEURAL Procedure")
+        print()
+        print("Model Architecture")
+        arch = pd.DataFrame({
+            "Description": [
+                "Number of Input Variables",
+                "Hidden Layer Sizes",
+                "Output Type",
+            ],
+            "Value": [len(var_names), str(list(hidden_sizes)), "Continuous"],
+        })
+        print(arch.to_string(index=False))
+        print()
+        train_pred = mlp.predict(X_train)
+        train_rmse = math.sqrt(float(((train_pred - y_train.to_numpy()) ** 2).mean()))
+        ss_res = float(((y_train.to_numpy() - train_pred) ** 2).sum())
+        ss_tot = float(((y_train.to_numpy() - float(y_train.mean())) ** 2).sum())
+        train_r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
+        print("Training Fit Statistics")
+        fit_df = pd.DataFrame({"Statistic": ["RMSE", "R-Square"],
+                                "Value": [train_rmse, train_r2]})
+        print(fit_df.to_string(index=False))
+        print()
+        if X_val is not None:
+            val_pred = mlp.predict(X_val)
+            val_rmse = math.sqrt(float(((val_pred - y_val.to_numpy()) ** 2).mean()))
+            ss_res_v = float(((y_val.to_numpy() - val_pred) ** 2).sum())
+            ss_tot_v = float(((y_val.to_numpy() - float(y_val.mean())) ** 2).sum())
+            val_r2 = 1.0 - ss_res_v / ss_tot_v if ss_tot_v > 0 else float("nan")
+            print("Validation Fit Statistics")
+            fit_v = pd.DataFrame({"Statistic": ["RMSE", "R-Square"],
+                                   "Value": [val_rmse, val_r2]})
+            print(fit_v.to_string(index=False))
+            print()
+        score_pred = mlp.predict(X)
+        result = df.loc[mask].copy()
+        result["_PREDICTED_"] = score_pred
+        return result
+    else:
+        from sklearn.neural_network import MLPClassifier
+        y = clean[class_var]
+        levels = sorted(y.unique())
+        if len(levels) < 2:
+            raise RuntimeError(
+                "PROC HPNEURAL: the CLASS variable has fewer than 2 non-missing "
+                f"levels ({len(levels)}) -- classification requires at least 2 classes"
+            )
+        if len(clean) == 0:
+            raise RuntimeError("PROC HPNEURAL: no complete observations to fit a model")
+        if train_frac is not None and 0 < train_frac < 1:
+            from sklearn.model_selection import train_test_split
+            idx = X.index.to_numpy()
+            train_idx, val_idx = train_test_split(
+                idx, train_size=train_frac, random_state=0, stratify=y.to_numpy()
+            )
+            X_train, X_val = X.loc[train_idx], X.loc[val_idx]
+            y_train, y_val = y.loc[train_idx], y.loc[val_idx]
+        else:
+            X_train, X_val = X, None
+            y_train, y_val = y, None
+        mlp = MLPClassifier(hidden_layer_sizes=hidden_sizes, random_state=0, max_iter=2000)
+        mlp.fit(X_train, y_train)
+        print("The HPNEURAL Procedure")
+        print()
+        print("Model Architecture")
+        arch = pd.DataFrame({
+            "Description": [
+                "Number of Input Variables",
+                "Hidden Layer Sizes",
+                "Number of Output Classes",
+            ],
+            "Value": [len(var_names), str(list(hidden_sizes)), len(levels)],
+        })
+        print(arch.to_string(index=False))
+        print()
+        train_pred = mlp.predict(X_train)
+        train_acc = float((train_pred == y_train.to_numpy()).mean())
+        print("Training Classification Summary")
+        ct_train = pd.crosstab(
+            pd.Series(y_train.to_numpy(), name="Actual Class"),
+            pd.Series(train_pred, name="Predicted Class"),
+        )
+        print(ct_train.to_string())
+        print()
+        print(f"Training Accuracy:    {train_acc:.4f}")
+        print(f"Training Error Rate:  {1.0 - train_acc:.4f}")
+        print()
+        if X_val is not None:
+            val_pred = mlp.predict(X_val)
+            val_acc = float((val_pred == y_val.to_numpy()).mean())
+            print("Validation Classification Summary")
+            ct_val = pd.crosstab(
+                pd.Series(y_val.to_numpy(), name="Actual Class"),
+                pd.Series(val_pred, name="Predicted Class"),
+            )
+            print(ct_val.to_string())
+            print()
+            print(f"Validation Accuracy:  {val_acc:.4f}")
+            print(f"Validation Error Rate:{1.0 - val_acc:.4f}")
+            print()
+        score_pred = mlp.predict(X)
+        result = df.loc[mask].copy()
+        result["_INTO_"] = score_pred
+        return result
 
 
-def proc_hpneural_fit(df: pd.DataFrame, class_var: str, var_names: list,
-                       hidden: int = 10, train_frac: float | None = None) -> pd.DataFrame:
-    """PROC HPNEURAL (feedforward neural network classification via
-    scikit-learn's MLPClassifier). Structurally close to
-    proc_hpsplit_fit: `class_var` is the single required categorical
-    response (coerced to a string, like PROC DISCRIM/HPSPLIT's CLASS
-    variable); `var_names` are the numeric predictors, coerced with
-    `pd.to_numeric`. Rows with any missing value among `var_names` or
-    `class_var` are dropped before fitting, same masking pattern as
-    proc_discrim_fit/proc_hpsplit_fit.
+def proc_hpclus_fit(df: pd.DataFrame, cols: list, k: int = 2,
+                     max_iter: int = 300, impute: bool = False) -> pd.DataFrame:
+    """PROC HPCLUS — high-performance k-means clustering (scikit-learn KMeans).
 
-    The predictor columns are standardized with the sample (`ddof=1`)
-    std before fitting, the same convention PRINCOMP/FACTOR/PLS/CANCORR/
-    GLMSELECT/MODECLUS/FMM/DISTANCE already use in this module -- neural
-    network training is scale-sensitive, so this matters more here than
-    for the tree-based PROCs (HPSPLIT/HPFOREST) that don't standardize.
+    Real SAS PROC HPCLUS is the high-performance counterpart to PROC FASTCLUS;
+    both fit k-means clusters. Key differences from FASTCLUS this compiler models:
+    - MAXCLUSTERS= sets k (default 2).
+    - MAXITER= controls max iterations (default 300).
+    - IMPUTE statement: if impute=True, missing numeric values are imputed with
+      the column mean before fitting (real SAS imputes with cluster means
+      iteratively; mean imputation is a close approximation for most datasets).
+    - Output column is CLUSTER (integer 1..k), same as PROC FASTCLUS.
+    - Prints "The HPCLUS Procedure" with cluster summary statistics.
+    """
+    from sklearn.cluster import KMeans
 
-    `hidden`: the single hidden layer's unit count
-    (`hidden_layer_sizes=(hidden,)`), defaulting to 10 -- this compiler's
-    own default (HIDDEN= PROC-statement option), not a reproduction of
-    any real SAS HPNEURAL default.
-
-    Fit with a fixed `random_state` (like PROC FASTCLUS/MDS/FMM's own
-    documented rationale for fixing theirs) since neural network weight
-    initialization -- and therefore training -- is otherwise nondeter-
-    ministic across runs, and a generous `max_iter=2000` so training
-    reliably converges on the small datasets this compiler's test suite
-    (and typical SAS-snippet inputs) use.
-
-    Prints "The HPNEURAL Procedure", a network architecture summary
-    (number of predictors, hidden layer size, number of output classes),
-    and the same resubstitution classification summary shape as
-    proc_discrim_fit/proc_hpsplit_fit (a confusion matrix via
-    `pd.crosstab(actual, predicted)` plus overall resubstitution
-    accuracy/error rate).
-
-    Returns the fit-subset rows augmented with a predicted-class column
-    (`_INTO_`, mirroring PROC DISCRIM/HPSPLIT's own naming choice for
-    the same kind of column -- not necessarily real SAS HPNEURAL's own
-    output variable naming).
-
-    Scope cuts: classification only (a CLASS statement is required,
-    matching HPSPLIT's own scope cut); only a single hidden layer via
-    HIDDEN=n is supported -- real SAS HPNEURAL's own multi-layer HIDDEN
-    statement and its rich per-layer ACT=/COMBINE= options are out of
-    scope; no TRAIN/SCORE-statement-driven separate train/score datasets
-    -- like DISCRIM/HPSPLIT, this PROC fits and reports resubstitution
-    performance on the same DATA= dataset; activation function and
-    solver are scikit-learn's own MLPClassifier defaults (relu
-    activation, adam solver), not exposed as tunable options; no early
-    stopping / validation-set-based training control."""
-    from sklearn.neural_network import MLPClassifier
-
-    sub = df[var_names].apply(pd.to_numeric, errors="coerce")
-    sub[class_var] = df[class_var].astype(str)
-    mask = sub.notna().all(axis=1) & df[class_var].notna()
+    sub = df[cols].apply(pd.to_numeric, errors="coerce").copy()
+    if impute:
+        for col in cols:
+            col_mean = sub[col].mean()
+            sub[col] = sub[col].fillna(col_mean if not pd.isna(col_mean) else 0.0)
+        mask = pd.Series([True] * len(sub), index=sub.index)
+    else:
+        mask = sub.notna().all(axis=1)
     clean = sub[mask]
 
-    X_raw = clean[var_names]
-    y = clean[class_var]
-
-    levels = sorted(y.unique())
-    if len(levels) < 2:
+    if len(clean) < k:
         raise RuntimeError(
-            "PROC HPNEURAL: the CLASS variable has fewer than 2 non-missing "
-            f"levels ({len(levels)}) -- classification requires at least "
-            "2 classes"
-        )
-    if len(clean) == 0:
-        raise RuntimeError(
-            "PROC HPNEURAL: no complete observations to fit a model"
+            f"PROC HPCLUS: only {len(clean)} complete observations, need at least k={k}"
         )
 
-    mean = X_raw.mean()
-    std = X_raw.std(ddof=1).replace(0, 1)
-    X = (X_raw - mean) / std
+    km = KMeans(n_clusters=k, random_state=0, max_iter=max_iter, n_init=10)
+    km.fit(clean[cols])
+    labels = km.labels_ + 1  # SAS clusters are 1-based
 
-    if train_frac is not None and 0 < train_frac < 1:
-        from sklearn.model_selection import train_test_split
-        idx = X.index.to_numpy()
-        train_idx, val_idx = train_test_split(
-            idx, train_size=train_frac, random_state=0, stratify=y.to_numpy()
-        )
-        X_train, X_val = X.loc[train_idx], X.loc[val_idx]
-        y_train, y_val = y.loc[train_idx], y.loc[val_idx]
-    else:
-        X_train, X_val = X, None
-        y_train, y_val = y, None
-
-    mlp = MLPClassifier(hidden_layer_sizes=(hidden,), random_state=0, max_iter=2000)
-    mlp.fit(X_train, y_train)
-
-    print("The HPNEURAL Procedure")
+    print("The HPCLUS Procedure")
     print()
-    print("Model Architecture")
-    arch = pd.DataFrame({
-        "Description": [
-            "Number of Input Variables",
-            "Hidden Layer Size",
-            "Number of Output Classes",
-        ],
-        "Value": [len(var_names), hidden, len(levels)],
-    })
-    print(arch.to_string(index=False))
+    summary_rows = []
+    for c in range(1, k + 1):
+        idx = labels == c
+        summary_rows.append({
+            "Cluster": c,
+            "Frequency": int(idx.sum()),
+            "RMS Std Dev": float(clean[cols][idx].std(ddof=1).mean())
+            if idx.sum() > 1 else 0.0,
+        })
+    summary = pd.DataFrame(summary_rows)
+    print("Cluster Summary")
+    print(summary.to_string(index=False))
+    print()
+    centers = pd.DataFrame(km.cluster_centers_, columns=cols)
+    centers.index = pd.RangeIndex(1, k + 1)
+    centers.index.name = "Cluster"
+    print("Cluster Means")
+    print(centers.to_string())
     print()
 
-    train_pred = mlp.predict(X_train)
-    train_acc = float((train_pred == y_train.to_numpy()).mean())
-    print("Training Classification Summary")
-    ct_train = pd.crosstab(
-        pd.Series(y_train.to_numpy(), name="Actual Class"),
-        pd.Series(train_pred, name="Predicted Class"),
-    )
-    print(ct_train.to_string())
-    print()
-    print(f"Training Accuracy:    {train_acc:.4f}")
-    print(f"Training Error Rate:  {1.0 - train_acc:.4f}")
-    print()
-
-    if X_val is not None:
-        val_pred = mlp.predict(X_val)
-        val_acc = float((val_pred == y_val.to_numpy()).mean())
-        print("Validation Classification Summary")
-        ct_val = pd.crosstab(
-            pd.Series(y_val.to_numpy(), name="Actual Class"),
-            pd.Series(val_pred, name="Predicted Class"),
-        )
-        print(ct_val.to_string())
-        print()
-        print(f"Validation Accuracy:  {val_acc:.4f}")
-        print(f"Validation Error Rate:{1.0 - val_acc:.4f}")
-        print()
-
-    score_pred = mlp.predict(X)
     result = df.loc[mask].copy()
-    result["_INTO_"] = score_pred
+    result["cluster"] = labels
     return result
+
+
+def proc_hpreg_fit(df: pd.DataFrame, y: str, xs: list,
+                    out_stats: dict | None = None,
+                    vif: bool = False,
+                    clparm: bool = False,
+                    covb: bool = False,
+                    selection: str | None = None,
+                    slstay: float = 0.05,
+                    slentry: float = 0.05) -> pd.DataFrame:
+    """PROC HPREG — high-performance linear regression.
+
+    Thin wrapper around proc_reg_fit with 'The HPREG Procedure' header.
+    All parameters are identical to proc_reg_fit.
+    """
+    return proc_reg_fit(
+        df, y, xs,
+        out_stats=out_stats,
+        vif=vif,
+        clparm=clparm,
+        covb=covb,
+        selection=selection,
+        slstay=slstay,
+        slentry=slentry,
+        _proc_title="The HPREG Procedure",
+    )
 
 
 # SAS METHOD= name (lowercased) -> scipy.cluster.hierarchy.linkage method=

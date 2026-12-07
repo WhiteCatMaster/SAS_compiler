@@ -150,7 +150,8 @@ def test_hpforest_maxdepth_constrains_trees():
     assert shallow_acc < deep_acc
 
 
-def test_hpforest_requires_class_statement():
+def test_hpforest_character_target_without_class_raises_at_runtime():
+    """No CLASS, character response → all-NaN after to_numeric → RuntimeError."""
     src = """
     data pts;
       input x y grp $;
@@ -163,7 +164,7 @@ def test_hpforest_requires_class_statement():
       model grp = x y;
     run;
     """
-    with pytest.raises(CodegenError):
+    with pytest.raises(RuntimeError):
         run_sas(src)
 
 

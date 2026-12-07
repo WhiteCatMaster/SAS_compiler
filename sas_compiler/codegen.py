@@ -2740,6 +2740,10 @@ class CodeGen:
             self._gen_proc_hpsplit(proc)
         elif name == "hpforest":
             self._gen_proc_hpforest(proc)
+        elif name == "hpclus":
+            self._gen_proc_hpclus(proc)
+        elif name == "hpreg":
+            self._gen_proc_hpreg(proc)
         elif name == "robustreg":
             self._gen_proc_robustreg(proc)
         elif name == "quantreg":
@@ -10633,20 +10637,25 @@ class CodeGen:
         out of scope for this integration)."""
         dsname = self._resolve_ds(proc)
         class_clause = self._clause(proc, "class")
-        if not class_clause or len(class_clause) != 1:
-            raise CodegenError(
-                "PROC HPSPLIT requires a CLASS statement with exactly one variable"
-            )
-        class_var = class_clause[0][0]
         model_raw = self._clause(proc, "model")
         if not model_raw:
             raise CodegenError("PROC HPSPLIT requires a MODEL statement")
         y, xs = self._parse_model_stmt(model_raw)
-        if y != class_var:
-            raise CodegenError(
-                f"PROC HPSPLIT: MODEL response {y!r} must match the CLASS "
-                f"variable {class_var!r}"
-            )
+        if class_clause:
+            if len(class_clause) != 1:
+                raise CodegenError(
+                    "PROC HPSPLIT requires a CLASS statement with exactly one variable"
+                )
+            class_var = class_clause[0][0]
+            if y != class_var:
+                raise CodegenError(
+                    f"PROC HPSPLIT: MODEL response {y!r} must match the CLASS "
+                    f"variable {class_var!r}"
+                )
+            mode = "classification"
+        else:
+            class_var = y
+            mode = "regression"
         maxdepth_raw = proc.options.get("maxdepth")
         max_depth = int(maxdepth_raw) if isinstance(maxdepth_raw, str) else None
         output_clause = self._clause(proc, "output")
@@ -10662,7 +10671,7 @@ class CodeGen:
         self._gen_proc_filters(proc)
         self.w(
             f"_classified = _r.proc_hpsplit_fit(_df, {class_var!r}, {xs!r}, "
-            f"max_depth={max_depth!r})"
+            f"max_depth={max_depth!r}, mode={mode!r})"
         )
         if out:
             self._store_out(out_raw, out, "_classified")
@@ -10723,20 +10732,25 @@ class CodeGen:
         that compiled output is deterministic across runs."""
         dsname = self._resolve_ds(proc)
         class_clause = self._clause(proc, "class")
-        if not class_clause or len(class_clause) != 1:
-            raise CodegenError(
-                "PROC HPFOREST requires a CLASS statement with exactly one variable"
-            )
-        class_var = class_clause[0][0]
         model_raw = self._clause(proc, "model")
         if not model_raw:
             raise CodegenError("PROC HPFOREST requires a MODEL statement")
         y, xs = self._parse_model_stmt(model_raw)
-        if y != class_var:
-            raise CodegenError(
-                f"PROC HPFOREST: MODEL response {y!r} must match the CLASS "
-                f"variable {class_var!r}"
-            )
+        if class_clause:
+            if len(class_clause) != 1:
+                raise CodegenError(
+                    "PROC HPFOREST requires a CLASS statement with exactly one variable"
+                )
+            class_var = class_clause[0][0]
+            if y != class_var:
+                raise CodegenError(
+                    f"PROC HPFOREST: MODEL response {y!r} must match the CLASS "
+                    f"variable {class_var!r}"
+                )
+            mode = "classification"
+        else:
+            class_var = y
+            mode = "regression"
         maxdepth_raw = proc.options.get("maxdepth")
         max_depth = int(maxdepth_raw) if isinstance(maxdepth_raw, str) else None
         ntrees_raw = proc.options.get("ntrees")
@@ -10754,7 +10768,7 @@ class CodeGen:
         self._gen_proc_filters(proc)
         self.w(
             f"_classified = _r.proc_hpforest_fit(_df, {class_var!r}, {xs!r}, "
-            f"max_depth={max_depth!r}, n_estimators={n_estimators!r})"
+            f"max_depth={max_depth!r}, n_estimators={n_estimators!r}, mode={mode!r})"
         )
         if out:
             self._store_out(out_raw, out, "_classified")
@@ -10810,15 +10824,20 @@ class CodeGen:
         class_clause = self._clause(proc, "class")
         model_raw = self._clause(proc, "model")
 
+        mode = "classification"
         if input_clauses or target_raw is not None:
-            # Real SAS HPNEURAL: INPUT var1 var2 /LEVEL=INT; TARGET var /LEVEL=NOM;
-            # The parser's else-branch includes the leading keyword in the raw text,
-            # so strip it before extracting variable names.
+            # Real SAS HPNEURAL: INPUT var1 var2 /LEVEL=INT; TARGET var /LEVEL=NOM|INT;
             if target_raw is None:
                 raise CodegenError("PROC HPNEURAL requires a TARGET statement")
-            # Raw text from else-branch includes leading keyword and trailing ";"
-            target_text = str(target_raw).rstrip(";").split("/")[0].strip()
-            target_parts = target_text.split()
+            target_text = str(target_raw).rstrip(";").strip()
+            target_parts_full = target_text.split()
+            if target_parts_full and target_parts_full[0].lower() == "target":
+                target_parts_full = target_parts_full[1:]
+            # Detect LEVEL=INT on target → regression mode
+            level_part = "/".join(target_text.split("/")[1:])
+            if re.search(r"\blevel\s*=\s*int\b", level_part, re.I):
+                mode = "regression"
+            target_parts = target_text.split("/")[0].strip().split()
             if target_parts and target_parts[0].lower() == "target":
                 target_parts = target_parts[1:]
             if not target_parts:
@@ -10831,32 +10850,38 @@ class CodeGen:
                 if inp_parts and inp_parts[0].lower() == "input":
                     inp_parts = inp_parts[1:]
                 xs.extend(v.lower() for v in inp_parts if v)
-        elif class_clause is not None and model_raw is not None:
-            # Compiler syntax: CLASS var; MODEL target = x1 x2 ...;
-            if len(class_clause) != 1:
-                raise CodegenError(
-                    "PROC HPNEURAL requires a CLASS statement with exactly one variable"
-                )
-            class_var = class_clause[0][0]
+        elif model_raw is not None:
             y, xs = self._parse_model_stmt(model_raw)
-            if y != class_var:
-                raise CodegenError(
-                    f"PROC HPNEURAL: MODEL response {y!r} must match the CLASS "
-                    f"variable {class_var!r}"
-                )
-        elif class_clause is not None:
-            raise CodegenError("PROC HPNEURAL requires a MODEL statement")
+            if class_clause is not None:
+                # CLASS/MODEL syntax (classification)
+                if len(class_clause) != 1:
+                    raise CodegenError(
+                        "PROC HPNEURAL requires a CLASS statement with exactly one variable"
+                    )
+                class_var = class_clause[0][0]
+                if y != class_var:
+                    raise CodegenError(
+                        f"PROC HPNEURAL: MODEL response {y!r} must match the CLASS "
+                        f"variable {class_var!r}"
+                    )
+            else:
+                # MODEL without CLASS → regression
+                class_var = y
+                mode = "regression"
         else:
             raise CodegenError(
-                "PROC HPNEURAL requires a CLASS statement with exactly one variable"
+                "PROC HPNEURAL requires a MODEL or TARGET statement"
             )
 
-        # HIDDEN n; statement takes priority over HIDDEN= proc option
-        # The parser's else-branch includes the leading keyword and trailing ";".
-        hidden_stmt = self._clause(proc, "hidden")
-        if hidden_stmt is not None:
-            m = re.search(r"\b(\d+)\b", str(hidden_stmt))
-            hidden = int(m.group(1)) if m else 10
+        # Collect all HIDDEN statements (multi-layer: each contributes one entry).
+        # The parser stores repeated statements; collect them all.
+        hidden_stmts = [v for k, v in proc.clauses if k == "hidden"]
+        if hidden_stmts:
+            hidden_list = []
+            for hs in hidden_stmts:
+                m = re.search(r"\b(\d+)\b", str(hs))
+                hidden_list.append(int(m.group(1)) if m else 10)
+            hidden = hidden_list[0] if len(hidden_list) == 1 else hidden_list
         else:
             hidden_raw_opt = proc.options.get("hidden")
             hidden = int(hidden_raw_opt) if isinstance(hidden_raw_opt, str) else 10
@@ -10894,7 +10919,7 @@ class CodeGen:
         self._gen_proc_filters(proc)
         self.w(
             f"_classified = _r.proc_hpneural_fit(_df, {class_var!r}, {xs!r}, "
-            f"hidden={hidden!r}, train_frac={train_frac!r})"
+            f"hidden={hidden!r}, train_frac={train_frac!r}, mode={mode!r})"
         )
         if out:
             self._store_out(out_raw, out, "_classified")
@@ -10964,6 +10989,89 @@ class CodeGen:
         self.w(f"_clustered = _r.proc_varclus_fit(_df, {var_list!r}, {k})")
         if out:
             self._store_out(out_raw, out, "_clustered")
+
+    def _gen_proc_hpclus(self, proc: A.ProcStep):
+        """PROC HPCLUS — high-performance k-means clustering.
+
+        MAXCLUSTERS=n (default 2) sets k. VAR statement names numeric
+        columns (required). MAXITER=n controls max KMeans iterations.
+        IMPUTE statement triggers mean imputation of missing values.
+        OUTPUT OUT=/OUT= gets fit rows with a CLUSTER column (1-based).
+        """
+        dsname = self._resolve_ds(proc)
+        var_clause = self._clause(proc, "var")
+        if not var_clause:
+            raise CodegenError("PROC HPCLUS requires a VAR statement")
+        var_list = [n for n, _ in var_clause]
+        k_raw = proc.options.get("maxclusters")
+        k = int(k_raw) if isinstance(k_raw, str) else 2
+        maxiter_raw = proc.options.get("maxiter")
+        max_iter = int(maxiter_raw) if isinstance(maxiter_raw, str) else 300
+        impute_clause = self._clause(proc, "impute")
+        impute = impute_clause is not None or bool(proc.options.get("impute"))
+        output_clause = self._clause(proc, "output")
+        out = None
+        out_raw = None
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            out_raw = output_clause.get("out_raw")
+        elif isinstance(proc.options.get("out"), str):
+            out = normalize_dsname(proc.options["out"])
+            out_raw = proc.options["out"]
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_clustered = _r.proc_hpclus_fit(_df, {var_list!r}, k={k}, "
+            f"max_iter={max_iter}, impute={impute!r})"
+        )
+        if out:
+            self._store_out(out_raw, out, "_clustered")
+
+    def _gen_proc_hpreg(self, proc: A.ProcStep):
+        """PROC HPREG — high-performance linear regression.
+
+        Identical to PROC REG in syntax and output except for the header.
+        Uses the same MODEL slash options (SELECTION=, SLENTRY=, SLSTAY=,
+        VIF, CLPARM, COVB) and OUTPUT statement as PROC REG.
+        """
+        self._validate_proc_options(proc, ("data", "obs", "firstobs"), "HPREG")
+        model_clauses = [payload for kind, payload in proc.clauses if kind == "model"]
+        if not model_clauses:
+            raise CodegenError("PROC HPREG requires a MODEL statement")
+        model_raw = model_clauses[0]
+        y, xs = self._parse_model_stmt(model_raw)
+        model_opts = model_raw.split("/", 1)[1] if "/" in model_raw else ""
+        want_vif = bool(re.search(r"(?i)\bvif\b", model_opts))
+        want_clparm = bool(re.search(r"(?i)\bclparm\b", model_opts))
+        want_covb = bool(re.search(r"(?i)\bcovb\b", model_opts))
+        selection_m = re.search(r"(?i)\bselection\s*=\s*(\w+)", model_opts)
+        selection = selection_m.group(1).lower() if selection_m else None
+        if selection not in (None, "backward", "forward", "stepwise"):
+            raise CodegenError(
+                f"PROC HPREG: unsupported SELECTION={selection.upper()!r}; "
+                "use BACKWARD, FORWARD, or STEPWISE"
+            )
+        slstay_m = re.search(r"(?i)\bslstay\s*=\s*([\d.]+)", model_opts)
+        slstay = float(slstay_m.group(1)) if slstay_m else 0.05
+        slentry_m = re.search(r"(?i)\bslentry\s*=\s*([\d.]+)", model_opts)
+        slentry = float(slentry_m.group(1)) if slentry_m else 0.05
+        output_clause = self._clause(proc, "output")
+        dsname = self._resolve_ds(proc)
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        out_stats_lit = "None"
+        out = None
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            out_stats_lit = repr(self._output_stat_dict(output_clause))
+        self.w(
+            f"_scored = _r.proc_hpreg_fit(_df, {y!r}, {xs!r}, "
+            f"out_stats={out_stats_lit}, vif={want_vif!r}, clparm={want_clparm!r}, "
+            f"covb={want_covb!r}, selection={selection!r}, "
+            f"slstay={slstay!r}, slentry={slentry!r})"
+        )
+        if out:
+            self._store_out(output_clause.get("out_raw"), out, "_scored")
 
     def _gen_proc_distance(self, proc: A.ProcStep):
         """PROC DISTANCE: pairwise row-to-row distance/dissimilarity matrix

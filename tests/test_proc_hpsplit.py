@@ -135,24 +135,8 @@ def test_hpsplit_maxdepth_constrains_tree_depth():
     assert shallow_acc < deep_acc
 
 
-def test_hpsplit_requires_class_statement():
-    src = """
-    data pts;
-      input x y grp $;
-      datalines;
-    1 2 A
-    2 1 B
-    ;
-    run;
-    proc hpsplit data=pts out=scored;
-      model grp = x y;
-    run;
-    """
-    with pytest.raises(CodegenError):
-        run_sas(src)
-
-
-def test_hpsplit_requires_model_statement():
+def test_hpsplit_requires_model_statement_for_classification():
+    """With a CLASS statement but no MODEL, compile error."""
     src = """
     data pts;
       input x y grp $;
@@ -166,6 +150,24 @@ def test_hpsplit_requires_model_statement():
     run;
     """
     with pytest.raises(CodegenError):
+        run_sas(src)
+
+
+def test_hpsplit_character_target_without_class_raises_at_runtime():
+    """No CLASS, character response → all-NaN after to_numeric → RuntimeError."""
+    src = """
+    data pts;
+      input x y grp $;
+      datalines;
+    1 2 A
+    2 1 B
+    ;
+    run;
+    proc hpsplit data=pts out=scored;
+      model grp = x y;
+    run;
+    """
+    with pytest.raises(RuntimeError):
         run_sas(src)
 
 

@@ -140,7 +140,8 @@ def test_hpneural_output_out_form():
     assert set(df["_INTO_"].unique()) <= {"A", "B"}
 
 
-def test_hpneural_requires_class_statement():
+def test_hpneural_character_target_without_class_raises_at_runtime():
+    """No CLASS, character response → all-NaN after to_numeric → RuntimeError."""
     src = """
     data pts;
       input x y grp $;
@@ -153,7 +154,7 @@ def test_hpneural_requires_class_statement():
       model grp = x y;
     run;
     """
-    with pytest.raises(CodegenError):
+    with pytest.raises(RuntimeError):
         run_sas(src)
 
 
