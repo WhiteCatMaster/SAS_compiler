@@ -10370,13 +10370,14 @@ class CodeGen:
         model_opts = model_raw.split("/", 1)[1] if "/" in model_raw else ""
         selection_m = re.search(r"(?i)\bselection\s*=\s*(\w+)", model_opts)
         selection = selection_m.group(1).lower() if selection_m else "lasso"
-        if selection not in ("lasso", "elasticnet"):
+        if selection not in ("lasso", "elasticnet", "ridge"):
             raise CodegenError(
                 f"PROC GLMSELECT: unsupported SELECTION={selection.upper()}; "
-                "only SELECTION=LASSO (the default) and SELECTION=ELASTICNET "
-                "are supported -- FORWARD/BACKWARD/STEPWISE/LAR/RIDGE/etc. "
-                "are not implemented"
+                "only SELECTION=LASSO (the default), SELECTION=ELASTICNET, "
+                "and SELECTION=RIDGE are supported"
             )
+        outest_raw = proc.options.get("outest")
+        outest_ds = normalize_dsname(str(outest_raw)) if outest_raw else None
         output_clause = self._clause(proc, "output")
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
@@ -10385,10 +10386,17 @@ class CodeGen:
         if output_clause and output_clause.get("out"):
             out = output_clause["out"]
             out_stats_lit = repr(self._output_stat_dict(output_clause))
-        self.w(
-            f"_scored = _r.proc_glmselect_fit(_df, {y!r}, {xs!r}, "
-            f"selection={selection!r}, out_stats={out_stats_lit})"
-        )
+        if outest_ds:
+            self.w(
+                f"_scored, _est = _r.proc_glmselect_fit(_df, {y!r}, {xs!r}, "
+                f"selection={selection!r}, out_stats={out_stats_lit}, outest=True)"
+            )
+            self._store_out(str(outest_raw), outest_ds, "_est")
+        else:
+            self.w(
+                f"_scored = _r.proc_glmselect_fit(_df, {y!r}, {xs!r}, "
+                f"selection={selection!r}, out_stats={out_stats_lit})"
+            )
         if out:
             self._store_out(output_clause.get("out_raw"), out, "_scored")
 
@@ -10697,14 +10705,25 @@ class CodeGen:
         elif isinstance(proc.options.get("out"), str):
             out = normalize_dsname(proc.options["out"])
             out_raw = proc.options["out"]
+        outvarimp_raw = proc.options.get("outvarimp")
+        outvarimp_ds = normalize_dsname(str(outvarimp_raw)) if outvarimp_raw else None
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
-        self.w(
-            f"_classified = _r.proc_hpsplit_fit(_df, {class_var!r}, {xs!r}, "
-            f"max_depth={max_depth!r}, mode={mode!r}, minnodes={minnodes!r}, "
-            f"minleafsize={minleafsize!r}, criterion={criterion!r}, "
-            f"ccp_alpha={ccp_alpha!r})"
-        )
+        if outvarimp_ds:
+            self.w(
+                f"_classified, _varimp = _r.proc_hpsplit_fit(_df, {class_var!r}, {xs!r}, "
+                f"max_depth={max_depth!r}, mode={mode!r}, minnodes={minnodes!r}, "
+                f"minleafsize={minleafsize!r}, criterion={criterion!r}, "
+                f"ccp_alpha={ccp_alpha!r}, outvarimp=True)"
+            )
+            self._store_out(str(outvarimp_raw), outvarimp_ds, "_varimp")
+        else:
+            self.w(
+                f"_classified = _r.proc_hpsplit_fit(_df, {class_var!r}, {xs!r}, "
+                f"max_depth={max_depth!r}, mode={mode!r}, minnodes={minnodes!r}, "
+                f"minleafsize={minleafsize!r}, criterion={criterion!r}, "
+                f"ccp_alpha={ccp_alpha!r})"
+            )
         if out:
             self._store_out(out_raw, out, "_classified")
 
@@ -10802,13 +10821,24 @@ class CodeGen:
         elif isinstance(proc.options.get("out"), str):
             out = normalize_dsname(proc.options["out"])
             out_raw = proc.options["out"]
+        outvarimp_raw = proc.options.get("outvarimp")
+        outvarimp_ds = normalize_dsname(str(outvarimp_raw)) if outvarimp_raw else None
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
-        self.w(
-            f"_classified = _r.proc_hpforest_fit(_df, {class_var!r}, {xs!r}, "
-            f"max_depth={max_depth!r}, n_estimators={n_estimators!r}, mode={mode!r}, "
-            f"vars_to_try={vars_to_try!r}, leafsize={leafsize!r}, oob={oob!r})"
-        )
+        if outvarimp_ds:
+            self.w(
+                f"_classified, _varimp = _r.proc_hpforest_fit(_df, {class_var!r}, {xs!r}, "
+                f"max_depth={max_depth!r}, n_estimators={n_estimators!r}, mode={mode!r}, "
+                f"vars_to_try={vars_to_try!r}, leafsize={leafsize!r}, oob={oob!r}, "
+                f"outvarimp=True)"
+            )
+            self._store_out(str(outvarimp_raw), outvarimp_ds, "_varimp")
+        else:
+            self.w(
+                f"_classified = _r.proc_hpforest_fit(_df, {class_var!r}, {xs!r}, "
+                f"max_depth={max_depth!r}, n_estimators={n_estimators!r}, mode={mode!r}, "
+                f"vars_to_try={vars_to_try!r}, leafsize={leafsize!r}, oob={oob!r})"
+            )
         if out:
             self._store_out(out_raw, out, "_classified")
 
@@ -11179,12 +11209,16 @@ class CodeGen:
             out = normalize_dsname(proc.options["out"])
             out_raw = proc.options["out"]
 
+        # ODDSRATIO statement — presence triggers OR table in output
+        oddsratio_clause = self._clause(proc, "oddsratio")
+        oddsratio = oddsratio_clause is not None or bool(proc.options.get("oddsratio"))
+
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         self.w(
             f"_scored = _r.proc_hplogistic_fit(_df, {class_var!r}, {xs!r}, "
             f"selection={selection!r}, slentry={slentry!r}, slstay={slstay!r}, "
-            f"event={event!r}, out_pred_col={out_pred_col!r})"
+            f"event={event!r}, out_pred_col={out_pred_col!r}, oddsratio={oddsratio!r})"
         )
         if out:
             self._store_out(out_raw, out, "_scored")
@@ -11405,6 +11439,8 @@ class CodeGen:
         max_features = int(mf_raw) if mf_raw is not None else None
         loss_raw = proc.options.get("loss")
         loss = str(loss_raw).lower() if loss_raw else None
+        outvarimp_raw = proc.options.get("outvarimp")
+        outvarimp_ds = normalize_dsname(str(outvarimp_raw)) if outvarimp_raw else None
 
         output_clause = self._clause(proc, "output")
         out = None
@@ -11418,12 +11454,21 @@ class CodeGen:
 
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
-        self.w(
-            f"_scored = _r.proc_gradboost_fit(_df, {class_var!r}, {xs!r}, "
-            f"mode={mode!r}, ntrees={ntrees!r}, max_depth={max_depth!r}, "
-            f"learning_rate={learning_rate!r}, subsample={subsample!r}, "
-            f"max_features={max_features!r}, loss={loss!r})"
-        )
+        if outvarimp_ds:
+            self.w(
+                f"_scored, _varimp = _r.proc_gradboost_fit(_df, {class_var!r}, {xs!r}, "
+                f"mode={mode!r}, ntrees={ntrees!r}, max_depth={max_depth!r}, "
+                f"learning_rate={learning_rate!r}, subsample={subsample!r}, "
+                f"max_features={max_features!r}, loss={loss!r}, outvarimp=True)"
+            )
+            self._store_out(str(outvarimp_raw), outvarimp_ds, "_varimp")
+        else:
+            self.w(
+                f"_scored = _r.proc_gradboost_fit(_df, {class_var!r}, {xs!r}, "
+                f"mode={mode!r}, ntrees={ntrees!r}, max_depth={max_depth!r}, "
+                f"learning_rate={learning_rate!r}, subsample={subsample!r}, "
+                f"max_features={max_features!r}, loss={loss!r})"
+            )
         if out:
             self._store_out(out_raw, out, "_scored")
 

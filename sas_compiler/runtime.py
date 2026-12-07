@@ -14935,7 +14935,8 @@ def proc_corresp_fit(df: pd.DataFrame, row_var: str, col_var: str,
 
 
 def proc_glmselect_fit(df: pd.DataFrame, y: str, xs: list, selection: str = "lasso",
-                        out_stats: dict | None = None) -> pd.DataFrame | None:
+                        out_stats: dict | None = None,
+                        outest: bool = False):
     """Regularized linear model selection (scikit-learn's LassoCV /
     ElasticNetCV) -- structurally the closest precedent is
     proc_reg_fit's SELECTION=BACKWARD/FORWARD branches (fit a linear
@@ -15000,6 +15001,9 @@ def proc_glmselect_fit(df: pd.DataFrame, y: str, xs: list, selection: str = "las
     if selection == "elasticnet":
         l1_ratio = 0.5
         model = ElasticNetCV(l1_ratio=l1_ratio).fit(X, yv)
+    elif selection == "ridge":
+        from sklearn.linear_model import RidgeCV
+        model = RidgeCV().fit(X, yv)
     else:
         model = LassoCV().fit(X, yv)
 
@@ -15012,13 +15016,15 @@ def proc_glmselect_fit(df: pd.DataFrame, y: str, xs: list, selection: str = "las
     if l1_ratio is not None:
         print(f"L1 Ratio: {l1_ratio}")
     print()
+    if selection == "ridge":
+        status_col = ["Selected"] * len(xs)
+    else:
+        status_col = ["Eliminated" if c == 0 else "Selected" for c in model.coef_]
     param_table = pd.DataFrame(
         {
             "Parameter": xs,
             "Estimate": model.coef_,
-            "Status": [
-                "Eliminated" if c == 0 else "Selected" for c in model.coef_
-            ],
+            "Status": status_col,
         }
     )
     print(param_table.to_string(index=False))
@@ -15026,13 +15032,19 @@ def proc_glmselect_fit(df: pd.DataFrame, y: str, xs: list, selection: str = "las
     print(f"R-Square: {r2:.4f}")
     print()
 
+    est_df = param_table.copy() if outest else None
+
     if not out_stats:
+        if outest:
+            return None, est_df
         return None
     result = df.loc[sub.index].copy()
     for name in out_stats.get("p", []):
         result[name] = pred
     for name in out_stats.get("r", []):
         result[name] = yv - pred
+    if outest:
+        return result, est_df
     return result
 
 
@@ -15811,13 +15823,29 @@ def proc_stepdisc_fit(df: pd.DataFrame, class_var: str, var_names: list,
     return selected
 
 
+def _make_varimp_df(var_names: list, raw_imp) -> "pd.DataFrame":
+    """Build a variable importance dataset (_NAME_, _IMPORTANCE_, _RELATIVE_IMPORTANCE_, _RANK_)."""
+    total = float(sum(raw_imp)) if sum(raw_imp) > 0 else 1.0
+    rows = sorted(zip(var_names, raw_imp), key=lambda x: x[1], reverse=True)
+    out = []
+    for rank, (vn, vi) in enumerate(rows, 1):
+        out.append({
+            "_NAME_": vn,
+            "_IMPORTANCE_": float(vi),
+            "_RELATIVE_IMPORTANCE_": float(vi) / total * 100,
+            "_RANK_": rank,
+        })
+    return pd.DataFrame(out)
+
+
 def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
                       max_depth: int | None = None,
                       mode: str = "classification",
                       minnodes: int | None = None,
                       minleafsize: int | None = None,
                       criterion: str | None = None,
-                      ccp_alpha: float = 0.0) -> pd.DataFrame:
+                      ccp_alpha: float = 0.0,
+                      outvarimp: bool = False):
     """PROC HPSPLIT — decision tree via scikit-learn, SAS-matched output."""
     import math
 
@@ -15890,6 +15918,9 @@ def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
 
         result = df.loc[mask].copy()
         result["_PREDICTED_"] = pred
+        if outvarimp:
+            varimp_df = _make_varimp_df(var_names, raw_imp)
+            return result, varimp_df
         return result
     else:
         from sklearn.tree import DecisionTreeClassifier
@@ -15976,6 +16007,9 @@ def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
             except (ValueError, OverflowError):
                 cls_lbl = str(cls)
             result[f"P_{cls_lbl}"] = proba[:, i]
+        if outvarimp:
+            varimp_df = _make_varimp_df(var_names, raw_imp)
+            return result, varimp_df
         return result
 
 
@@ -15985,7 +16019,8 @@ def proc_hpforest_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
                        mode: str = "classification",
                        vars_to_try: int | None = None,
                        leafsize: int | None = None,
-                       oob: bool = False) -> pd.DataFrame:
+                       oob: bool = False,
+                       outvarimp: bool = False):
     """PROC HPFOREST — random forest via scikit-learn, SAS-matched output."""
     import math
 
@@ -16059,6 +16094,9 @@ def proc_hpforest_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
 
         result = df.loc[mask].copy()
         result["_PREDICTED_"] = pred
+        if outvarimp:
+            varimp_df = _make_varimp_df(var_names, raw_imp)
+            return result, varimp_df
         return result
     else:
         from sklearn.ensemble import RandomForestClassifier
@@ -16146,6 +16184,9 @@ def proc_hpforest_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
             except (ValueError, OverflowError):
                 cls_lbl = str(cls)
             result[f"P_{cls_lbl}"] = proba[:, i]
+        if outvarimp:
+            varimp_df = _make_varimp_df(var_names, raw_imp)
+            return result, varimp_df
         return result
 
 
@@ -16635,7 +16676,8 @@ def proc_gradboost_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
                         learning_rate: float = 0.1,
                         subsample: float = 1.0,
                         max_features: int | None = None,
-                        loss: str | None = None) -> pd.DataFrame:
+                        loss: str | None = None,
+                        outvarimp: bool = False):
     """PROC GRADBOOST — Gradient Boosting (sklearn), SAS-matched output."""
     import math
 
@@ -16707,6 +16749,9 @@ def proc_gradboost_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
 
         result = df.loc[mask].copy()
         result["_PREDICTED_"] = pred
+        if outvarimp:
+            varimp_df = _make_varimp_df(var_names, raw_imp)
+            return result, varimp_df
         return result
     else:
         from sklearn.ensemble import GradientBoostingClassifier
@@ -16788,6 +16833,9 @@ def proc_gradboost_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
             except (ValueError, OverflowError):
                 cls_lbl = str(cls)
             result[f"P_{cls_lbl}"] = proba[:, i]
+        if outvarimp:
+            varimp_df = _make_varimp_df(var_names, raw_imp)
+            return result, varimp_df
         return result
 
 
@@ -16979,7 +17027,8 @@ def proc_hplogistic_fit(df: pd.DataFrame, class_var: str, var_names: list,
                           slentry: float = 0.05,
                           slstay: float = 0.05,
                           event: str | None = None,
-                          out_pred_col: str | None = None) -> pd.DataFrame:
+                          out_pred_col: str | None = None,
+                          oddsratio: bool = False) -> pd.DataFrame:
     """PROC HPLOGISTIC — high-performance binary logistic regression.
 
     Thin wrapper around the PROC LOGISTIC internals with an HPLOGISTIC header.
@@ -17060,6 +17109,23 @@ def proc_hplogistic_fit(df: pd.DataFrame, class_var: str, var_names: list,
     print()
 
     _proc_logistic_print_sas(model, class_var, sub_bin, X)
+
+    if oddsratio:
+        import math as _math
+        print("                            Odds Ratio Estimates")
+        print()
+        print(f"{'Effect':<25}  {'Point Estimate':>15}  {'95% Wald':>10}")
+        print(f"{'':25}  {'':15}  {'Confidence Limits':>18}")
+        for pname in model.params.index:
+            if pname == "const":
+                continue
+            coef = model.params[pname]
+            se = model.bse[pname]
+            or_est = _math.exp(coef)
+            or_lo = _math.exp(coef - 1.96 * se)
+            or_hi = _math.exp(coef + 1.96 * se)
+            print(f"{pname:<25}  {or_est:>15.3f}  {or_lo:>8.3f}  {or_hi:>8.3f}")
+        print()
 
     pred_probs = model.predict(X).values
     result = df.loc[sub.index].copy()
