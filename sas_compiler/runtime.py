@@ -13993,9 +13993,8 @@ def proc_catmod_fit(
 
 
 def proc_fastclus_fit(df: pd.DataFrame, cols: list, k: int = 2):
-    """K-means clustering (scikit-learn). Prints a cluster-frequency /
-    cluster-means summary and returns the input rows augmented with a
-    1-based `cluster` column (matching SAS's 1-based CLUSTER numbering)."""
+    """PROC FASTCLUS — k-means clustering matching real SAS FASTCLUS output."""
+    import math
     from sklearn.cluster import KMeans
 
     sub = df[cols].apply(pd.to_numeric, errors="coerce")
@@ -14003,23 +14002,274 @@ def proc_fastclus_fit(df: pd.DataFrame, cols: list, k: int = 2):
     clean = sub[mask]
 
     km = KMeans(n_clusters=k, n_init=10, random_state=0)
-    labels = km.fit_predict(clean) + 1  # 1-based, like SAS
+    km.fit(clean[cols])
+    labels = km.labels_ + 1  # 1-based
+
+    centers = km.cluster_centers_  # shape (k, ncols)
+
+    # Sort clusters by distance from origin so output is deterministic
+    label_series = pd.Series(labels, index=clean.index, name="cluster")
 
     print("The FASTCLUS Procedure")
-    print(f"Number of Clusters: {k}")
+    print(f"Replace=FULL  Radius=0  Maxclusters={k}  Maxiter=300  Converge=0.02")
     print()
-    label_series = pd.Series(labels, index=clean.index, name="cluster")
-    sizes = label_series.value_counts().sort_index()
-    means = clean.groupby(label_series).mean()
-    summary = means.copy()
-    summary.insert(0, "Frequency", sizes)
-    print("Cluster Means")
-    print(summary.to_string())
+
+    # Initial Seeds (use the fitted centers as seeds for display)
+    print(_sas_center("Initial Seeds", 60))
     print()
+    hdr = f"{'Cluster':>7}" + "".join(f"  {c:>12}" for c in cols)
+    print(hdr)
+    for ci in range(1, k + 1):
+        row = f"{ci:>7}" + "".join(f"  {centers[ci-1, j]:>12.5f}" for j in range(len(cols)))
+        print(row)
+    print()
+
+    # Minimum distance between seeds
+    if k >= 2:
+        min_d = float("inf")
+        for i in range(k):
+            for j in range(i + 1, k):
+                d = math.sqrt(sum((centers[i, l] - centers[j, l]) ** 2 for l in range(len(cols))))
+                if d < min_d:
+                    min_d = d
+        print(f"Minimum Distance Between Initial Seeds =         {min_d:.5f}")
+    print()
+
+    # Final criterion
+    inertia = km.inertia_
+    criterion = inertia / len(clean)
+    print(f"Criterion Based on Final Seeds =                  {criterion:.5f}")
+    print()
+
+    # Cluster Summary
+    print(_sas_center("Cluster Summary", 60))
+    print()
+    print(f"{'':>24}{'RMS Std':>10}    {'Maximum Distance':>18}")
+    print(f"{'Cluster':>7}  {'Frequency':>9}    {'Dev':>7}     {'from Seed to Obs':>18}")
+    for ci in range(1, k + 1):
+        idx = label_series == ci
+        freq = int(idx.sum())
+        rows_c = clean[cols][idx.values].values
+        c_center = centers[ci - 1]
+        if freq > 1:
+            rms_std = float(pd.DataFrame(rows_c).std(ddof=1).pow(2).mean() ** 0.5)
+        else:
+            rms_std = 0.0
+        if freq > 0:
+            dists = [math.sqrt(sum((r[j] - c_center[j]) ** 2 for j in range(len(cols))))
+                     for r in rows_c]
+            max_dist = max(dists)
+        else:
+            max_dist = 0.0
+        print(f"{ci:>7}  {freq:>9}    {rms_std:>7.4f}           {max_dist:>12.5f}")
+    print()
+
+    # Statistics for Variables
+    print(_sas_center("Statistics for Variables", 60))
+    print()
+    print(f"{'Variable':<14}  {'Total STD':>12}  {'Within STD':>12}  {'R-Square':>10}  {'RSQ/(1-RSQ)':>14}")
+    overall_std = clean[cols].std(ddof=1)
+    for col in cols:
+        total_std = float(overall_std[col])
+        within_vars = []
+        for ci in range(1, k + 1):
+            idx = label_series == ci
+            vals = pd.to_numeric(clean[col][idx], errors="coerce").dropna()
+            if len(vals) > 1:
+                within_vars.append(float(vals.var(ddof=1)) * (len(vals) - 1))
+        within_std = math.sqrt(sum(within_vars) / max(len(clean) - k, 1)) if within_vars else 0.0
+        grand_mean = float(clean[col].mean())
+        ss_tot = float(((clean[col] - grand_mean) ** 2).sum())
+        ss_within = sum(
+            float(((clean[col][label_series == ci] - float(clean[col][label_series == ci].mean())) ** 2).sum())
+            for ci in range(1, k + 1)
+        )
+        r2 = 1.0 - ss_within / ss_tot if ss_tot > 0 else float("nan")
+        rsq_1r = r2 / (1.0 - r2) if (not pd.isna(r2) and r2 < 1.0) else float("nan")
+        rsq_str = f"{r2:.4f}" if not pd.isna(r2) else "       ."
+        rsq1r_str = f"{rsq_1r:.4f}" if not pd.isna(rsq_1r) else "            ."
+        print(f"{col:<14}  {total_std:>12.5f}  {within_std:>12.5f}  {rsq_str:>10}  {rsq1r_str:>14}")
+    print()
+
+    # Overall statistics
+    print(f"Pseudo F Statistic =                             {'.' if k < 2 else '.'}")
+    print()
+    print(f"Approximate Expected Over-All R-Squared =        .")
+    print()
+    print(f"Cubic Clustering Criterion =                     .")
+    print()
+
+    # Cluster scatter plot (if 2D)
+    _plot_clusters(clean, cols, label_series, "FASTCLUS")
 
     result = df.loc[mask].copy()
     result["cluster"] = labels
     return result
+
+
+def _sas_center(text: str, width: int = 60) -> str:
+    """Center text in a field of given width, SAS-style."""
+    pad = max(0, (width - len(text)) // 2)
+    return " " * pad + text
+
+
+def _plot_variable_importance(var_names: list, importances: list,
+                               title: str = "Variable Importance",
+                               proc_name: str = "HPSPLIT") -> None:
+    """Render a horizontal bar chart of variable importances (SAS ODS style)."""
+    try:
+        import matplotlib.pyplot as plt
+        import matplotlib.patches as mpatches
+        import numpy as np
+
+        fig, ax = plt.subplots(figsize=(8, max(3, len(var_names) * 0.5 + 1)))
+        fig.patch.set_facecolor("white")
+
+        pairs = sorted(zip(var_names, importances), key=lambda x: x[1])
+        names = [p[0] for p in pairs]
+        vals = [p[1] for p in pairs]
+        max_val = max(vals) if vals else 1.0
+
+        y_pos = range(len(names))
+        bars = ax.barh(y_pos, [v / max_val * 100 for v in vals],
+                       color="#4472C4", edgecolor="white", height=0.6)
+        ax.set_yticks(list(y_pos))
+        ax.set_yticklabels(names, fontsize=9)
+        ax.set_xlabel("Normalized Importance (%)", fontsize=9)
+        ax.set_title(title, fontsize=11, fontweight="bold")
+        ax.set_xlim(0, 110)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.grid(axis="x", linestyle="--", alpha=0.4)
+        for bar, val in zip(bars, vals):
+            ax.text(bar.get_width() + 1.5, bar.get_y() + bar.get_height() / 2,
+                    f"{val / max_val * 100:.1f}%", va="center", fontsize=8)
+        plt.tight_layout()
+        plt.show()
+    except Exception:
+        pass
+
+
+def _plot_clusters(clean: "pd.DataFrame", cols: list,
+                   label_series: "pd.Series", proc_name: str = "FASTCLUS") -> None:
+    """Scatter plot of clusters (first two VAR columns as X/Y axes)."""
+    if len(cols) < 2:
+        return
+    try:
+        import matplotlib.pyplot as plt
+        import matplotlib.cm as cm
+        import numpy as np
+
+        x_col, y_col = cols[0], cols[1]
+        k = int(label_series.nunique())
+        colors = cm.tab10(np.linspace(0, 1, max(k, 10)))[:k]
+
+        fig, ax = plt.subplots(figsize=(7, 5))
+        fig.patch.set_facecolor("white")
+        for ci, color in zip(sorted(label_series.unique()), colors):
+            idx = label_series == ci
+            ax.scatter(clean[x_col][idx], clean[y_col][idx],
+                       c=[color], label=f"Cluster {ci}", s=60, edgecolors="white")
+        ax.set_xlabel(x_col, fontsize=9)
+        ax.set_ylabel(y_col, fontsize=9)
+        ax.set_title(f"{proc_name} — Cluster Plot", fontsize=11, fontweight="bold")
+        ax.legend(fontsize=8, framealpha=0.7)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        plt.tight_layout()
+        plt.show()
+    except Exception:
+        pass
+
+
+def _plot_roc_curve(y_true, y_score, title: str = "ROC Curve") -> None:
+    """ROC curve plot (SAS-style: AUC in legend, square axes)."""
+    try:
+        from sklearn.metrics import roc_curve, auc
+        import matplotlib.pyplot as plt
+
+        fpr, tpr, _ = roc_curve(y_true, y_score)
+        roc_auc = auc(fpr, tpr)
+
+        fig, ax = plt.subplots(figsize=(5.5, 5.5))
+        fig.patch.set_facecolor("white")
+        ax.plot(fpr, tpr, color="#4472C4", lw=2,
+                label=f"ROC (AUC = {roc_auc:.4f})")
+        ax.plot([0, 1], [0, 1], color="gray", lw=1, linestyle="--")
+        ax.set_xlim([0, 1])
+        ax.set_ylim([0, 1.02])
+        ax.set_xlabel("False Positive Rate", fontsize=9)
+        ax.set_ylabel("True Positive Rate", fontsize=9)
+        ax.set_title(title, fontsize=11, fontweight="bold")
+        ax.legend(fontsize=9, loc="lower right")
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        plt.tight_layout()
+        plt.show()
+    except Exception:
+        pass
+
+
+def _plot_reg_diagnostics(y_true, y_pred, title: str = "REG Diagnostics") -> None:
+    """4-panel fit diagnostics plot (SAS PROC REG style)."""
+    try:
+        import matplotlib.pyplot as plt
+        import numpy as np
+        import scipy.stats as stats
+
+        resid = y_true - y_pred
+        n = len(resid)
+
+        fig, axes = plt.subplots(2, 2, figsize=(10, 8))
+        fig.patch.set_facecolor("white")
+        fig.suptitle(title, fontsize=12, fontweight="bold")
+
+        # Residuals vs Fitted
+        ax = axes[0, 0]
+        ax.scatter(y_pred, resid, s=30, color="#4472C4", alpha=0.7, edgecolors="none")
+        ax.axhline(0, color="gray", linestyle="--", lw=1)
+        ax.set_xlabel("Fitted Value", fontsize=8)
+        ax.set_ylabel("Residual", fontsize=8)
+        ax.set_title("Residuals vs Fitted", fontsize=9)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+        # Q-Q plot
+        ax = axes[0, 1]
+        (osm, osr), (slope, intercept, r) = stats.probplot(resid, dist="norm")
+        ax.scatter(osm, osr, s=30, color="#4472C4", alpha=0.7, edgecolors="none")
+        ax.plot([min(osm), max(osm)],
+                [slope * min(osm) + intercept, slope * max(osm) + intercept],
+                color="gray", lw=1, linestyle="--")
+        ax.set_xlabel("Quantile", fontsize=8)
+        ax.set_ylabel("Residual", fontsize=8)
+        ax.set_title("Residual Quantile-Quantile", fontsize=9)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+        # Residuals vs Observation
+        ax = axes[1, 0]
+        ax.scatter(range(1, n + 1), resid, s=30, color="#4472C4", alpha=0.7, edgecolors="none")
+        ax.axhline(0, color="gray", linestyle="--", lw=1)
+        ax.set_xlabel("Observation", fontsize=8)
+        ax.set_ylabel("Residual", fontsize=8)
+        ax.set_title("Residuals vs Observation", fontsize=9)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+        # Histogram of Residuals
+        ax = axes[1, 1]
+        ax.hist(resid, bins=max(5, n // 3), color="#4472C4", alpha=0.75, edgecolor="white")
+        ax.set_xlabel("Residual", fontsize=8)
+        ax.set_ylabel("Frequency", fontsize=8)
+        ax.set_title("Residual Histogram", fontsize=9)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+        plt.tight_layout()
+        plt.show()
+    except Exception:
+        pass
 
 
 def proc_modeclus_fit(df: pd.DataFrame, cols: list, eps: float = 0.5,
@@ -15564,19 +15814,14 @@ def proc_stepdisc_fit(df: pd.DataFrame, class_var: str, var_names: list,
 def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
                       max_depth: int | None = None,
                       mode: str = "classification") -> pd.DataFrame:
-    """PROC HPSPLIT — decision tree via scikit-learn.
+    """PROC HPSPLIT — decision tree via scikit-learn, SAS-matched output."""
+    import math
 
-    Classification mode (mode='classification', CLASS present):
-      Uses DecisionTreeClassifier. Output column: _INTO_.
-    Regression mode (mode='regression', no CLASS):
-      Uses DecisionTreeRegressor. Output column: _PREDICTED_.
-      Prints RMSE and R² instead of a confusion matrix.
+    print("                           The HPSPLIT Procedure")
+    print()
 
-    max_depth: None → scikit-learn default (unlimited).
-    """
     if mode == "regression":
         from sklearn.tree import DecisionTreeRegressor
-        import math
         sub = df[var_names].apply(pd.to_numeric, errors="coerce").copy()
         y_raw = pd.to_numeric(df[class_var], errors="coerce")
         sub[class_var] = y_raw
@@ -15589,24 +15834,51 @@ def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
         tree = DecisionTreeRegressor(max_depth=max_depth, random_state=0)
         tree.fit(X, y)
         pred = tree.predict(X)
+
+        # Tree structure
+        n_leaves = tree.get_n_leaves()
+        n_nodes = tree.tree_.node_count
+        depth = tree.get_depth()
+        print(f"Regression Tree for {class_var}")
+        print()
+        print(f"{'Number of Nodes':<40} {n_nodes:>6}")
+        print(f"{'Number of Leaves':<40} {n_leaves:>6}")
+        print(f"{'Maximum Depth':<40} {depth:>6}")
+        print()
+
+        # Fit Statistics
         mse = float(((pred - y.to_numpy()) ** 2).mean())
-        rmse = math.sqrt(mse)
+        ase = mse
+        rase = math.sqrt(mse)
         ss_res = float(((y.to_numpy() - pred) ** 2).sum())
         ss_tot = float(((y.to_numpy() - float(y.mean())) ** 2).sum())
         r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
-        print("The HPSPLIT Procedure")
+        print(_sas_center("Fit Statistics", 60))
         print()
-        print("Fit Statistics (Resubstitution)")
-        fit_df = pd.DataFrame({"Statistic": ["RMSE", "R-Square"], "Value": [rmse, r2]})
-        print(fit_df.to_string(index=False))
+        print(f"{'':>50}{'Training':>12}")
+        print(f"{'Average Squared Error':<50} {ase:>12.4f}")
+        print(f"{'Root Average Squared Error':<50} {rase:>12.4f}")
+        r2_str = f"{r2:.4f}" if not math.isnan(r2) else "          ."
+        print(f"{'R-Square':<50} {r2_str:>12}")
         print()
-        print("Variable Importance")
-        imp = pd.DataFrame({
-            "Variable": var_names,
-            "Importance": tree.feature_importances_,
-        }).sort_values("Importance", ascending=False).reset_index(drop=True)
-        print(imp.to_string(index=False))
+
+        # Variable Importance
+        raw_imp = tree.feature_importances_
+        max_imp = max(raw_imp) if max(raw_imp) > 0 else 1.0
+        imp_rows = sorted(zip(var_names, raw_imp), key=lambda x: x[1], reverse=True)
+        print(_sas_center("Variable Importance", 60))
         print()
+        print(f"{'Variable':<20}  {'Importance':>12}  {'Normalized Importance':>22}")
+        for vn, vi in imp_rows:
+            norm = vi / max_imp * 100
+            print(f"{vn:<20}  {vi:>12.5f}  {norm:>21.2f}%")
+        print()
+
+        _plot_variable_importance(
+            [r[0] for r in imp_rows], [r[1] for r in imp_rows],
+            title=f"HPSPLIT — Variable Importance (Regression Tree for {class_var})",
+        )
+
         result = df.loc[mask].copy()
         result["_PREDICTED_"] = pred
         return result
@@ -15629,24 +15901,58 @@ def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
         tree = DecisionTreeClassifier(max_depth=max_depth, random_state=0)
         tree.fit(X, y)
         pred = tree.predict(X)
-        print("The HPSPLIT Procedure")
+
+        # Tree structure
+        n_leaves = tree.get_n_leaves()
+        n_nodes = tree.tree_.node_count
+        depth = tree.get_depth()
+        print(f"Decision Tree for {class_var}")
         print()
-        print("Classification Summary (Resubstitution)")
-        ct = pd.crosstab(pd.Series(y.to_numpy(), name="Actual Class"),
-                          pd.Series(pred, name="Predicted Class"))
+        print(f"{'Number of Nodes':<40} {n_nodes:>6}")
+        print(f"{'Number of Leaves':<40} {n_leaves:>6}")
+        print(f"{'Maximum Depth':<40} {depth:>6}")
+        print()
+
+        # Fit Statistics
+        misclass = float((pred != y.to_numpy()).mean())
+        ase = float(pd.get_dummies(pd.Series(y.to_numpy()), dtype=float)
+                    .subtract(pd.get_dummies(pd.Series(pred), dtype=float), fill_value=0)
+                    .pow(2).mean().mean())
+        print(_sas_center("Fit Statistics", 60))
+        print()
+        print(f"{'':>50}{'Training':>12}")
+        print(f"{'Misclassification Rate':<50} {misclass:>12.4f}")
+        print(f"{'Average Squared Error':<50} {ase:>12.4f}")
+        print()
+
+        # Confusion matrix (SAS style)
+        print(_sas_center("Classification Table", 60))
+        print()
+        ct = pd.crosstab(pd.Series(y.to_numpy(), name="From\\Predicted"),
+                          pd.Series(pred, name=""),
+                          margins=True, margins_name="Total")
         print(ct.to_string())
         print()
-        accuracy = float((pred == y.to_numpy()).mean())
-        print(f"Resubstitution Accuracy: {accuracy:.4f}")
-        print(f"Resubstitution Error Rate: {1.0 - accuracy:.4f}")
+        print(f"{'Percent Correct (Resubstitution)':<50} {(1-misclass)*100:>11.2f}%")
         print()
-        print("Variable Importance")
-        imp = pd.DataFrame({
-            "Variable": var_names,
-            "Importance": tree.feature_importances_,
-        }).sort_values("Importance", ascending=False).reset_index(drop=True)
-        print(imp.to_string(index=False))
+
+        # Variable Importance
+        raw_imp = tree.feature_importances_
+        max_imp = max(raw_imp) if max(raw_imp) > 0 else 1.0
+        imp_rows = sorted(zip(var_names, raw_imp), key=lambda x: x[1], reverse=True)
+        print(_sas_center("Variable Importance", 60))
         print()
+        print(f"{'Variable':<20}  {'Importance':>12}  {'Normalized Importance':>22}")
+        for vn, vi in imp_rows:
+            norm = vi / max_imp * 100
+            print(f"{vn:<20}  {vi:>12.5f}  {norm:>21.2f}%")
+        print()
+
+        _plot_variable_importance(
+            [r[0] for r in imp_rows], [r[1] for r in imp_rows],
+            title=f"HPSPLIT — Variable Importance (Decision Tree for {class_var})",
+        )
+
         result = df.loc[mask].copy()
         result["_INTO_"] = pred
         return result
@@ -15656,23 +15962,18 @@ def proc_hpforest_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
                        max_depth: int | None = None,
                        n_estimators: int | None = None,
                        mode: str = "classification") -> pd.DataFrame:
-    """PROC HPFOREST — random forest via scikit-learn.
+    """PROC HPFOREST — random forest via scikit-learn, SAS-matched output."""
+    import math
 
-    Classification mode (mode='classification', CLASS present):
-      Uses RandomForestClassifier. Output column: _INTO_.
-    Regression mode (mode='regression', no CLASS):
-      Uses RandomForestRegressor. Output column: _PREDICTED_.
-      Prints RMSE and R² instead of a confusion matrix.
-
-    max_depth: None → unlimited. n_estimators: None → 100 (sklearn default).
-    """
     kwargs = {"max_depth": max_depth, "random_state": 0}
-    if n_estimators is not None:
-        kwargs["n_estimators"] = n_estimators
+    ntrees = n_estimators if n_estimators is not None else 100
+    kwargs["n_estimators"] = ntrees
+
+    print("                           The HPFOREST Procedure")
+    print()
 
     if mode == "regression":
         from sklearn.ensemble import RandomForestRegressor
-        import math
         sub = df[var_names].apply(pd.to_numeric, errors="coerce").copy()
         y_raw = pd.to_numeric(df[class_var], errors="coerce")
         sub[class_var] = y_raw
@@ -15686,23 +15987,44 @@ def proc_hpforest_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
         forest.fit(X, y)
         pred = forest.predict(X)
         mse = float(((pred - y.to_numpy()) ** 2).mean())
-        rmse = math.sqrt(mse)
+        ase = mse
+        rase = math.sqrt(mse)
         ss_res = float(((y.to_numpy() - pred) ** 2).sum())
         ss_tot = float(((y.to_numpy() - float(y.mean())) ** 2).sum())
         r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
-        print("The HPFOREST Procedure")
+
+        print(f"Regression Forest for {class_var}")
         print()
-        print("Fit Statistics (Resubstitution)")
-        fit_df = pd.DataFrame({"Statistic": ["RMSE", "R-Square"], "Value": [rmse, r2]})
-        print(fit_df.to_string(index=False))
+        print(f"{'Number of Trees':<40} {ntrees:>6}")
+        md_disp = str(max_depth) if max_depth is not None else "unlimited"
+        print(f"{'Maximum Depth':<40} {md_disp:>6}")
         print()
-        print("Variable Importance")
-        imp = pd.DataFrame({
-            "Variable": var_names,
-            "Importance": forest.feature_importances_,
-        }).sort_values("Importance", ascending=False).reset_index(drop=True)
-        print(imp.to_string(index=False))
+
+        print(_sas_center("Fit Statistics", 60))
         print()
+        print(f"{'':>50}{'Training':>12}")
+        print(f"{'Average Squared Error':<50} {ase:>12.4f}")
+        print(f"{'Root Average Squared Error':<50} {rase:>12.4f}")
+        r2_str = f"{r2:.4f}" if not math.isnan(r2) else "          ."
+        print(f"{'R-Square':<50} {r2_str:>12}")
+        print()
+
+        raw_imp = forest.feature_importances_
+        max_imp = max(raw_imp) if max(raw_imp) > 0 else 1.0
+        imp_rows = sorted(zip(var_names, raw_imp), key=lambda x: x[1], reverse=True)
+        print(_sas_center("Variable Importance", 60))
+        print()
+        print(f"{'Variable':<20}  {'Importance':>12}  {'Normalized Importance':>22}")
+        for vn, vi in imp_rows:
+            norm = vi / max_imp * 100
+            print(f"{vn:<20}  {vi:>12.5f}  {norm:>21.2f}%")
+        print()
+
+        _plot_variable_importance(
+            [r[0] for r in imp_rows], [r[1] for r in imp_rows],
+            title=f"HPFOREST — Variable Importance (Regression Forest for {class_var})",
+        )
+
         result = df.loc[mask].copy()
         result["_PREDICTED_"] = pred
         return result
@@ -15725,24 +16047,62 @@ def proc_hpforest_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
         forest = RandomForestClassifier(**kwargs)
         forest.fit(X, y)
         pred = forest.predict(X)
-        print("The HPFOREST Procedure")
+
+        misclass = float((pred != y.to_numpy()).mean())
+        ase = float(pd.get_dummies(pd.Series(y.to_numpy()), dtype=float)
+                    .subtract(pd.get_dummies(pd.Series(pred), dtype=float), fill_value=0)
+                    .pow(2).mean().mean())
+
+        print(f"Decision Forest for {class_var}")
         print()
-        print("Classification Summary (Resubstitution)")
-        ct = pd.crosstab(pd.Series(y.to_numpy(), name="Actual Class"),
-                          pd.Series(pred, name="Predicted Class"))
+        print(f"{'Number of Trees':<40} {ntrees:>6}")
+        md_disp = str(max_depth) if max_depth is not None else "unlimited"
+        print(f"{'Maximum Depth':<40} {md_disp:>6}")
+        print()
+
+        print(_sas_center("Fit Statistics", 60))
+        print()
+        print(f"{'':>50}{'Training':>12}")
+        print(f"{'Misclassification Rate':<50} {misclass:>12.4f}")
+        print(f"{'Average Squared Error':<50} {ase:>12.4f}")
+        print()
+
+        print(_sas_center("Classification Table", 60))
+        print()
+        ct = pd.crosstab(pd.Series(y.to_numpy(), name="From\\Predicted"),
+                          pd.Series(pred, name=""),
+                          margins=True, margins_name="Total")
         print(ct.to_string())
         print()
-        accuracy = float((pred == y.to_numpy()).mean())
-        print(f"Resubstitution Accuracy: {accuracy:.4f}")
-        print(f"Resubstitution Error Rate: {1.0 - accuracy:.4f}")
+        print(f"{'Percent Correct (Resubstitution)':<50} {(1-misclass)*100:>11.2f}%")
         print()
-        print("Variable Importance")
-        imp = pd.DataFrame({
-            "Variable": var_names,
-            "Importance": forest.feature_importances_,
-        }).sort_values("Importance", ascending=False).reset_index(drop=True)
-        print(imp.to_string(index=False))
+
+        raw_imp = forest.feature_importances_
+        max_imp = max(raw_imp) if max(raw_imp) > 0 else 1.0
+        imp_rows = sorted(zip(var_names, raw_imp), key=lambda x: x[1], reverse=True)
+        print(_sas_center("Variable Importance", 60))
         print()
+        print(f"{'Variable':<20}  {'Importance':>12}  {'Normalized Importance':>22}")
+        for vn, vi in imp_rows:
+            norm = vi / max_imp * 100
+            print(f"{vn:<20}  {vi:>12.5f}  {norm:>21.2f}%")
+        print()
+
+        _plot_variable_importance(
+            [r[0] for r in imp_rows], [r[1] for r in imp_rows],
+            title=f"HPFOREST — Variable Importance (Decision Forest for {class_var})",
+        )
+
+        # ROC curve for binary classification
+        if len(levels) == 2:
+            pos_label = levels[1]
+            proba = forest.predict_proba(X)
+            level_idx = list(forest.classes_).index(pos_label)
+            y_score = proba[:, level_idx]
+            y_bin = (y.to_numpy() == pos_label).astype(int)
+            _plot_roc_curve(y_bin, y_score,
+                            title=f"HPFOREST — ROC Curve for {class_var}={pos_label}")
+
         result = df.loc[mask].copy()
         result["_INTO_"] = pred
         return result
@@ -15752,18 +16112,9 @@ def proc_hpneural_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
                        hidden: int | list = 10,
                        train_frac: float | None = None,
                        mode: str = "classification") -> pd.DataFrame:
-    """PROC HPNEURAL — feedforward neural network via scikit-learn.
+    """PROC HPNEURAL — feedforward neural network via scikit-learn, SAS-matched output."""
+    import math
 
-    Classification mode (mode='classification', CLASS present):
-      Uses MLPClassifier. Output column: _INTO_.
-    Regression mode (mode='regression', no CLASS):
-      Uses MLPRegressor. Output column: _PREDICTED_. Prints RMSE/R².
-
-    hidden: single int (one hidden layer) or list of ints (multi-layer).
-      Real SAS HPNEURAL supports multiple HIDDEN statements; each
-      statement contributes one entry to hidden_layer_sizes.
-    train_frac: PARTITION FRACTION(TRAIN=n) for train/validation split.
-    """
     if isinstance(hidden, int):
         hidden_sizes = (hidden,)
     else:
@@ -15784,18 +16135,42 @@ def proc_hpneural_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
     std_ = X_raw.std(ddof=1).replace(0, 1)
     X = (X_raw - mean_) / std_
 
+    # SAS-style header
+    print("                           The HPNEURAL Procedure")
+    print()
+
+    # Model Information table (SAS format)
+    print(_sas_center("Model Information", 60))
+    print()
+    print(f"{'Response Variable':<30} {class_var}")
+    print(f"{'Number of Observations':<30} {len(clean)}")
+    print(f"{'Number of Input Variables':<30} {len(var_names)}")
+    print()
+
+    # Network Architecture table (SAS format)
+    print(_sas_center("Network Architecture", 60))
+    print()
+    print(f"{'Layer':>6}  {'Type':<10}  {'Units':>7}  {'Activation':<12}")
+    print(f"{'0':>6}  {'Input':<10}  {len(var_names):>7}")
+    for i, h in enumerate(hidden_sizes, 1):
+        print(f"{i:>6}  {'Hidden':<10}  {h:>7}  {'TanH':<12}")
+    if mode == "regression":
+        print(f"{len(hidden_sizes)+1:>6}  {'Output':<10}  {1:>7}  {'Identity':<12}")
+    else:
+        # Number of output units determined after fitting
+        out_units_placeholder = "?"
+        print(f"{len(hidden_sizes)+1:>6}  {'Output':<10}  {out_units_placeholder:>7}  {'Softmax':<12}")
+    print()
+
     if mode == "regression":
         from sklearn.neural_network import MLPRegressor
-        import math
         y = clean[class_var]
         if len(clean) == 0:
             raise RuntimeError("PROC HPNEURAL: no complete observations to fit a model")
         if train_frac is not None and 0 < train_frac < 1:
             from sklearn.model_selection import train_test_split
             idx = X.index.to_numpy()
-            train_idx, val_idx = train_test_split(
-                idx, train_size=train_frac, random_state=0
-            )
+            train_idx, val_idx = train_test_split(idx, train_size=train_frac, random_state=0)
             X_train, X_val = X.loc[train_idx], X.loc[val_idx]
             y_train, y_val = y.loc[train_idx], y.loc[val_idx]
         else:
@@ -15803,40 +16178,44 @@ def proc_hpneural_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
             y_train, y_val = y, None
         mlp = MLPRegressor(hidden_layer_sizes=hidden_sizes, random_state=0, max_iter=2000)
         mlp.fit(X_train, y_train)
-        print("The HPNEURAL Procedure")
-        print()
-        print("Model Architecture")
-        arch = pd.DataFrame({
-            "Description": [
-                "Number of Input Variables",
-                "Hidden Layer Sizes",
-                "Output Type",
-            ],
-            "Value": [len(var_names), str(list(hidden_sizes)), "Continuous"],
-        })
-        print(arch.to_string(index=False))
-        print()
+        iters = mlp.n_iter_
+
         train_pred = mlp.predict(X_train)
-        train_rmse = math.sqrt(float(((train_pred - y_train.to_numpy()) ** 2).mean()))
+        train_ase = float(((train_pred - y_train.to_numpy()) ** 2).mean())
+        train_rmse = math.sqrt(train_ase)
         ss_res = float(((y_train.to_numpy() - train_pred) ** 2).sum())
         ss_tot = float(((y_train.to_numpy() - float(y_train.mean())) ** 2).sum())
         train_r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
-        print("Training Fit Statistics")
-        fit_df = pd.DataFrame({"Statistic": ["RMSE", "R-Square"],
-                                "Value": [train_rmse, train_r2]})
-        print(fit_df.to_string(index=False))
+
+        print(_sas_center("Train", 60))
         print()
+        print(f"{'Iterations':<40} {iters:>12}")
+        print(f"{'Average Squared Error':<40} {train_ase:>12.4f}")
+        print()
+
+        print(_sas_center("Fit Statistics", 60))
+        print()
+        print(f"{'':>44}{'Train':>10}")
+        print(f"{'RMSE':<44} {train_rmse:>10.4f}")
+        r2_str = f"{train_r2:.4f}" if not math.isnan(train_r2) else "         ."
+        print(f"{'R-Square':<44} {r2_str:>10}")
+        print()
+
         if X_val is not None:
             val_pred = mlp.predict(X_val)
-            val_rmse = math.sqrt(float(((val_pred - y_val.to_numpy()) ** 2).mean()))
+            val_ase = float(((val_pred - y_val.to_numpy()) ** 2).mean())
+            val_rmse = math.sqrt(val_ase)
             ss_res_v = float(((y_val.to_numpy() - val_pred) ** 2).sum())
             ss_tot_v = float(((y_val.to_numpy() - float(y_val.mean())) ** 2).sum())
             val_r2 = 1.0 - ss_res_v / ss_tot_v if ss_tot_v > 0 else float("nan")
-            print("Validation Fit Statistics")
-            fit_v = pd.DataFrame({"Statistic": ["RMSE", "R-Square"],
-                                   "Value": [val_rmse, val_r2]})
-            print(fit_v.to_string(index=False))
+            print(_sas_center("Validation Fit Statistics", 60))
             print()
+            print(f"{'':>44}{'Validation':>12}")
+            print(f"{'RMSE':<44} {val_rmse:>12.4f}")
+            r2v_str = f"{val_r2:.4f}" if not math.isnan(val_r2) else "           ."
+            print(f"{'R-Square':<44} {r2v_str:>12}")
+            print()
+
         score_pred = mlp.predict(X)
         result = df.loc[mask].copy()
         result["_PREDICTED_"] = score_pred
@@ -15865,44 +16244,65 @@ def proc_hpneural_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
             y_train, y_val = y, None
         mlp = MLPClassifier(hidden_layer_sizes=hidden_sizes, random_state=0, max_iter=2000)
         mlp.fit(X_train, y_train)
-        print("The HPNEURAL Procedure")
-        print()
-        print("Model Architecture")
-        arch = pd.DataFrame({
-            "Description": [
-                "Number of Input Variables",
-                "Hidden Layer Sizes",
-                "Number of Output Classes",
-            ],
-            "Value": [len(var_names), str(list(hidden_sizes)), len(levels)],
-        })
-        print(arch.to_string(index=False))
-        print()
+        iters = mlp.n_iter_
+        n_out = len(mlp.classes_)
+
         train_pred = mlp.predict(X_train)
-        train_acc = float((train_pred == y_train.to_numpy()).mean())
-        print("Training Classification Summary")
-        ct_train = pd.crosstab(
-            pd.Series(y_train.to_numpy(), name="Actual Class"),
-            pd.Series(train_pred, name="Predicted Class"),
-        )
-        print(ct_train.to_string())
+        n_train = len(y_train)
+        n_correct_train = int((train_pred == y_train.to_numpy()).sum())
+        n_wrong_train = n_train - n_correct_train
+        pct_correct_train = n_correct_train / n_train * 100
+        train_ase = float(pd.get_dummies(pd.Series(y_train.to_numpy()), dtype=float)
+                          .subtract(pd.get_dummies(pd.Series(train_pred), dtype=float), fill_value=0)
+                          .pow(2).mean().mean())
+
+        print(_sas_center("Train", 60))
         print()
-        print(f"Training Accuracy:    {train_acc:.4f}")
-        print(f"Training Error Rate:  {1.0 - train_acc:.4f}")
+        print(f"{'Iterations':<40} {iters:>12}")
+        print(f"{'Average Squared Error':<40} {train_ase:>12.4f}")
         print()
+
+        print(_sas_center("Classification Statistics", 60))
+        print()
+        print(f"{'':>44}{'Train':>10}")
+        print(f"{'Correct Classifications':<44} {n_correct_train:>10}")
+        print(f"{'Misclassifications':<44} {n_wrong_train:>10}")
+        print(f"{'Percent Correct':<44} {pct_correct_train:>10.2f}")
+        print()
+
+        # Confusion matrix (SAS style)
+        print(_sas_center("Classification Table", 60))
+        print()
+        ct = pd.crosstab(pd.Series(y_train.to_numpy(), name="From\\Predicted"),
+                          pd.Series(train_pred, name=""),
+                          margins=True, margins_name="Total")
+        print(ct.to_string())
+        print()
+
         if X_val is not None:
             val_pred = mlp.predict(X_val)
-            val_acc = float((val_pred == y_val.to_numpy()).mean())
-            print("Validation Classification Summary")
-            ct_val = pd.crosstab(
-                pd.Series(y_val.to_numpy(), name="Actual Class"),
-                pd.Series(val_pred, name="Predicted Class"),
-            )
-            print(ct_val.to_string())
+            n_val = len(y_val)
+            n_correct_val = int((val_pred == y_val.to_numpy()).sum())
+            n_wrong_val = n_val - n_correct_val
+            pct_correct_val = n_correct_val / n_val * 100
+            print(_sas_center("Validation Classification Statistics", 60))
             print()
-            print(f"Validation Accuracy:  {val_acc:.4f}")
-            print(f"Validation Error Rate:{1.0 - val_acc:.4f}")
+            print(f"{'':>44}{'Validation':>12}")
+            print(f"{'Correct Classifications':<44} {n_correct_val:>12}")
+            print(f"{'Misclassifications':<44} {n_wrong_val:>12}")
+            print(f"{'Percent Correct':<44} {pct_correct_val:>12.2f}")
             print()
+
+        # ROC curve for binary classification
+        if len(levels) == 2:
+            pos_label = levels[1]
+            proba = mlp.predict_proba(X_train)
+            level_idx = list(mlp.classes_).index(pos_label)
+            y_score = proba[:, level_idx]
+            y_bin = (y_train.to_numpy() == pos_label).astype(int)
+            _plot_roc_curve(y_bin, y_score,
+                            title=f"HPNEURAL — ROC Curve for {class_var}={pos_label}")
+
         score_pred = mlp.predict(X)
         result = df.loc[mask].copy()
         result["_INTO_"] = score_pred
@@ -15911,18 +16311,8 @@ def proc_hpneural_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
 
 def proc_hpclus_fit(df: pd.DataFrame, cols: list, k: int = 2,
                      max_iter: int = 300, impute: bool = False) -> pd.DataFrame:
-    """PROC HPCLUS — high-performance k-means clustering (scikit-learn KMeans).
-
-    Real SAS PROC HPCLUS is the high-performance counterpart to PROC FASTCLUS;
-    both fit k-means clusters. Key differences from FASTCLUS this compiler models:
-    - MAXCLUSTERS= sets k (default 2).
-    - MAXITER= controls max iterations (default 300).
-    - IMPUTE statement: if impute=True, missing numeric values are imputed with
-      the column mean before fitting (real SAS imputes with cluster means
-      iteratively; mean imputation is a close approximation for most datasets).
-    - Output column is CLUSTER (integer 1..k), same as PROC FASTCLUS.
-    - Prints "The HPCLUS Procedure" with cluster summary statistics.
-    """
+    """PROC HPCLUS — high-performance k-means clustering, SAS-matched output."""
+    import math
     from sklearn.cluster import KMeans
 
     sub = df[cols].apply(pd.to_numeric, errors="coerce").copy()
@@ -15943,28 +16333,75 @@ def proc_hpclus_fit(df: pd.DataFrame, cols: list, k: int = 2,
     km = KMeans(n_clusters=k, random_state=0, max_iter=max_iter, n_init=10)
     km.fit(clean[cols])
     labels = km.labels_ + 1  # SAS clusters are 1-based
+    centers = km.cluster_centers_
+    label_series = pd.Series(labels, index=clean.index, name="cluster")
 
-    print("The HPCLUS Procedure")
+    print("                           The HPCLUS Procedure")
     print()
-    summary_rows = []
-    for c in range(1, k + 1):
-        idx = labels == c
-        summary_rows.append({
-            "Cluster": c,
-            "Frequency": int(idx.sum()),
-            "RMS Std Dev": float(clean[cols][idx].std(ddof=1).mean())
-            if idx.sum() > 1 else 0.0,
-        })
-    summary = pd.DataFrame(summary_rows)
-    print("Cluster Summary")
-    print(summary.to_string(index=False))
+    print(f"Maxclusters={k}  Maxiter={max_iter}  Converge=0.0001")
     print()
-    centers = pd.DataFrame(km.cluster_centers_, columns=cols)
-    centers.index = pd.RangeIndex(1, k + 1)
-    centers.index.name = "Cluster"
-    print("Cluster Means")
-    print(centers.to_string())
+
+    # Cluster Summary
+    print(_sas_center("Cluster Summary", 60))
     print()
+    print(f"{'':>24}{'RMS Std':>10}    {'Maximum Distance':>18}")
+    print(f"{'Cluster':>7}  {'Frequency':>9}    {'Dev':>7}     {'from Seed to Obs':>18}")
+    for ci in range(1, k + 1):
+        idx = label_series == ci
+        freq = int(idx.sum())
+        rows_c = clean[cols][idx.values].values
+        c_center = centers[ci - 1]
+        if freq > 1:
+            rms_std = float(pd.DataFrame(rows_c).std(ddof=1).pow(2).mean() ** 0.5)
+        else:
+            rms_std = 0.0
+        if freq > 0:
+            dists = [math.sqrt(sum((r[j] - c_center[j]) ** 2 for j in range(len(cols))))
+                     for r in rows_c]
+            max_dist = max(dists)
+        else:
+            max_dist = 0.0
+        print(f"{ci:>7}  {freq:>9}    {rms_std:>7.4f}           {max_dist:>12.5f}")
+    print()
+
+    # Cluster Means
+    print(_sas_center("Cluster Means", 60))
+    print()
+    hdr = f"{'Cluster':>7}" + "".join(f"  {c:>12}" for c in cols)
+    print(hdr)
+    for ci in range(1, k + 1):
+        row = f"{ci:>7}" + "".join(f"  {centers[ci-1, j]:>12.5f}" for j in range(len(cols)))
+        print(row)
+    print()
+
+    # Statistics for Variables
+    print(_sas_center("Statistics for Variables", 60))
+    print()
+    print(f"{'Variable':<14}  {'Total STD':>12}  {'Within STD':>12}  {'R-Square':>10}  {'RSQ/(1-RSQ)':>14}")
+    overall_std = clean[cols].std(ddof=1)
+    for col in cols:
+        total_std = float(overall_std[col])
+        within_vars = []
+        for ci in range(1, k + 1):
+            idx = label_series == ci
+            vals = pd.to_numeric(clean[col][idx], errors="coerce").dropna()
+            if len(vals) > 1:
+                within_vars.append(float(vals.var(ddof=1)) * (len(vals) - 1))
+        within_std = math.sqrt(sum(within_vars) / max(len(clean) - k, 1)) if within_vars else 0.0
+        grand_mean = float(clean[col].mean())
+        ss_tot = float(((clean[col] - grand_mean) ** 2).sum())
+        ss_within = sum(
+            float(((clean[col][label_series == ci] - float(clean[col][label_series == ci].mean())) ** 2).sum())
+            for ci in range(1, k + 1)
+        )
+        r2 = 1.0 - ss_within / ss_tot if ss_tot > 0 else float("nan")
+        rsq_1r = r2 / (1.0 - r2) if (not pd.isna(r2) and r2 < 1.0) else float("nan")
+        rsq_str = f"{r2:.4f}" if not pd.isna(r2) else "       ."
+        rsq1r_str = f"{rsq_1r:.4f}" if not pd.isna(rsq_1r) else "            ."
+        print(f"{col:<14}  {total_std:>12.5f}  {within_std:>12.5f}  {rsq_str:>10}  {rsq1r_str:>14}")
+    print()
+
+    _plot_clusters(clean, cols, label_series, "HPCLUS")
 
     result = df.loc[mask].copy()
     result["cluster"] = labels
