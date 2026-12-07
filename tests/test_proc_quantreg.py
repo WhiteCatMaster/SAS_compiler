@@ -121,14 +121,14 @@ def test_quantreg_requires_model_statement():
         run_sas(src)
 
 
-def test_quantreg_rejects_multiple_quantile_values():
+def test_quantreg_accepts_multiple_quantile_values():
     src = _LINEAR_DATA + """
     proc quantreg data=src quantile=0.25 0.5 0.75;
       model y = x;
     run;
     """
-    with pytest.raises(CodegenError):
-        run_sas(src)
+    # Multiple quantiles are now supported via proc_quantreg_multi
+    run_sas(src)
 
 
 def test_quantreg_rejects_out_of_range_quantile():

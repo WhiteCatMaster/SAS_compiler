@@ -2706,6 +2706,10 @@ class CodeGen:
             self._gen_proc_hpdmdb(proc)
         elif name == "hpimpute":
             self._gen_proc_hpimpute(proc)
+        elif name == "hpkde":
+            self._gen_proc_hpkde(proc)
+        elif name == "scorecard":
+            self._gen_proc_scorecard(proc)
         elif name == "optex":
             self._gen_proc_optex(proc)
         elif name == "timeid":
@@ -6668,21 +6672,16 @@ class CodeGen:
         y, xs = self._parse_model_stmt(model_raw)
         quantile_raw = proc.options.get("quantile")
         if isinstance(quantile_raw, list):
-            if len(quantile_raw) > 1:
-                raise CodegenError(
-                    "PROC QUANTREG: only a single QUANTILE= value is supported; "
-                    f"got {len(quantile_raw)} values ({' '.join(quantile_raw)}); "
-                    "fitting multiple quantiles in one run is not supported"
-                )
-            quantile = float(quantile_raw[0]) if quantile_raw else 0.5
+            quantile_list = [float(q) for q in quantile_raw]
         elif quantile_raw is not None:
-            quantile = float(quantile_raw)
+            quantile_list = [float(quantile_raw)]
         else:
-            quantile = 0.5
-        if not 0.0 < quantile < 1.0:
-            raise CodegenError(
-                f"PROC QUANTREG: QUANTILE={quantile!r} must be strictly between 0 and 1"
-            )
+            quantile_list = [0.5]
+        for q in quantile_list:
+            if not 0.0 < q < 1.0:
+                raise CodegenError(
+                    f"PROC QUANTREG: QUANTILE={q!r} must be strictly between 0 and 1"
+                )
         output_clause = self._clause(proc, "output")
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
@@ -6691,10 +6690,16 @@ class CodeGen:
         if output_clause and output_clause.get("out"):
             out = output_clause["out"]
             out_stats_lit = repr(self._output_stat_dict(output_clause))
-        self.w(
-            f"_scored = _r.proc_quantreg_fit(_df, {y!r}, {xs!r}, quantile={quantile!r}, "
-            f"out_stats={out_stats_lit})"
-        )
+        if len(quantile_list) > 1:
+            self.w(
+                f"_scored = _r.proc_quantreg_multi(_df, {y!r}, {xs!r}, "
+                f"quantiles={quantile_list!r}, out_stats={out_stats_lit})"
+            )
+        else:
+            self.w(
+                f"_scored = _r.proc_quantreg_fit(_df, {y!r}, {xs!r}, "
+                f"quantile={quantile_list[0]!r}, out_stats={out_stats_lit})"
+            )
         if out:
             self._store_out(output_clause.get("out_raw"), out, "_scored")
 
@@ -8347,12 +8352,13 @@ class CodeGen:
         self.w(f"_r.proc_varcomp_fit(_df, {y!r}, {class_var!r})")
 
     def _gen_proc_logistic(self, proc: A.ProcStep):
-        self._validate_proc_options(proc, ("data", "obs", "firstobs", "descending", "order", "outest", "covout"), "LOGISTIC")
+        self._validate_proc_options(proc, ("data", "obs", "firstobs", "descending",
+                                            "order", "outest", "covout", "rocout"), "LOGISTIC")
         self._validate_proc_clauses(
             proc,
-            ("model", "class", "output", "where"),
+            ("model", "class", "output", "where", "roc"),
             "LOGISTIC",
-            "MODEL, CLASS, OUTPUT, and WHERE",
+            "MODEL, CLASS, OUTPUT, WHERE, and ROC",
         )
         model_clauses = [payload for kind, payload in proc.clauses if kind == "model"]
         if len(model_clauses) != 1 or not model_clauses[0]:
@@ -8378,6 +8384,9 @@ class CodeGen:
         class_clause = self._clause(proc, "class")
         class_vars = [n for n, _ in class_clause] if class_clause else []
         output_clause = self._clause(proc, "output")
+        # ROCOUT= proc option: store ROC curve dataset
+        rocout_raw = proc.options.get("rocout")
+        rocout_ds = normalize_dsname(str(rocout_raw)) if rocout_raw else None
         dsname = self._resolve_ds(proc)
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
@@ -8393,6 +8402,20 @@ class CodeGen:
         )
         if out:
             self._store_out(output_clause.get("out_raw"), out, "_scored")
+        if rocout_ds and out:
+            # Build ROC dataset from the scored output
+            # Determine the probability column name from out_stats
+            p_col = None
+            if output_clause and isinstance(output_clause, dict):
+                for sn, _fmt, scols in (output_clause.get("stats") or []):
+                    if str(sn).lower() == "p" and scols:
+                        p_col = str(scols[0]).lower()
+                        break
+            if p_col:
+                self.w(
+                    f"_roc = _r.proc_logistic_rocout(_scored, {y!r}, {p_col!r}, event='1')"
+                )
+                self._store_out(str(rocout_raw), rocout_ds, "_roc")
 
     def _gen_proc_probit(self, proc: A.ProcStep):
         """Binary probit regression via
@@ -10378,6 +10401,8 @@ class CodeGen:
             )
         outest_raw = proc.options.get("outest")
         outest_ds = normalize_dsname(str(outest_raw)) if outest_raw else None
+        nfolds_raw = proc.options.get("nfolds") or proc.options.get("cvmethod")
+        nfolds = int(nfolds_raw) if nfolds_raw is not None else None
         output_clause = self._clause(proc, "output")
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
@@ -10386,7 +10411,21 @@ class CodeGen:
         if output_clause and output_clause.get("out"):
             out = output_clause["out"]
             out_stats_lit = repr(self._output_stat_dict(output_clause))
-        if outest_ds:
+        if nfolds is not None:
+            if outest_ds:
+                self.w(
+                    f"_scored, _est = _r.proc_glmselect_cv(_df, {y!r}, {xs!r}, "
+                    f"selection={selection!r}, nfolds={nfolds!r}, "
+                    f"out_stats={out_stats_lit}, outest=True)"
+                )
+                self._store_out(str(outest_raw), outest_ds, "_est")
+            else:
+                self.w(
+                    f"_scored = _r.proc_glmselect_cv(_df, {y!r}, {xs!r}, "
+                    f"selection={selection!r}, nfolds={nfolds!r}, "
+                    f"out_stats={out_stats_lit})"
+                )
+        elif outest_ds:
             self.w(
                 f"_scored, _est = _r.proc_glmselect_fit(_df, {y!r}, {xs!r}, "
                 f"selection={selection!r}, out_stats={out_stats_lit}, outest=True)"
@@ -10707,14 +10746,30 @@ class CodeGen:
             out_raw = proc.options["out"]
         outvarimp_raw = proc.options.get("outvarimp")
         outvarimp_ds = normalize_dsname(str(outvarimp_raw)) if outvarimp_raw else None
+        cv_raw = proc.options.get("crossvalidate") or proc.options.get("cv")
+        crossvalidate = int(cv_raw) if cv_raw is not None else 0
+        scoredata_raw = proc.options.get("scoredata")
+        scoredata_ds = normalize_dsname(str(scoredata_raw)) if scoredata_raw else None
+        scoreout_raw = proc.options.get("scoreout")
+        scoreout_ds = normalize_dsname(str(scoreout_raw)) if scoreout_raw else None
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
-        if outvarimp_ds:
+        if scoredata_ds:
+            self.w(f"_score_src = _r.get_proc_df(_DS, {scoredata_ds!r})")
+            self.w(
+                f"_classified = _r.proc_hpsplit_score(_df, _score_src, {class_var!r}, {xs!r}, "
+                f"max_depth={max_depth!r}, mode={mode!r}, minnodes={minnodes!r}, "
+                f"minleafsize={minleafsize!r}, criterion={criterion!r}, "
+                f"ccp_alpha={ccp_alpha!r})"
+            )
+            self._store_out(str(scoreout_raw or scoredata_raw),
+                            scoreout_ds or scoredata_ds, "_classified")
+        elif outvarimp_ds:
             self.w(
                 f"_classified, _varimp = _r.proc_hpsplit_fit(_df, {class_var!r}, {xs!r}, "
                 f"max_depth={max_depth!r}, mode={mode!r}, minnodes={minnodes!r}, "
                 f"minleafsize={minleafsize!r}, criterion={criterion!r}, "
-                f"ccp_alpha={ccp_alpha!r}, outvarimp=True)"
+                f"ccp_alpha={ccp_alpha!r}, outvarimp=True, crossvalidate={crossvalidate!r})"
             )
             self._store_out(str(outvarimp_raw), outvarimp_ds, "_varimp")
         else:
@@ -10722,7 +10777,7 @@ class CodeGen:
                 f"_classified = _r.proc_hpsplit_fit(_df, {class_var!r}, {xs!r}, "
                 f"max_depth={max_depth!r}, mode={mode!r}, minnodes={minnodes!r}, "
                 f"minleafsize={minleafsize!r}, criterion={criterion!r}, "
-                f"ccp_alpha={ccp_alpha!r})"
+                f"ccp_alpha={ccp_alpha!r}, crossvalidate={crossvalidate!r})"
             )
         if out:
             self._store_out(out_raw, out, "_classified")
@@ -10823,21 +10878,37 @@ class CodeGen:
             out_raw = proc.options["out"]
         outvarimp_raw = proc.options.get("outvarimp")
         outvarimp_ds = normalize_dsname(str(outvarimp_raw)) if outvarimp_raw else None
+        cv_raw = proc.options.get("crossvalidate") or proc.options.get("cv")
+        crossvalidate = int(cv_raw) if cv_raw is not None else 0
+        scoredata_raw = proc.options.get("scoredata")
+        scoredata_ds = normalize_dsname(str(scoredata_raw)) if scoredata_raw else None
+        scoreout_raw = proc.options.get("scoreout")
+        scoreout_ds = normalize_dsname(str(scoreout_raw)) if scoreout_raw else None
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
-        if outvarimp_ds:
+        if scoredata_ds:
+            self.w(f"_score_src = _r.get_proc_df(_DS, {scoredata_ds!r})")
+            self.w(
+                f"_classified = _r.proc_hpforest_score(_df, _score_src, {class_var!r}, {xs!r}, "
+                f"max_depth={max_depth!r}, n_estimators={n_estimators!r}, mode={mode!r}, "
+                f"vars_to_try={vars_to_try!r}, leafsize={leafsize!r})"
+            )
+            self._store_out(str(scoreout_raw or scoredata_raw),
+                            scoreout_ds or scoredata_ds, "_classified")
+        elif outvarimp_ds:
             self.w(
                 f"_classified, _varimp = _r.proc_hpforest_fit(_df, {class_var!r}, {xs!r}, "
                 f"max_depth={max_depth!r}, n_estimators={n_estimators!r}, mode={mode!r}, "
                 f"vars_to_try={vars_to_try!r}, leafsize={leafsize!r}, oob={oob!r}, "
-                f"outvarimp=True)"
+                f"outvarimp=True, crossvalidate={crossvalidate!r})"
             )
             self._store_out(str(outvarimp_raw), outvarimp_ds, "_varimp")
         else:
             self.w(
                 f"_classified = _r.proc_hpforest_fit(_df, {class_var!r}, {xs!r}, "
                 f"max_depth={max_depth!r}, n_estimators={n_estimators!r}, mode={mode!r}, "
-                f"vars_to_try={vars_to_try!r}, leafsize={leafsize!r}, oob={oob!r})"
+                f"vars_to_try={vars_to_try!r}, leafsize={leafsize!r}, oob={oob!r}, "
+                f"crossvalidate={crossvalidate!r})"
             )
         if out:
             self._store_out(out_raw, out, "_classified")
@@ -10953,7 +11024,23 @@ class CodeGen:
             hidden = hidden_list[0] if len(hidden_list) == 1 else hidden_list
         else:
             hidden_raw_opt = proc.options.get("hidden")
-            hidden = int(hidden_raw_opt) if isinstance(hidden_raw_opt, str) else 10
+            if isinstance(hidden_raw_opt, str) and " " in hidden_raw_opt.strip():
+                # Space-separated list of hidden layer sizes: "10 5" → [10, 5]
+                hidden = [int(v) for v in hidden_raw_opt.split()]
+            elif hidden_raw_opt is not None:
+                hidden = int(hidden_raw_opt)
+            else:
+                # Check ARCHITECTURE statement: ARCHITECTURE hidden=10 5;
+                arch_clause = self._clause(proc, "architecture")
+                if arch_clause:
+                    arch_text = str(arch_clause).rstrip(";").strip()
+                    hm = re.search(r"\bhidden\s*=\s*([\d\s]+)", arch_text, re.I)
+                    if hm:
+                        hidden = [int(v) for v in hm.group(1).split()]
+                    else:
+                        hidden = 10
+                else:
+                    hidden = 10
 
         # PARTITION FRACTION(TRAIN=n) for train/test split
         train_frac = None
@@ -11441,6 +11528,12 @@ class CodeGen:
         loss = str(loss_raw).lower() if loss_raw else None
         outvarimp_raw = proc.options.get("outvarimp")
         outvarimp_ds = normalize_dsname(str(outvarimp_raw)) if outvarimp_raw else None
+        cv_raw = proc.options.get("crossvalidate") or proc.options.get("cv")
+        crossvalidate = int(cv_raw) if cv_raw is not None else 0
+        scoredata_raw = proc.options.get("scoredata")
+        scoredata_ds = normalize_dsname(str(scoredata_raw)) if scoredata_raw else None
+        scoreout_raw = proc.options.get("scoreout")
+        scoreout_ds = normalize_dsname(str(scoreout_raw)) if scoreout_raw else None
 
         output_clause = self._clause(proc, "output")
         out = None
@@ -11454,12 +11547,23 @@ class CodeGen:
 
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
-        if outvarimp_ds:
+        if scoredata_ds:
+            self.w(f"_score_src = _r.get_proc_df(_DS, {scoredata_ds!r})")
+            self.w(
+                f"_scored = _r.proc_gradboost_score(_df, _score_src, {class_var!r}, {xs!r}, "
+                f"mode={mode!r}, ntrees={ntrees!r}, max_depth={max_depth!r}, "
+                f"learning_rate={learning_rate!r}, subsample={subsample!r}, "
+                f"max_features={max_features!r})"
+            )
+            self._store_out(str(scoreout_raw or scoredata_raw),
+                            scoreout_ds or scoredata_ds, "_scored")
+        elif outvarimp_ds:
             self.w(
                 f"_scored, _varimp = _r.proc_gradboost_fit(_df, {class_var!r}, {xs!r}, "
                 f"mode={mode!r}, ntrees={ntrees!r}, max_depth={max_depth!r}, "
                 f"learning_rate={learning_rate!r}, subsample={subsample!r}, "
-                f"max_features={max_features!r}, loss={loss!r}, outvarimp=True)"
+                f"max_features={max_features!r}, loss={loss!r}, outvarimp=True, "
+                f"crossvalidate={crossvalidate!r})"
             )
             self._store_out(str(outvarimp_raw), outvarimp_ds, "_varimp")
         else:
@@ -11467,7 +11571,8 @@ class CodeGen:
                 f"_scored = _r.proc_gradboost_fit(_df, {class_var!r}, {xs!r}, "
                 f"mode={mode!r}, ntrees={ntrees!r}, max_depth={max_depth!r}, "
                 f"learning_rate={learning_rate!r}, subsample={subsample!r}, "
-                f"max_features={max_features!r}, loss={loss!r})"
+                f"max_features={max_features!r}, loss={loss!r}, "
+                f"crossvalidate={crossvalidate!r})"
             )
         if out:
             self._store_out(out_raw, out, "_scored")
@@ -14071,6 +14176,98 @@ class CodeGen:
             f"method={method!r}, constant={constant!r})"
         )
         self._store_out(out_raw, out, "_df")
+
+    def _gen_proc_hpkde(self, proc: A.ProcStep):
+        """PROC HPKDE — Kernel Density Estimation.
+
+        Syntax:
+          proc hpkde data=ds;
+            var x1 x2;
+            output out=densout;
+          run;
+
+        Options (proc-level):
+          BANDWIDTH=<value>   kernel bandwidth (default: Silverman's rule)
+          NGRID=<n>           number of density grid points (default 100)
+
+        Output: OUT= long-format dataset with _VAR_, _VALUE_, _DENSITY_."""
+        dsname = self._resolve_ds(proc)
+        var_clause = self._clause(proc, "var")
+        if not var_clause:
+            raise CodegenError("PROC HPKDE requires a VAR statement")
+        var_list = [n for n, _ in var_clause]
+        bw_raw = proc.options.get("bandwidth") or proc.options.get("bw")
+        bandwidth = float(bw_raw) if bw_raw is not None else None
+        ngrid_raw = proc.options.get("ngrid")
+        ngrid = int(ngrid_raw) if ngrid_raw is not None else 100
+        output_clause = self._clause(proc, "output")
+        out = None
+        out_raw = None
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            out_raw = output_clause.get("out_raw")
+        elif isinstance(proc.options.get("out"), str):
+            out = normalize_dsname(proc.options["out"])
+            out_raw = proc.options["out"]
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_density = _r.proc_hpkde_fit(_df, {var_list!r}, "
+            f"bandwidth={bandwidth!r}, ngrid={ngrid!r})"
+        )
+        if out:
+            self._store_out(out_raw, out, "_density")
+
+    def _gen_proc_scorecard(self, proc: A.ProcStep):
+        """PROC SCORECARD — credit scorecard points via logistic regression.
+
+        Syntax:
+          proc scorecard data=binned_ds;
+            model y = woe_x1 woe_x2;
+            score pdo=20 odds=1 points=600;
+            output out=scored;
+          run;
+
+        SCORE statement options (or proc-level options):
+          PDO=<value>     points to double the odds (default 20)
+          ODDS=<value>    baseline odds at POINTS (default 1.0)
+          POINTS=<value>  score at baseline odds (default 600)
+
+        Returns scored dataset with _SCORE_ column."""
+        dsname = self._resolve_ds(proc)
+        model_raw = self._clause(proc, "model")
+        if not model_raw:
+            raise CodegenError("PROC SCORECARD requires a MODEL statement")
+        y, xs = self._parse_model_stmt(model_raw)
+        # SCORE statement or proc options for PDO/ODDS/POINTS
+        score_clause = self._clause(proc, "score")
+        score_text = str(score_clause).rstrip(";") if score_clause else ""
+        def _score_opt(name, default):
+            m = re.search(rf"(?i)\b{name}\s*=\s*([\d.]+)", score_text)
+            if m:
+                return float(m.group(1))
+            raw = proc.options.get(name.lower())
+            return float(raw) if raw is not None else default
+        pdo = _score_opt("PDO", 20.0)
+        odds = _score_opt("ODDS", 1.0)
+        points = _score_opt("POINTS", 600.0)
+        output_clause = self._clause(proc, "output")
+        out = None
+        out_raw = None
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            out_raw = output_clause.get("out_raw")
+        elif isinstance(proc.options.get("out"), str):
+            out = normalize_dsname(proc.options["out"])
+            out_raw = proc.options["out"]
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_scored = _r.proc_scorecard_fit(_df, {y!r}, {xs!r}, "
+            f"pdo={pdo!r}, odds={odds!r}, points={points!r})"
+        )
+        if out:
+            self._store_out(out_raw, out, "_scored")
 
     def _gen_proc_optex(self, proc: A.ProcStep):
         """Generate a focused D-optimal exact design with PROC OPTEX."""

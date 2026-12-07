@@ -15845,7 +15845,8 @@ def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
                       minleafsize: int | None = None,
                       criterion: str | None = None,
                       ccp_alpha: float = 0.0,
-                      outvarimp: bool = False):
+                      outvarimp: bool = False,
+                      crossvalidate: int = 0):
     """PROC HPSPLIT — decision tree via scikit-learn, SAS-matched output."""
     import math
 
@@ -15897,6 +15898,16 @@ def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
         print(f"{'Root Average Squared Error':<50} {rase:>12.4f}")
         r2_str = f"{r2:.4f}" if not math.isnan(r2) else "          ."
         print(f"{'R-Square':<50} {r2_str:>12}")
+        if crossvalidate > 1:
+            from sklearn.model_selection import cross_val_score
+            cv_scores = cross_val_score(
+                DecisionTreeRegressor(max_depth=max_depth, min_samples_split=minnodes or 2,
+                                       min_samples_leaf=minleafsize or 1,
+                                       criterion=reg_criterion, ccp_alpha=ccp_alpha),
+                X.to_numpy(), y.to_numpy(), cv=crossvalidate,
+                scoring="neg_mean_squared_error")
+            cv_mse = float(-cv_scores.mean())
+            print(f"{'CV Average Squared Error (' + str(crossvalidate) + '-fold)':<50} {cv_mse:>12.4f}")
         print()
 
         # Variable Importance
@@ -15979,6 +15990,16 @@ def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
         print(ct.to_string())
         print()
         print(f"{'Percent Correct (Resubstitution)':<50} {(1-misclass)*100:>11.2f}%")
+        if crossvalidate > 1:
+            from sklearn.model_selection import cross_val_score
+            cls_criterion = criterion if criterion in ("gini", "entropy", "log_loss") else "gini"
+            cv_scores = cross_val_score(
+                DecisionTreeClassifier(max_depth=max_depth, min_samples_split=minnodes or 2,
+                                        min_samples_leaf=minleafsize or 1,
+                                        criterion=cls_criterion, ccp_alpha=ccp_alpha),
+                X.to_numpy(), y.to_numpy(), cv=crossvalidate, scoring="accuracy")
+            cv_misclass = float(1.0 - cv_scores.mean())
+            print(f"{'CV Misclassification Rate (' + str(crossvalidate) + '-fold)':<50} {cv_misclass:>11.4f}")
         print()
 
         # Variable Importance
@@ -16020,7 +16041,8 @@ def proc_hpforest_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
                        vars_to_try: int | None = None,
                        leafsize: int | None = None,
                        oob: bool = False,
-                       outvarimp: bool = False):
+                       outvarimp: bool = False,
+                       crossvalidate: int = 0):
     """PROC HPFOREST — random forest via scikit-learn, SAS-matched output."""
     import math
 
@@ -16074,6 +16096,12 @@ def proc_hpforest_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
         print(f"{'Root Average Squared Error':<50} {rase:>12.4f}")
         r2_str = f"{r2:.4f}" if not math.isnan(r2) else "          ."
         print(f"{'R-Square':<50} {r2_str:>12}")
+        if crossvalidate > 1:
+            from sklearn.model_selection import cross_val_score
+            cv_scores = cross_val_score(
+                RandomForestRegressor(**kwargs), X.to_numpy(), y.to_numpy(),
+                cv=crossvalidate, scoring="neg_mean_squared_error")
+            print(f"{'CV ASE (' + str(crossvalidate) + '-fold)':<50} {float(-cv_scores.mean()):>12.4f}")
         print()
 
         raw_imp = forest.feature_importances_
@@ -16147,6 +16175,13 @@ def proc_hpforest_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
         print(ct.to_string())
         print()
         print(f"{'Percent Correct (Resubstitution)':<50} {(1-misclass)*100:>11.2f}%")
+        if crossvalidate > 1:
+            from sklearn.model_selection import cross_val_score
+            cv_scores = cross_val_score(
+                RandomForestClassifier(**kwargs), X.to_numpy(), y.to_numpy(),
+                cv=crossvalidate, scoring="accuracy")
+            cv_misclass = float(1.0 - cv_scores.mean())
+            print(f"{'CV Misclassification Rate (' + str(crossvalidate) + '-fold)':<50} {cv_misclass:>11.4f}")
         print()
 
         raw_imp = forest.feature_importances_
@@ -16677,7 +16712,8 @@ def proc_gradboost_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
                         subsample: float = 1.0,
                         max_features: int | None = None,
                         loss: str | None = None,
-                        outvarimp: bool = False):
+                        outvarimp: bool = False,
+                        crossvalidate: int = 0):
     """PROC GRADBOOST — Gradient Boosting (sklearn), SAS-matched output."""
     import math
 
@@ -16732,6 +16768,13 @@ def proc_gradboost_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
         print(f"{'Root Average Squared Error':<50} {rase:>12.4f}")
         r2_str = f"{r2:.4f}" if not math.isnan(r2) else "          ."
         print(f"{'R-Square':<50} {r2_str:>12}")
+        if crossvalidate > 1:
+            from sklearn.model_selection import cross_val_score
+            from sklearn.ensemble import GradientBoostingRegressor as _GBR
+            cv_scores = cross_val_score(
+                _GBR(**{k: v for k, v in gb_kwargs.items() if k != "loss"} ),
+                X, y, cv=crossvalidate, scoring="neg_mean_squared_error")
+            print(f"{'CV ASE (' + str(crossvalidate) + '-fold)':<50} {float(-cv_scores.mean()):>12.4f}")
         print()
 
         raw_imp = gb.feature_importances_
@@ -16800,6 +16843,14 @@ def proc_gradboost_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
         print(ct.to_string())
         print()
         print(f"{'Percent Correct (Resubstitution)':<50} {(1-misclass)*100:>11.2f}%")
+        if crossvalidate > 1:
+            from sklearn.model_selection import cross_val_score
+            from sklearn.ensemble import GradientBoostingClassifier as _GBC
+            cv_scores = cross_val_score(
+                _GBC(**{k: v for k, v in gb_kwargs.items() if k != "loss"}),
+                X, y.to_numpy(), cv=crossvalidate, scoring="accuracy")
+            cv_misclass = float(1.0 - cv_scores.mean())
+            print(f"{'CV Misclassification Rate (' + str(crossvalidate) + '-fold)':<50} {cv_misclass:>11.4f}")
         print()
 
         raw_imp = gb.feature_importances_
@@ -22900,4 +22951,457 @@ def proc_ginside(points: pd.DataFrame, polygons=None,
             ))
         else:
             print("  By polygon: none")
+    return result
+
+
+# ── PROC HPKDE ─────────────────────────────────────────────────────────────
+
+def proc_hpkde_fit(df: pd.DataFrame, var_names: list,
+                   bandwidth: float | None = None,
+                   ngrid: int = 100) -> pd.DataFrame:
+    """PROC HPKDE — Kernel Density Estimation via scipy.stats.gaussian_kde.
+
+    For each variable in var_names, fits a Gaussian KDE (Silverman bandwidth
+    if BANDWIDTH= is omitted) on the complete-case column, evaluates it on
+    ngrid evenly-spaced points spanning [min, max], and prints a small
+    summary table (bandwidth, min/max/mean of the density).
+
+    Returns a long-format DataFrame with columns _VAR_, _VALUE_, _DENSITY_
+    (one block of ngrid rows per variable)."""
+    import scipy.stats as _sp_stats
+
+    print("                           The HPKDE Procedure")
+    print()
+
+    rows = []
+    for vname in var_names:
+        if vname not in df.columns:
+            raise RuntimeError(f"PROC HPKDE: variable {vname!r} not found in dataset")
+        series = pd.to_numeric(df[vname], errors="coerce").dropna()
+        if len(series) < 2:
+            raise RuntimeError(
+                f"PROC HPKDE: variable {vname!r} has fewer than 2 non-missing values"
+            )
+        bw_method = bandwidth if bandwidth is not None else "silverman"
+        kde = _sp_stats.gaussian_kde(series.to_numpy(), bw_method=bw_method)
+        x_min, x_max = float(series.min()), float(series.max())
+        grid = pd.np.linspace(x_min, x_max, ngrid) if hasattr(pd, "np") else \
+               __import__("numpy").linspace(x_min, x_max, ngrid)
+        import numpy as _np
+        grid = _np.linspace(x_min, x_max, ngrid)
+        density = kde(grid)
+        actual_bw = float(kde.factor * series.std(ddof=1))
+
+        print(f"Variable: {vname}")
+        print(f"  Bandwidth: {actual_bw:.6f}")
+        print(f"  N (non-missing): {len(series)}")
+        print(f"  Min Density: {density.min():.6f}  Max Density: {density.max():.6f}")
+        print()
+
+        for xi, di in zip(grid, density):
+            rows.append({"_VAR_": vname, "_VALUE_": float(xi), "_DENSITY_": float(di)})
+
+    return pd.DataFrame(rows)
+
+
+# ── PROC SCORECARD ─────────────────────────────────────────────────────────
+
+def proc_scorecard_fit(df: pd.DataFrame, dep_var: str, ind_vars: list,
+                       pdo: float = 20.0,
+                       odds: float = 1.0,
+                       points: float = 600.0) -> pd.DataFrame:
+    """PROC SCORECARD — credit scorecard points via logistic regression.
+
+    Maps log-odds from a fitted logistic model to a numeric score using the
+    standard credit-scoring linear transform:
+      score = offset - factor * ln_odds(x)
+    where:
+      factor = PDO / ln(2)
+      offset = POINTS + factor * ln(ODDS)
+      ln_odds(x) = intercept + beta_1*x_1 + ... + beta_p*x_p
+
+    dep_var must be binary (0/1 or two distinct numeric values) and
+    ind_vars are the WoE-transformed (or any numeric) predictors.
+
+    Prints "The SCORECARD Procedure", model coefficients, and score-formula
+    details.  Returns the input rows (complete cases) augmented with _SCORE_."""
+    import math as _math
+    import statsmodels.api as _sm
+
+    sub = df[[dep_var] + ind_vars].copy()
+    for col in ind_vars:
+        sub[col] = pd.to_numeric(sub[col], errors="coerce")
+    sub[dep_var] = pd.to_numeric(sub[dep_var], errors="coerce")
+    sub = sub.dropna()
+
+    if len(sub) < 2:
+        raise RuntimeError("PROC SCORECARD: too few complete observations")
+
+    levels = sorted(sub[dep_var].unique())
+    if len(levels) < 2:
+        raise RuntimeError("PROC SCORECARD: response must have at least 2 distinct levels")
+    event_val = levels[-1]
+    y_bin = (sub[dep_var] == event_val).astype(int)
+
+    X = _sm.add_constant(sub[ind_vars], has_constant="add")
+    model = _sm.Logit(y_bin, X).fit(disp=0)
+
+    factor = pdo / _math.log(2)
+    offset = points + factor * _math.log(max(odds, 1e-10))
+
+    print("                          The SCORECARD Procedure")
+    print()
+    print(f"PDO: {pdo}   Baseline Odds: {odds}   Baseline Points: {points:.1f}")
+    print(f"Scoring Factor (PDO/ln2): {factor:.4f}")
+    print(f"Scoring Offset: {offset:.4f}")
+    print()
+    print(f"{'Parameter':<25} {'Coefficient':>14} {'Score Weight':>14}")
+    print("-" * 55)
+    for pname in model.params.index:
+        coef = model.params[pname]
+        weight = -factor * coef
+        print(f"{pname:<25} {coef:>14.6f} {weight:>14.4f}")
+    print()
+
+    # Compute scores
+    intercept_pts = offset - factor * float(model.params["const"])
+    lin_pred = X.to_numpy() @ model.params.to_numpy()  # intercept + betas*x
+    scores = offset - factor * lin_pred
+
+    result = df.loc[sub.index].copy()
+    result["_SCORE_"] = scores
+    return result
+
+
+# ── PROC LOGISTIC ROCOUT= ──────────────────────────────────────────────────
+
+def proc_logistic_rocout(df: pd.DataFrame, response: str, prob_col: str,
+                          event: str = "1") -> pd.DataFrame:
+    """Build an ROC output dataset (_PROB_, _SENSIT_, _1MSPEC_, _C_) from a
+    scored dataset, matching SAS PROC LOGISTIC ROCOUT= column names."""
+    from sklearn.metrics import roc_curve, roc_auc_score
+
+    y_true_raw = pd.to_numeric(df[response], errors="coerce")
+    try:
+        event_val = float(event)
+    except (ValueError, TypeError):
+        event_val = event
+    y_bin = (y_true_raw == event_val).astype(int)
+    y_score = pd.to_numeric(df[prob_col], errors="coerce")
+
+    mask = y_bin.notna() & y_score.notna()
+    y_b = y_bin[mask].to_numpy()
+    y_s = y_score[mask].to_numpy()
+
+    if y_b.sum() == 0 or y_b.sum() == len(y_b):
+        raise RuntimeError("PROC LOGISTIC ROC: no variation in response within scored data")
+
+    fpr, tpr, thresholds = roc_curve(y_b, y_s)
+    auc = roc_auc_score(y_b, y_s)
+
+    rows = []
+    for prob, sens, spec in zip(thresholds, tpr, fpr):
+        rows.append({
+            "_PROB_": float(prob),
+            "_SENSIT_": float(sens),
+            "_1MSPEC_": float(spec),
+            "_C_": float(auc),
+        })
+    return pd.DataFrame(rows)
+
+
+# ── CROSSVALIDATE helpers for HPSPLIT/HPFOREST/GRADBOOST ──────────────────
+
+def _crossvalidate_tree(estimator_cls, X, y, n_folds: int, **kw) -> float:
+    """Return mean k-fold CV error (misclassification or MSE) for tree-based estimator."""
+    from sklearn.model_selection import cross_val_score
+    est = estimator_cls(**kw)
+    scores = cross_val_score(est, X, y, cv=n_folds,
+                             scoring="accuracy" if hasattr(est, "predict_proba") else "neg_mean_squared_error")
+    if scores.mean() > 0:
+        return float(1.0 - scores.mean())  # misclassification rate
+    return float(-scores.mean())  # MSE for regression
+
+
+# ── PROC HPSPLIT SCOREDATA= ────────────────────────────────────────────────
+
+def proc_hpsplit_score(train_df: pd.DataFrame, score_df: pd.DataFrame,
+                        class_var: str | None, var_names: list,
+                        max_depth: int | None = None,
+                        mode: str = "classification",
+                        minnodes: int | None = None,
+                        minleafsize: int | None = None,
+                        criterion: str | None = None,
+                        ccp_alpha: float = 0.0) -> pd.DataFrame:
+    """Fit on train_df, score score_df; return scored score_df rows."""
+    if mode == "regression":
+        from sklearn.tree import DecisionTreeRegressor
+        sub = train_df[var_names].apply(pd.to_numeric, errors="coerce").copy()
+        sub[class_var] = pd.to_numeric(train_df[class_var], errors="coerce")
+        mask = sub.notna().all(axis=1)
+        clean = sub[mask]
+        X_tr = clean[var_names].to_numpy()
+        y_tr = clean[class_var].to_numpy()
+        kw = {"max_depth": max_depth, "min_samples_split": minnodes or 2,
+              "min_samples_leaf": minleafsize or 1, "ccp_alpha": ccp_alpha}
+        if criterion and criterion in ("squared_error", "friedman_mse", "absolute_error", "poisson"):
+            kw["criterion"] = criterion
+        tree = DecisionTreeRegressor(**kw).fit(X_tr, y_tr)
+
+        sub2 = score_df[var_names].apply(pd.to_numeric, errors="coerce")
+        mask2 = sub2.notna().all(axis=1)
+        X_sc = sub2[mask2].to_numpy()
+        pred = tree.predict(X_sc)
+        result = score_df.loc[sub2[mask2].index].copy()
+        result["_PREDICTED_"] = pred
+    else:
+        from sklearn.tree import DecisionTreeClassifier
+        sub = train_df[var_names].apply(pd.to_numeric, errors="coerce").copy()
+        sub[class_var] = train_df[class_var].astype(str)
+        mask = sub.notna().all(axis=1) & train_df[class_var].notna()
+        clean = sub[mask]
+        X_tr = clean[var_names].to_numpy()
+        y_tr = clean[class_var].to_numpy()
+        kw = {"max_depth": max_depth, "min_samples_split": minnodes or 2,
+              "min_samples_leaf": minleafsize or 1, "ccp_alpha": ccp_alpha}
+        if criterion and criterion in ("gini", "entropy", "log_loss"):
+            kw["criterion"] = criterion
+        tree = DecisionTreeClassifier(**kw).fit(X_tr, y_tr)
+
+        sub2 = score_df[var_names].apply(pd.to_numeric, errors="coerce")
+        mask2 = sub2.notna().all(axis=1)
+        X_sc = sub2[mask2].to_numpy()
+        pred = tree.predict(X_sc)
+        result = score_df.loc[sub2[mask2].index].copy()
+        result["_INTO_"] = pred
+        proba = tree.predict_proba(X_sc)
+        for i, cls in enumerate(tree.classes_):
+            try:
+                cls_lbl = str(int(float(cls))) if float(cls) == int(float(cls)) else str(cls)
+            except (ValueError, OverflowError):
+                cls_lbl = str(cls)
+            result[f"P_{cls_lbl}"] = proba[:, i]
+    return result
+
+
+# ── PROC HPFOREST SCOREDATA= ───────────────────────────────────────────────
+
+def proc_hpforest_score(train_df: pd.DataFrame, score_df: pd.DataFrame,
+                         class_var: str | None, var_names: list,
+                         max_depth: int | None = None,
+                         n_estimators: int | None = None,
+                         mode: str = "classification",
+                         vars_to_try: int | None = None,
+                         leafsize: int | None = None) -> pd.DataFrame:
+    """Fit random forest on train_df, score score_df."""
+    if mode == "regression":
+        from sklearn.ensemble import RandomForestRegressor
+        sub = train_df[var_names].apply(pd.to_numeric, errors="coerce").copy()
+        sub[class_var] = pd.to_numeric(train_df[class_var], errors="coerce")
+        mask = sub.notna().all(axis=1)
+        clean = sub[mask]
+        kw = {"n_estimators": n_estimators or 100, "max_depth": max_depth,
+              "min_samples_leaf": leafsize or 1,
+              "max_features": vars_to_try, "random_state": 42}
+        forest = RandomForestRegressor(**kw).fit(
+            clean[var_names].to_numpy(), clean[class_var].to_numpy())
+        sub2 = score_df[var_names].apply(pd.to_numeric, errors="coerce")
+        mask2 = sub2.notna().all(axis=1)
+        pred = forest.predict(sub2[mask2].to_numpy())
+        result = score_df.loc[sub2[mask2].index].copy()
+        result["_PREDICTED_"] = pred
+    else:
+        from sklearn.ensemble import RandomForestClassifier
+        sub = train_df[var_names].apply(pd.to_numeric, errors="coerce").copy()
+        sub[class_var] = train_df[class_var].astype(str)
+        mask = sub.notna().all(axis=1) & train_df[class_var].notna()
+        clean = sub[mask]
+        kw = {"n_estimators": n_estimators or 100, "max_depth": max_depth,
+              "min_samples_leaf": leafsize or 1,
+              "max_features": vars_to_try, "random_state": 42}
+        forest = RandomForestClassifier(**kw).fit(
+            clean[var_names].to_numpy(), clean[class_var].to_numpy())
+        sub2 = score_df[var_names].apply(pd.to_numeric, errors="coerce")
+        mask2 = sub2.notna().all(axis=1)
+        X_sc = sub2[mask2].to_numpy()
+        pred = forest.predict(X_sc)
+        result = score_df.loc[sub2[mask2].index].copy()
+        result["_INTO_"] = pred
+        proba = forest.predict_proba(X_sc)
+        for i, cls in enumerate(forest.classes_):
+            try:
+                cls_lbl = str(int(float(cls))) if float(cls) == int(float(cls)) else str(cls)
+            except (ValueError, OverflowError):
+                cls_lbl = str(cls)
+            result[f"P_{cls_lbl}"] = proba[:, i]
+    return result
+
+
+# ── PROC GRADBOOST SCOREDATA= ──────────────────────────────────────────────
+
+def proc_gradboost_score(train_df: pd.DataFrame, score_df: pd.DataFrame,
+                          class_var: str | None, var_names: list,
+                          mode: str = "classification",
+                          ntrees: int = 100, max_depth: int = 3,
+                          learning_rate: float = 0.1,
+                          subsample: float = 1.0,
+                          max_features: int | None = None) -> pd.DataFrame:
+    """Fit gradient boosting on train_df, score score_df."""
+    kw = {"n_estimators": ntrees, "max_depth": max_depth,
+          "learning_rate": learning_rate, "subsample": subsample,
+          "max_features": max_features, "random_state": 42}
+    if mode == "regression":
+        from sklearn.ensemble import GradientBoostingRegressor
+        sub = train_df[var_names].apply(pd.to_numeric, errors="coerce").copy()
+        sub[class_var] = pd.to_numeric(train_df[class_var], errors="coerce")
+        mask = sub.notna().all(axis=1)
+        clean = sub[mask]
+        gb = GradientBoostingRegressor(**kw).fit(
+            clean[var_names].to_numpy(), clean[class_var].to_numpy())
+        sub2 = score_df[var_names].apply(pd.to_numeric, errors="coerce")
+        mask2 = sub2.notna().all(axis=1)
+        pred = gb.predict(sub2[mask2].to_numpy())
+        result = score_df.loc[sub2[mask2].index].copy()
+        result["_PREDICTED_"] = pred
+    else:
+        from sklearn.ensemble import GradientBoostingClassifier
+        sub = train_df[var_names].apply(pd.to_numeric, errors="coerce").copy()
+        sub[class_var] = train_df[class_var].astype(str)
+        mask = sub.notna().all(axis=1) & train_df[class_var].notna()
+        clean = sub[mask]
+        gb = GradientBoostingClassifier(**kw).fit(
+            clean[var_names].to_numpy(), clean[class_var].to_numpy())
+        sub2 = score_df[var_names].apply(pd.to_numeric, errors="coerce")
+        mask2 = sub2.notna().all(axis=1)
+        X_sc = sub2[mask2].to_numpy()
+        pred = gb.predict(X_sc)
+        result = score_df.loc[sub2[mask2].index].copy()
+        result["_INTO_"] = pred
+        proba = gb.predict_proba(X_sc)
+        for i, cls in enumerate(gb.classes_):
+            try:
+                cls_lbl = str(int(float(cls))) if float(cls) == int(float(cls)) else str(cls)
+            except (ValueError, OverflowError):
+                cls_lbl = str(cls)
+            result[f"P_{cls_lbl}"] = proba[:, i]
+    return result
+
+
+# ── PROC QUANTREG multiple quantiles ──────────────────────────────────────
+
+def proc_quantreg_multi(df: pd.DataFrame, y: str, xs: list,
+                         quantiles: list,
+                         out_stats: dict | None = None) -> pd.DataFrame | None:
+    """PROC QUANTREG with multiple quantile values in one run.
+
+    For each q in quantiles, fits statsmodels QuantReg(y ~ X) and prints a
+    summary table (Parameter, Estimate, Std Error, t Value, p Value) for each
+    quantile, labelled with the quantile value.  Returns the last-quantile
+    scored rows augmented with P_<q> columns when OUT= is requested."""
+    import statsmodels.api as _sm
+
+    sub = df[[y] + xs].apply(pd.to_numeric, errors="coerce").dropna()
+    if len(sub) < len(xs) + 2:
+        raise RuntimeError(
+            f"PROC QUANTREG: too few complete observations ({len(sub)})"
+        )
+    X = _sm.add_constant(sub[xs].to_numpy(), has_constant="add")
+    yv = sub[y].to_numpy()
+
+    print("                          The QUANTREG Procedure")
+    print()
+
+    result_last = None
+    for q in sorted(quantiles):
+        model = _sm.QuantReg(yv, X).fit(q=q, disp=0)
+        pred = model.predict(X)
+        print(f"Quantile = {q:.4f}")
+        print()
+        param_names = ["Intercept"] + xs
+        print(f"{'Parameter':<25} {'Estimate':>12} {'Std Error':>12} {'t Value':>10} {'Pr > |t|':>10}")
+        for i, pn in enumerate(param_names):
+            print(f"{pn:<25} {model.params[i]:>12.6f} {model.bse[i]:>12.6f} "
+                  f"{model.tvalues[i]:>10.3f} {model.pvalues[i]:>10.4f}")
+        print()
+
+        if out_stats is not None:
+            result_last = df.loc[sub.index].copy()
+            pred_col = out_stats.get("p", [f"P_{q:.2f}"])[0]
+            result_last[pred_col] = pred
+            resid_cols = out_stats.get("r", [])
+            for rc in resid_cols:
+                result_last[rc] = yv - pred
+
+    return result_last
+
+
+# ── PROC HPNEURAL multi-layer architecture ─────────────────────────────────
+
+def proc_hpneural_arch_fit(df: pd.DataFrame, class_var: str | None,
+                             var_names: list,
+                             hidden_layers: list,
+                             mode: str = "classification",
+                             learning_rate: float | None = None,
+                             maxiter: int | None = None,
+                             solver: str | None = None,
+                             activation: str | None = None,
+                             weight_decay: float | None = None) -> pd.DataFrame:
+    """PROC HPNEURAL with multi-layer ARCHITECTURE.
+
+    hidden_layers is a list of ints, e.g. [10, 5] for two hidden layers.
+    Thin wrapper that calls MLPClassifier/Regressor with hidden_layer_sizes
+    set to the architecture tuple."""
+    return proc_hpneural_fit(
+        df=df, class_var=class_var, var_names=var_names,
+        hidden=hidden_layers,
+        mode=mode,
+        learning_rate=learning_rate,
+        maxiter=maxiter,
+        solver=solver,
+        activation=activation,
+        weight_decay=weight_decay,
+    )
+
+
+# ── PROC GLMSELECT NFOLDS= cross-validation ────────────────────────────────
+
+def proc_glmselect_cv(df: pd.DataFrame, y: str, xs: list,
+                       selection: str = "lasso",
+                       nfolds: int = 5,
+                       out_stats: dict | None = None,
+                       outest: bool = False):
+    """PROC GLMSELECT with NFOLDS= k-fold cross-validation detail.
+
+    Extends proc_glmselect_fit by printing k-fold CV R-Square alongside the
+    training R-Square.  Passes through to proc_glmselect_fit for the actual
+    fit; just adds CV output."""
+    from sklearn.model_selection import cross_val_score
+    from sklearn.linear_model import LassoCV, ElasticNetCV, RidgeCV
+
+    sub = df[[y] + xs].apply(pd.to_numeric, errors="coerce").dropna()
+    if len(sub) < 2:
+        raise RuntimeError(
+            f"PROC GLMSELECT NFOLDS: too few complete observations ({len(sub)})"
+        )
+
+    x_mean, x_std = sub[xs].mean(), sub[xs].std(ddof=1)
+    X = ((sub[xs] - x_mean) / x_std).to_numpy()
+    yv = sub[y].to_numpy()
+
+    if selection == "elasticnet":
+        est = ElasticNetCV(l1_ratio=0.5, cv=nfolds)
+    elif selection == "ridge":
+        est = RidgeCV(cv=nfolds)
+    else:
+        est = LassoCV(cv=nfolds)
+
+    cv_scores = cross_val_score(est, X, yv, cv=nfolds, scoring="r2")
+    cv_r2 = float(cv_scores.mean())
+
+    # Delegate to main fit for printing and return value
+    result = proc_glmselect_fit(df, y, xs, selection=selection,
+                                 out_stats=out_stats, outest=outest)
+
+    print(f"Cross-Validation R-Square ({nfolds}-fold): {cv_r2:.4f}")
+    print()
     return result
