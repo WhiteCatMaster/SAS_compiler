@@ -15813,7 +15813,10 @@ def proc_stepdisc_fit(df: pd.DataFrame, class_var: str, var_names: list,
 
 def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
                       max_depth: int | None = None,
-                      mode: str = "classification") -> pd.DataFrame:
+                      mode: str = "classification",
+                      minnodes: int | None = None,
+                      minleafsize: int | None = None,
+                      criterion: str | None = None) -> pd.DataFrame:
     """PROC HPSPLIT — decision tree via scikit-learn, SAS-matched output."""
     import math
 
@@ -15831,7 +15834,11 @@ def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
         y = clean[class_var]
         if len(clean) == 0:
             raise RuntimeError("PROC HPSPLIT: no complete observations to fit a model")
-        tree = DecisionTreeRegressor(max_depth=max_depth, random_state=0)
+        reg_criterion = criterion if criterion in ("squared_error", "friedman_mse", "absolute_error", "poisson") else "squared_error"
+        tree = DecisionTreeRegressor(max_depth=max_depth, random_state=0,
+                                     min_samples_split=minnodes if minnodes else 2,
+                                     min_samples_leaf=minleafsize if minleafsize else 1,
+                                     criterion=reg_criterion)
         tree.fit(X, y)
         pred = tree.predict(X)
 
@@ -15898,7 +15905,11 @@ def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
             )
         if len(clean) == 0:
             raise RuntimeError("PROC HPSPLIT: no complete observations to fit a model")
-        tree = DecisionTreeClassifier(max_depth=max_depth, random_state=0)
+        cls_criterion = criterion if criterion in ("gini", "entropy", "log_loss") else "gini"
+        tree = DecisionTreeClassifier(max_depth=max_depth, random_state=0,
+                                      min_samples_split=minnodes if minnodes else 2,
+                                      min_samples_leaf=minleafsize if minleafsize else 1,
+                                      criterion=cls_criterion)
         tree.fit(X, y)
         pred = tree.predict(X)
 
@@ -15961,13 +15972,22 @@ def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
 def proc_hpforest_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
                        max_depth: int | None = None,
                        n_estimators: int | None = None,
-                       mode: str = "classification") -> pd.DataFrame:
+                       mode: str = "classification",
+                       vars_to_try: int | None = None,
+                       leafsize: int | None = None,
+                       oob: bool = False) -> pd.DataFrame:
     """PROC HPFOREST — random forest via scikit-learn, SAS-matched output."""
     import math
 
     kwargs = {"max_depth": max_depth, "random_state": 0}
     ntrees = n_estimators if n_estimators is not None else 100
     kwargs["n_estimators"] = ntrees
+    if vars_to_try is not None:
+        kwargs["max_features"] = vars_to_try
+    if leafsize is not None:
+        kwargs["min_samples_leaf"] = leafsize
+    if oob:
+        kwargs["oob_score"] = True
 
     print("                           The HPFOREST Procedure")
     print()
@@ -15998,6 +16018,8 @@ def proc_hpforest_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
         print(f"{'Number of Trees':<40} {ntrees:>6}")
         md_disp = str(max_depth) if max_depth is not None else "unlimited"
         print(f"{'Maximum Depth':<40} {md_disp:>6}")
+        if oob and hasattr(forest, "oob_score_"):
+            print(f"{'Out-of-Bag R-Square':<40} {forest.oob_score_:>6.4f}")
         print()
 
         print(_sas_center("Fit Statistics", 60))
@@ -16058,6 +16080,8 @@ def proc_hpforest_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
         print(f"{'Number of Trees':<40} {ntrees:>6}")
         md_disp = str(max_depth) if max_depth is not None else "unlimited"
         print(f"{'Maximum Depth':<40} {md_disp:>6}")
+        if oob and hasattr(forest, "oob_score_"):
+            print(f"{'Out-of-Bag Accuracy':<40} {forest.oob_score_:>6.4f}")
         print()
 
         print(_sas_center("Fit Statistics", 60))
@@ -16111,7 +16135,11 @@ def proc_hpforest_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
 def proc_hpneural_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
                        hidden: int | list = 10,
                        train_frac: float | None = None,
-                       mode: str = "classification") -> pd.DataFrame:
+                       mode: str = "classification",
+                       learning_rate: float | None = None,
+                       maxiter: int | None = None,
+                       solver: str | None = None,
+                       activation: str | None = None) -> pd.DataFrame:
     """PROC HPNEURAL — feedforward neural network via scikit-learn, SAS-matched output."""
     import math
 
@@ -16176,7 +16204,12 @@ def proc_hpneural_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
         else:
             X_train, X_val = X, None
             y_train, y_val = y, None
-        mlp = MLPRegressor(hidden_layer_sizes=hidden_sizes, random_state=0, max_iter=2000)
+        _act = {"tanh": "tanh", "relu": "relu", "sigmoid": "logistic", "logistic": "logistic"}.get(activation or "", "tanh")
+        _lr = learning_rate if learning_rate else 0.001
+        _solver = solver if solver in ("adam", "sgd", "lbfgs") else "adam"
+        mlp = MLPRegressor(hidden_layer_sizes=hidden_sizes, random_state=0,
+                           max_iter=maxiter or 2000, activation=_act,
+                           solver=_solver, learning_rate_init=_lr)
         mlp.fit(X_train, y_train)
         iters = mlp.n_iter_
 
@@ -16242,7 +16275,12 @@ def proc_hpneural_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
         else:
             X_train, X_val = X, None
             y_train, y_val = y, None
-        mlp = MLPClassifier(hidden_layer_sizes=hidden_sizes, random_state=0, max_iter=2000)
+        _act = {"tanh": "tanh", "relu": "relu", "sigmoid": "logistic", "logistic": "logistic"}.get(activation or "", "tanh")
+        _lr = learning_rate if learning_rate else 0.001
+        _solver = solver if solver in ("adam", "sgd", "lbfgs") else "adam"
+        mlp = MLPClassifier(hidden_layer_sizes=hidden_sizes, random_state=0,
+                            max_iter=maxiter or 2000, activation=_act,
+                            solver=_solver, learning_rate_init=_lr)
         mlp.fit(X_train, y_train)
         iters = mlp.n_iter_
         n_out = len(mlp.classes_)
@@ -16406,6 +16444,462 @@ def proc_hpclus_fit(df: pd.DataFrame, cols: list, k: int = 2,
     result = df.loc[mask].copy()
     result["cluster"] = labels
     return result
+
+
+def proc_svmachine_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
+                        mode: str = "classification",
+                        kernel: str = "rbf",
+                        c: float = 1.0,
+                        gamma: float | str = "scale",
+                        degree: int = 3,
+                        epsilon: float = 0.1,
+                        coef0: float = 0.0) -> pd.DataFrame:
+    """PROC SVMACHINE — Support Vector Machine, SAS-matched output."""
+    import math
+
+    print("                           The SVMACHINE Procedure")
+    print()
+
+    if mode == "regression":
+        from sklearn.svm import SVR
+        from sklearn.preprocessing import StandardScaler
+        sub = df[var_names].apply(pd.to_numeric, errors="coerce").copy()
+        y_raw = pd.to_numeric(df[class_var], errors="coerce")
+        sub[class_var] = y_raw
+        mask = sub.notna().all(axis=1)
+        clean = sub[mask]
+        X_raw = clean[var_names]
+        sc = StandardScaler()
+        X = sc.fit_transform(X_raw)
+        y = clean[class_var].to_numpy()
+        if len(clean) == 0:
+            raise RuntimeError("PROC SVMACHINE: no complete observations to fit a model")
+        svm = SVR(kernel=kernel, C=c, gamma=gamma, degree=degree,
+                  epsilon=epsilon, coef0=coef0)
+        svm.fit(X, y)
+        pred = svm.predict(X)
+        mse = float(((pred - y) ** 2).mean())
+        ase = mse
+        rase = math.sqrt(mse)
+        ss_res = float(((y - pred) ** 2).sum())
+        ss_tot = float(((y - float(y.mean())) ** 2).sum())
+        r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
+
+        print(f"Support Vector Regression for {class_var}")
+        print()
+        print(_sas_center("Model Information", 60))
+        print()
+        print(f"{'Kernel Function':<30} {kernel.upper()}")
+        print(f"{'Cost (C)':<30} {c}")
+        print(f"{'Epsilon':<30} {epsilon}")
+        print(f"{'Number of Support Vectors':<30} {len(svm.support_)}")
+        print()
+        print(_sas_center("Fit Statistics", 60))
+        print()
+        print(f"{'':>50}{'Training':>12}")
+        print(f"{'Average Squared Error':<50} {ase:>12.4f}")
+        print(f"{'Root Average Squared Error':<50} {rase:>12.4f}")
+        r2_str = f"{r2:.4f}" if not math.isnan(r2) else "          ."
+        print(f"{'R-Square':<50} {r2_str:>12}")
+        print()
+
+        # Predicted vs actual scatter
+        try:
+            import matplotlib.pyplot as plt
+            fig, ax = plt.subplots(figsize=(5.5, 5.5))
+            fig.patch.set_facecolor("white")
+            ax.scatter(y, pred, s=40, color="#4472C4", alpha=0.7, edgecolors="none")
+            lims = [min(y.min(), pred.min()), max(y.max(), pred.max())]
+            ax.plot(lims, lims, color="gray", lw=1, linestyle="--")
+            ax.set_xlabel(f"Actual {class_var}", fontsize=9)
+            ax.set_ylabel("Predicted", fontsize=9)
+            ax.set_title(f"SVMACHINE — Predicted vs Actual ({class_var})", fontsize=11, fontweight="bold")
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+            plt.tight_layout()
+            plt.show()
+        except Exception:
+            pass
+
+        result = df.loc[mask].copy()
+        result["_PREDICTED_"] = pred
+        return result
+    else:
+        from sklearn.svm import SVC
+        from sklearn.preprocessing import StandardScaler, LabelEncoder
+        sub = df[var_names].apply(pd.to_numeric, errors="coerce").copy()
+        sub[class_var] = df[class_var].astype(str)
+        mask = sub.notna().all(axis=1) & df[class_var].notna()
+        clean = sub[mask]
+        X_raw = clean[var_names]
+        sc = StandardScaler()
+        X = sc.fit_transform(X_raw)
+        y = clean[class_var].to_numpy()
+        levels = sorted(set(y))
+        if len(levels) < 2:
+            raise RuntimeError(
+                "PROC SVMACHINE: CLASS variable has fewer than 2 non-missing levels"
+            )
+        if len(clean) == 0:
+            raise RuntimeError("PROC SVMACHINE: no complete observations to fit a model")
+        svm = SVC(kernel=kernel, C=c, gamma=gamma, degree=degree,
+                  coef0=coef0, probability=True, random_state=0)
+        svm.fit(X, y)
+        pred = svm.predict(X)
+        misclass = float((pred != y).mean())
+        ase = float(pd.get_dummies(pd.Series(y), dtype=float)
+                    .subtract(pd.get_dummies(pd.Series(pred), dtype=float), fill_value=0)
+                    .pow(2).mean().mean())
+        n_sv = int(svm.support_vectors_.shape[0])
+        n_sv_per_class = dict(zip(svm.classes_, svm.n_support_))
+
+        print(f"Decision Boundary for {class_var}")
+        print()
+        print(_sas_center("Model Information", 60))
+        print()
+        print(f"{'Kernel Function':<30} {kernel.upper()}")
+        print(f"{'Cost (C)':<30} {c}")
+        print(f"{'Total Support Vectors':<30} {n_sv}")
+        for cls_lbl, n in sorted(n_sv_per_class.items()):
+            print(f"{'  '+str(cls_lbl):<30} {n}")
+        print()
+        print(_sas_center("Fit Statistics", 60))
+        print()
+        print(f"{'':>50}{'Training':>12}")
+        print(f"{'Misclassification Rate':<50} {misclass:>12.4f}")
+        print(f"{'Average Squared Error':<50} {ase:>12.4f}")
+        print()
+        print(_sas_center("Classification Table", 60))
+        print()
+        ct = pd.crosstab(pd.Series(y, name="From\\Predicted"),
+                          pd.Series(pred, name=""),
+                          margins=True, margins_name="Total")
+        print(ct.to_string())
+        print()
+        print(f"{'Percent Correct (Resubstitution)':<50} {(1-misclass)*100:>11.2f}%")
+        print()
+
+        # ROC for binary
+        if len(levels) == 2:
+            pos_label = levels[1]
+            proba = svm.predict_proba(X)
+            level_idx = list(svm.classes_).index(pos_label)
+            y_score = proba[:, level_idx]
+            y_bin = (y == pos_label).astype(int)
+            _plot_roc_curve(y_bin, y_score,
+                            title=f"SVMACHINE — ROC Curve for {class_var}={pos_label}")
+
+        result = df.loc[mask].copy()
+        result["_INTO_"] = pred
+        return result
+
+
+def proc_gradboost_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
+                        mode: str = "classification",
+                        ntrees: int = 100,
+                        max_depth: int = 3,
+                        learning_rate: float = 0.1,
+                        subsample: float = 1.0,
+                        max_features: int | None = None,
+                        loss: str | None = None) -> pd.DataFrame:
+    """PROC GRADBOOST — Gradient Boosting (sklearn), SAS-matched output."""
+    import math
+
+    print("                           The GRADBOOST Procedure")
+    print()
+
+    gb_kwargs = {
+        "n_estimators": ntrees,
+        "max_depth": max_depth,
+        "learning_rate": learning_rate,
+        "subsample": subsample,
+        "random_state": 0,
+    }
+    if max_features is not None:
+        gb_kwargs["max_features"] = max_features
+
+    if mode == "regression":
+        from sklearn.ensemble import GradientBoostingRegressor
+        valid_losses_reg = ("squared_error", "absolute_error", "huber", "quantile")
+        if loss and loss in valid_losses_reg:
+            gb_kwargs["loss"] = loss
+        sub = df[var_names].apply(pd.to_numeric, errors="coerce").copy()
+        y_raw = pd.to_numeric(df[class_var], errors="coerce")
+        sub[class_var] = y_raw
+        mask = sub.notna().all(axis=1)
+        clean = sub[mask]
+        X = clean[var_names]
+        y = clean[class_var]
+        if len(clean) == 0:
+            raise RuntimeError("PROC GRADBOOST: no complete observations to fit a model")
+        gb = GradientBoostingRegressor(**gb_kwargs)
+        gb.fit(X, y)
+        pred = gb.predict(X)
+        mse = float(((pred - y.to_numpy()) ** 2).mean())
+        ase = mse
+        rase = math.sqrt(mse)
+        ss_res = float(((y.to_numpy() - pred) ** 2).sum())
+        ss_tot = float(((y.to_numpy() - float(y.mean())) ** 2).sum())
+        r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
+
+        print(f"Gradient Boosting Regression for {class_var}")
+        print()
+        print(f"{'Number of Trees':<40} {ntrees:>6}")
+        print(f"{'Maximum Depth':<40} {max_depth:>6}")
+        print(f"{'Learning Rate':<40} {learning_rate:>6.4f}")
+        print(f"{'Subsampling Rate':<40} {subsample:>6.4f}")
+        print()
+        print(_sas_center("Fit Statistics", 60))
+        print()
+        print(f"{'':>50}{'Training':>12}")
+        print(f"{'Average Squared Error':<50} {ase:>12.4f}")
+        print(f"{'Root Average Squared Error':<50} {rase:>12.4f}")
+        r2_str = f"{r2:.4f}" if not math.isnan(r2) else "          ."
+        print(f"{'R-Square':<50} {r2_str:>12}")
+        print()
+
+        raw_imp = gb.feature_importances_
+        max_imp = max(raw_imp) if max(raw_imp) > 0 else 1.0
+        imp_rows = sorted(zip(var_names, raw_imp), key=lambda x: x[1], reverse=True)
+        print(_sas_center("Variable Importance", 60))
+        print()
+        print(f"{'Variable':<20}  {'Importance':>12}  {'Normalized Importance':>22}")
+        for vn, vi in imp_rows:
+            norm = vi / max_imp * 100
+            print(f"{vn:<20}  {vi:>12.5f}  {norm:>21.2f}%")
+        print()
+        _plot_variable_importance([r[0] for r in imp_rows], [r[1] for r in imp_rows],
+                                   title=f"GRADBOOST — Variable Importance (Regression for {class_var})")
+
+        result = df.loc[mask].copy()
+        result["_PREDICTED_"] = pred
+        return result
+    else:
+        from sklearn.ensemble import GradientBoostingClassifier
+        valid_losses_cls = ("log_loss", "exponential")
+        if loss and loss in valid_losses_cls:
+            gb_kwargs["loss"] = loss
+        sub = df[var_names].apply(pd.to_numeric, errors="coerce").copy()
+        sub[class_var] = df[class_var].astype(str)
+        mask = sub.notna().all(axis=1) & df[class_var].notna()
+        clean = sub[mask]
+        X = clean[var_names]
+        y = clean[class_var]
+        levels = sorted(y.unique())
+        if len(levels) < 2:
+            raise RuntimeError(
+                "PROC GRADBOOST: CLASS variable has fewer than 2 non-missing levels"
+            )
+        if len(clean) == 0:
+            raise RuntimeError("PROC GRADBOOST: no complete observations to fit a model")
+        gb = GradientBoostingClassifier(**gb_kwargs)
+        gb.fit(X, y)
+        pred = gb.predict(X)
+        misclass = float((pred != y.to_numpy()).mean())
+        ase = float(pd.get_dummies(pd.Series(y.to_numpy()), dtype=float)
+                    .subtract(pd.get_dummies(pd.Series(pred), dtype=float), fill_value=0)
+                    .pow(2).mean().mean())
+
+        print(f"Gradient Boosting Classification for {class_var}")
+        print()
+        print(f"{'Number of Trees':<40} {ntrees:>6}")
+        print(f"{'Maximum Depth':<40} {max_depth:>6}")
+        print(f"{'Learning Rate':<40} {learning_rate:>6.4f}")
+        print(f"{'Subsampling Rate':<40} {subsample:>6.4f}")
+        print()
+        print(_sas_center("Fit Statistics", 60))
+        print()
+        print(f"{'':>50}{'Training':>12}")
+        print(f"{'Misclassification Rate':<50} {misclass:>12.4f}")
+        print(f"{'Average Squared Error':<50} {ase:>12.4f}")
+        print()
+        print(_sas_center("Classification Table", 60))
+        print()
+        ct = pd.crosstab(pd.Series(y.to_numpy(), name="From\\Predicted"),
+                          pd.Series(pred, name=""),
+                          margins=True, margins_name="Total")
+        print(ct.to_string())
+        print()
+        print(f"{'Percent Correct (Resubstitution)':<50} {(1-misclass)*100:>11.2f}%")
+        print()
+
+        raw_imp = gb.feature_importances_
+        max_imp = max(raw_imp) if max(raw_imp) > 0 else 1.0
+        imp_rows = sorted(zip(var_names, raw_imp), key=lambda x: x[1], reverse=True)
+        print(_sas_center("Variable Importance", 60))
+        print()
+        print(f"{'Variable':<20}  {'Importance':>12}  {'Normalized Importance':>22}")
+        for vn, vi in imp_rows:
+            norm = vi / max_imp * 100
+            print(f"{vn:<20}  {vi:>12.5f}  {norm:>21.2f}%")
+        print()
+        _plot_variable_importance([r[0] for r in imp_rows], [r[1] for r in imp_rows],
+                                   title=f"GRADBOOST — Variable Importance (Classification for {class_var})")
+
+        if len(levels) == 2:
+            pos_label = levels[1]
+            proba = gb.predict_proba(X)
+            level_idx = list(gb.classes_).index(pos_label)
+            y_score = proba[:, level_idx]
+            y_bin = (y.to_numpy() == pos_label).astype(int)
+            _plot_roc_curve(y_bin, y_score,
+                            title=f"GRADBOOST — ROC Curve for {class_var}={pos_label}")
+
+        result = df.loc[mask].copy()
+        result["_INTO_"] = pred
+        return result
+
+
+def proc_assess(df: pd.DataFrame, response: str, prob_col: str,
+                 event: str = "1") -> None:
+    """PROC ASSESS — model assessment: ROC, Gains, Lift, K-S statistics."""
+    import math
+
+    print("                           The ASSESS Procedure")
+    print()
+
+    y_raw = df[response].astype(str).str.strip()
+    p_raw = pd.to_numeric(df[prob_col], errors="coerce")
+    mask = y_raw.notna() & p_raw.notna()
+    y_str = y_raw[mask]
+    p = p_raw[mask].to_numpy()
+    y_bin = (y_str == str(event)).astype(int).to_numpy()
+    n = len(y_bin)
+    n_events = int(y_bin.sum())
+    n_non = n - n_events
+
+    if n_events == 0 or n_non == 0:
+        print("NOTE: Response has only one class level; assessment statistics cannot be computed.")
+        return
+
+    # Sort by descending probability
+    order = p.argsort()[::-1]
+    p_sorted = p[order]
+    y_sorted = y_bin[order]
+
+    # AUC via trapezoidal rule
+    from sklearn.metrics import roc_curve, auc as _auc
+    fpr, tpr, thresholds = roc_curve(y_bin, p)
+    roc_auc = _auc(fpr, tpr)
+
+    # K-S statistic
+    cum_events = y_sorted.cumsum()
+    cum_non = (1 - y_sorted).cumsum()
+    ks_curve = abs(cum_events / n_events - cum_non / n_non)
+    ks_stat = float(ks_curve.max())
+    ks_depth = float((ks_curve.argmax() + 1) / n * 100)
+
+    print(_sas_center("Model Performance Statistics", 60))
+    print()
+    print(f"{'Event Variable':<40} {response}")
+    print(f"{'Event Value':<40} {event}")
+    print(f"{'Number of Observations':<40} {n}")
+    print(f"{'Number of Events':<40} {n_events}")
+    print(f"{'Number of Non-Events':<40} {n_non}")
+    print()
+    print(f"{'AUC (Area Under ROC Curve)':<40} {roc_auc:>12.4f}")
+    print(f"{'Gini Coefficient':<40} {2*roc_auc-1:>12.4f}")
+    print(f"{'Kolmogorov-Smirnov Statistic':<40} {ks_stat:>12.4f}")
+    print(f"{'K-S Depth (%)':<40} {ks_depth:>12.2f}")
+    print()
+
+    # Gains / Lift table (10 deciles)
+    n_deciles = min(10, n)
+    print(_sas_center("Gains and Lift Table", 60))
+    print()
+    print(f"{'Depth':>8}  {'Obs':>6}  {'Events':>8}  {'Gains%':>8}  {'Lift':>8}  {'Cum Lift':>10}")
+    baseline_rate = n_events / n
+    cum_ev = 0
+    for d in range(1, n_deciles + 1):
+        lo = int((d - 1) * n / n_deciles)
+        hi = int(d * n / n_deciles)
+        obs_d = hi - lo
+        if obs_d == 0:
+            continue
+        ev_d = int(y_sorted[lo:hi].sum())
+        cum_ev += ev_d
+        pct_depth = round(d / n_deciles * 100)
+        gains = cum_ev / n_events * 100
+        lift = (ev_d / obs_d) / baseline_rate if baseline_rate > 0 else 0
+        cum_lift = (cum_ev / hi) / baseline_rate if (baseline_rate > 0 and hi > 0) else 0
+        print(f"{pct_depth:>8}  {hi:>6}  {cum_ev:>8}  {gains:>8.2f}  {lift:>8.4f}  {cum_lift:>10.4f}")
+    print()
+
+    # ROC curve plot
+    _plot_roc_curve(y_bin, p, title=f"ASSESS — ROC Curve for {response}={event}")
+
+    # Gains/Lift chart
+    try:
+        import matplotlib.pyplot as plt
+        import numpy as np
+        fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+        fig.patch.set_facecolor("white")
+
+        depths_pct = []
+        gains_vals = []
+        lift_vals = []
+        cum_ev2 = 0
+        for d in range(1, n_deciles + 1):
+            lo = int((d - 1) * n / n_deciles)
+            hi = int(d * n / n_deciles)
+            obs_d = hi - lo
+            if obs_d == 0:
+                continue
+            ev_d = int(y_sorted[lo:hi].sum())
+            cum_ev2 += ev_d
+            depths_pct.append(round(d / n_deciles * 100))
+            gains_vals.append(cum_ev2 / n_events * 100)
+            lift_vals.append((cum_ev2 / hi) / baseline_rate if (baseline_rate > 0 and hi > 0) else 0)
+
+        ax = axes[0]
+        ax.plot([0] + depths_pct, [0] + gains_vals, color="#4472C4", lw=2, label="Model")
+        ax.plot([0, 100], [0, 100], color="gray", lw=1, linestyle="--", label="Random")
+        ax.set_xlabel("Depth (%)", fontsize=9)
+        ax.set_ylabel("Cumulative Gains (%)", fontsize=9)
+        ax.set_title("Cumulative Gains Chart", fontsize=11, fontweight="bold")
+        ax.legend(fontsize=8)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+        ax = axes[1]
+        ax.plot(depths_pct, lift_vals, color="#4472C4", lw=2, label="Model")
+        ax.axhline(1.0, color="gray", lw=1, linestyle="--", label="Baseline")
+        ax.set_xlabel("Depth (%)", fontsize=9)
+        ax.set_ylabel("Cumulative Lift", fontsize=9)
+        ax.set_title("Cumulative Lift Chart", fontsize=11, fontweight="bold")
+        ax.legend(fontsize=8)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+        plt.suptitle(f"ASSESS — {response} (Event={event})", fontsize=12, fontweight="bold")
+        plt.tight_layout()
+        plt.show()
+    except Exception:
+        pass
+
+    # K-S curve
+    try:
+        import matplotlib.pyplot as plt
+        import numpy as np
+        depths_all = (np.arange(1, n + 1) / n * 100)
+        cum_ev_all = y_sorted.cumsum()
+        cum_non_all = (1 - y_sorted).cumsum()
+        ks_all = abs(cum_ev_all / n_events - cum_non_all / n_non)
+        fig, ax = plt.subplots(figsize=(6, 4))
+        fig.patch.set_facecolor("white")
+        ax.plot(depths_all, cum_ev_all / n_events * 100, color="#4472C4", lw=2, label="Events")
+        ax.plot(depths_all, cum_non_all / n_non * 100, color="#ED7D31", lw=2, label="Non-Events")
+        ax.axvline(ks_depth, color="gray", linestyle="--", lw=1)
+        ax.set_xlabel("Depth (%)", fontsize=9)
+        ax.set_ylabel("Cumulative %", fontsize=9)
+        ax.set_title(f"K-S Curve (K-S={ks_stat:.4f} at {ks_depth:.1f}%)", fontsize=11, fontweight="bold")
+        ax.legend(fontsize=8)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        plt.tight_layout()
+        plt.show()
+    except Exception:
+        pass
 
 
 def proc_hpreg_fit(df: pd.DataFrame, y: str, xs: list,

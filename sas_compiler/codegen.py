@@ -2744,6 +2744,12 @@ class CodeGen:
             self._gen_proc_hpclus(proc)
         elif name == "hpreg":
             self._gen_proc_hpreg(proc)
+        elif name == "svmachine":
+            self._gen_proc_svmachine(proc)
+        elif name == "gradboost":
+            self._gen_proc_gradboost(proc)
+        elif name == "assess":
+            self._gen_proc_assess(proc)
         elif name == "robustreg":
             self._gen_proc_robustreg(proc)
         elif name == "quantreg":
@@ -10658,6 +10664,12 @@ class CodeGen:
             mode = "regression"
         maxdepth_raw = proc.options.get("maxdepth")
         max_depth = int(maxdepth_raw) if isinstance(maxdepth_raw, str) else None
+        minnodes_raw = proc.options.get("minnodes")
+        minnodes = int(minnodes_raw) if isinstance(minnodes_raw, str) else None
+        minleafsize_raw = proc.options.get("minleafsize")
+        minleafsize = int(minleafsize_raw) if isinstance(minleafsize_raw, str) else None
+        criterion_raw = proc.options.get("criterion") or proc.options.get("splitcrit")
+        criterion = str(criterion_raw).lower() if criterion_raw else None
         output_clause = self._clause(proc, "output")
         out = None
         out_raw = None
@@ -10671,7 +10683,8 @@ class CodeGen:
         self._gen_proc_filters(proc)
         self.w(
             f"_classified = _r.proc_hpsplit_fit(_df, {class_var!r}, {xs!r}, "
-            f"max_depth={max_depth!r}, mode={mode!r})"
+            f"max_depth={max_depth!r}, mode={mode!r}, minnodes={minnodes!r}, "
+            f"minleafsize={minleafsize!r}, criterion={criterion!r})"
         )
         if out:
             self._store_out(out_raw, out, "_classified")
@@ -10753,8 +10766,14 @@ class CodeGen:
             mode = "regression"
         maxdepth_raw = proc.options.get("maxdepth")
         max_depth = int(maxdepth_raw) if isinstance(maxdepth_raw, str) else None
-        ntrees_raw = proc.options.get("ntrees")
+        ntrees_raw = proc.options.get("ntrees") or proc.options.get("maxtrees")
         n_estimators = int(ntrees_raw) if isinstance(ntrees_raw, str) else None
+        vars_to_try_raw = proc.options.get("vars_to_try") or proc.options.get("mtry")
+        vars_to_try = int(vars_to_try_raw) if isinstance(vars_to_try_raw, str) else None
+        leafsize_raw = proc.options.get("leafsize") or proc.options.get("minleafsize")
+        leafsize = int(leafsize_raw) if isinstance(leafsize_raw, str) else None
+        oob_raw = proc.options.get("oob")
+        oob = str(oob_raw).upper() not in ("0", "NO", "FALSE") if oob_raw else False
         output_clause = self._clause(proc, "output")
         out = None
         out_raw = None
@@ -10768,7 +10787,8 @@ class CodeGen:
         self._gen_proc_filters(proc)
         self.w(
             f"_classified = _r.proc_hpforest_fit(_df, {class_var!r}, {xs!r}, "
-            f"max_depth={max_depth!r}, n_estimators={n_estimators!r}, mode={mode!r})"
+            f"max_depth={max_depth!r}, n_estimators={n_estimators!r}, mode={mode!r}, "
+            f"vars_to_try={vars_to_try!r}, leafsize={leafsize!r}, oob={oob!r})"
         )
         if out:
             self._store_out(out_raw, out, "_classified")
@@ -10915,11 +10935,35 @@ class CodeGen:
                 out = normalize_dsname(proc.options["out"])
                 out_raw = proc.options["out"]
 
+        # TRAIN statement: LEARNINGRATE=, MAXITER=, SOLVER=
+        train_clause = self._clause(proc, "train")
+        learning_rate = None
+        nn_maxiter = None
+        solver = None
+        activation = None
+        if train_clause:
+            ts = str(train_clause)
+            m = re.search(r"\blearningrate\s*=\s*([0-9]*\.?[0-9]+)", ts, re.I)
+            if m:
+                learning_rate = float(m.group(1))
+            m = re.search(r"\bmaxiter\s*=\s*(\d+)", ts, re.I)
+            if m:
+                nn_maxiter = int(m.group(1))
+            m = re.search(r"\bsolver\s*=\s*(\w+)", ts, re.I)
+            if m:
+                solver = m.group(1).lower()
+        # PROC-level ACTIVATION= (global default for hidden layers)
+        act_raw = proc.options.get("activation") or proc.options.get("act")
+        if act_raw:
+            activation = str(act_raw).lower()
+
         self.w(f"_df = {self._proc_src(proc, dsname)}")
         self._gen_proc_filters(proc)
         self.w(
             f"_classified = _r.proc_hpneural_fit(_df, {class_var!r}, {xs!r}, "
-            f"hidden={hidden!r}, train_frac={train_frac!r}, mode={mode!r})"
+            f"hidden={hidden!r}, train_frac={train_frac!r}, mode={mode!r}, "
+            f"learning_rate={learning_rate!r}, maxiter={nn_maxiter!r}, "
+            f"solver={solver!r}, activation={activation!r})"
         )
         if out:
             self._store_out(out_raw, out, "_classified")
@@ -11072,6 +11116,257 @@ class CodeGen:
         )
         if out:
             self._store_out(output_clause.get("out_raw"), out, "_scored")
+
+    def _gen_proc_svmachine(self, proc: A.ProcStep):
+        """PROC SVMACHINE — Support Vector Machine (sklearn SVC/SVR).
+
+        Syntax mirrors PROC HPSPLIT/HPFOREST:
+          proc svmachine data=ds;
+            class grp;                   /* classification; omit for regression */
+            input x1 x2 / level=int;     /* or: model y = x1 x2; */
+            target grp / level=nom;      /* or CLASS/MODEL form */
+          run;
+
+        Options (proc-level):
+          KERNEL=LINEAR|RBF|POLY|SIGMOID  (default RBF)
+          C=<value>                        cost/regularisation (default 1.0)
+          GAMMA=<value>                    RBF/poly gamma (default 'scale')
+          DEGREE=<n>                       poly kernel degree (default 3)
+          EPSILON=<value>                  SVR insensitive zone (default 0.1)
+          COEF0=<value>                    poly/sigmoid independent term
+        """
+        dsname = self._resolve_ds(proc)
+        input_clauses = [(k, v) for k, v in proc.clauses if k == "input"]
+        target_raw = self._clause(proc, "target")
+        class_clause = self._clause(proc, "class")
+        model_raw = self._clause(proc, "model")
+
+        mode = "classification"
+        if input_clauses or target_raw is not None:
+            if target_raw is None:
+                raise CodegenError("PROC SVMACHINE requires a TARGET statement")
+            target_text = str(target_raw).rstrip(";").strip()
+            level_part = "/".join(target_text.split("/")[1:])
+            if re.search(r"\blevel\s*=\s*int\b", level_part, re.I):
+                mode = "regression"
+            target_parts = target_text.split("/")[0].strip().split()
+            if target_parts and target_parts[0].lower() == "target":
+                target_parts = target_parts[1:]
+            if not target_parts:
+                raise CodegenError("PROC SVMACHINE TARGET statement has no variable")
+            class_var = target_parts[0].lower()
+            xs = []
+            for _, inp_raw in input_clauses:
+                inp_text = str(inp_raw).rstrip(";").split("/")[0].strip()
+                inp_parts = inp_text.split()
+                if inp_parts and inp_parts[0].lower() == "input":
+                    inp_parts = inp_parts[1:]
+                xs.extend(v.lower() for v in inp_parts if v)
+        elif model_raw is not None:
+            y, xs = self._parse_model_stmt(model_raw)
+            if class_clause is not None:
+                if len(class_clause) != 1:
+                    raise CodegenError(
+                        "PROC SVMACHINE requires a CLASS statement with exactly one variable"
+                    )
+                class_var = class_clause[0][0]
+                if y != class_var:
+                    raise CodegenError(
+                        f"PROC SVMACHINE: MODEL response {y!r} must match CLASS variable {class_var!r}"
+                    )
+            else:
+                class_var = y
+                mode = "regression"
+        else:
+            raise CodegenError("PROC SVMACHINE requires a MODEL or TARGET statement")
+
+        kernel = str(proc.options.get("kernel", "rbf")).lower()
+        c_raw = proc.options.get("c")
+        c = float(c_raw) if c_raw is not None else 1.0
+        gamma_raw = proc.options.get("gamma")
+        gamma = float(gamma_raw) if gamma_raw is not None and re.match(r"[0-9.]", str(gamma_raw)) else "scale"
+        degree_raw = proc.options.get("degree")
+        degree = int(degree_raw) if degree_raw is not None else 3
+        epsilon_raw = proc.options.get("epsilon")
+        epsilon = float(epsilon_raw) if epsilon_raw is not None else 0.1
+        coef0_raw = proc.options.get("coef0")
+        coef0 = float(coef0_raw) if coef0_raw is not None else 0.0
+
+        output_clause = self._clause(proc, "output")
+        out = None
+        out_raw = None
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            out_raw = output_clause.get("out_raw")
+        elif isinstance(proc.options.get("out"), str):
+            out = normalize_dsname(proc.options["out"])
+            out_raw = proc.options["out"]
+
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_scored = _r.proc_svmachine_fit(_df, {class_var!r}, {xs!r}, "
+            f"mode={mode!r}, kernel={kernel!r}, c={c!r}, gamma={gamma!r}, "
+            f"degree={degree!r}, epsilon={epsilon!r}, coef0={coef0!r})"
+        )
+        if out:
+            self._store_out(out_raw, out, "_scored")
+
+    def _gen_proc_gradboost(self, proc: A.ProcStep):
+        """PROC GRADBOOST — Gradient Boosting (sklearn GradientBoostingClassifier/Regressor).
+
+        Syntax mirrors PROC HPFOREST:
+          proc gradboost data=ds;
+            class grp;
+            model grp = x1 x2;         /* or INPUT/TARGET real-SAS form */
+          run;
+
+        Options (proc-level):
+          NTREES=<n>      number of boosting rounds (default 100)
+          MAXDEPTH=<n>    max depth per tree (default 3)
+          LEARNINGRATE=<v> shrinkage / eta (default 0.1)
+          SUBSAMPLE=<v>   row sub-sampling fraction (default 1.0)
+          MAXFEATURES=<n> columns per tree (default None = all)
+          LOSS=<name>     loss function (classification: log_loss|exponential;
+                          regression: squared_error|absolute_error|huber)
+        """
+        dsname = self._resolve_ds(proc)
+        input_clauses = [(k, v) for k, v in proc.clauses if k == "input"]
+        target_raw = self._clause(proc, "target")
+        class_clause = self._clause(proc, "class")
+        model_raw = self._clause(proc, "model")
+
+        mode = "classification"
+        if input_clauses or target_raw is not None:
+            if target_raw is None:
+                raise CodegenError("PROC GRADBOOST requires a TARGET statement")
+            target_text = str(target_raw).rstrip(";").strip()
+            level_part = "/".join(target_text.split("/")[1:])
+            if re.search(r"\blevel\s*=\s*int\b", level_part, re.I):
+                mode = "regression"
+            target_parts = target_text.split("/")[0].strip().split()
+            if target_parts and target_parts[0].lower() == "target":
+                target_parts = target_parts[1:]
+            if not target_parts:
+                raise CodegenError("PROC GRADBOOST TARGET statement has no variable")
+            class_var = target_parts[0].lower()
+            xs = []
+            for _, inp_raw in input_clauses:
+                inp_text = str(inp_raw).rstrip(";").split("/")[0].strip()
+                inp_parts = inp_text.split()
+                if inp_parts and inp_parts[0].lower() == "input":
+                    inp_parts = inp_parts[1:]
+                xs.extend(v.lower() for v in inp_parts if v)
+        elif model_raw is not None:
+            y, xs = self._parse_model_stmt(model_raw)
+            if class_clause is not None:
+                if len(class_clause) != 1:
+                    raise CodegenError(
+                        "PROC GRADBOOST requires a CLASS statement with exactly one variable"
+                    )
+                class_var = class_clause[0][0]
+                if y != class_var:
+                    raise CodegenError(
+                        f"PROC GRADBOOST: MODEL response {y!r} must match CLASS variable {class_var!r}"
+                    )
+            else:
+                class_var = y
+                mode = "regression"
+        else:
+            raise CodegenError("PROC GRADBOOST requires a MODEL or TARGET statement")
+
+        ntrees_raw = proc.options.get("ntrees") or proc.options.get("maxtrees")
+        ntrees = int(ntrees_raw) if ntrees_raw is not None else 100
+        maxdepth_raw = proc.options.get("maxdepth")
+        max_depth = int(maxdepth_raw) if maxdepth_raw is not None else 3
+        lr_raw = proc.options.get("learningrate") or proc.options.get("shrinkage")
+        learning_rate = float(lr_raw) if lr_raw is not None else 0.1
+        sub_raw = proc.options.get("subsample") or proc.options.get("samplingrate")
+        subsample = float(sub_raw) if sub_raw is not None else 1.0
+        mf_raw = proc.options.get("maxfeatures") or proc.options.get("vars_to_try")
+        max_features = int(mf_raw) if mf_raw is not None else None
+        loss_raw = proc.options.get("loss")
+        loss = str(loss_raw).lower() if loss_raw else None
+
+        output_clause = self._clause(proc, "output")
+        out = None
+        out_raw = None
+        if output_clause and output_clause.get("out"):
+            out = output_clause["out"]
+            out_raw = output_clause.get("out_raw")
+        elif isinstance(proc.options.get("out"), str):
+            out = normalize_dsname(proc.options["out"])
+            out_raw = proc.options["out"]
+
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_scored = _r.proc_gradboost_fit(_df, {class_var!r}, {xs!r}, "
+            f"mode={mode!r}, ntrees={ntrees!r}, max_depth={max_depth!r}, "
+            f"learning_rate={learning_rate!r}, subsample={subsample!r}, "
+            f"max_features={max_features!r}, loss={loss!r})"
+        )
+        if out:
+            self._store_out(out_raw, out, "_scored")
+
+    def _gen_proc_assess(self, proc: A.ProcStep):
+        """PROC ASSESS — model assessment (ROC, Gains, Lift, K-S).
+
+        Real SAS PROC ASSESS post-processes a scored dataset to produce
+        assessment plots and statistics. This compiler version accepts:
+
+          proc assess data=scored_ds;
+            var p_<event> / event='1' type=prob;  /* probability column */
+            response y;                            /* actual binary response */
+          run;
+
+        or the compact form:
+          proc assess data=scored_ds response=y event='1' var=p_y;
+
+        Prints: ROC table, Gains table, K-S statistic, AUC.
+        Plots:  ROC curve, Gains/Lift chart, K-S curve.
+        """
+        dsname = self._resolve_ds(proc)
+        var_clause = self._clause(proc, "var")
+        response_clause = self._clause(proc, "response")
+
+        # Support compact proc-level options as fallback
+        var_col = None
+        response_col = None
+        event_val = "1"
+        if var_clause:
+            var_col = var_clause[0][0]
+            # event= from slash options
+            var_text = str(var_clause)
+            m = re.search(r"\bevent\s*=\s*['\"]?(\w+)['\"]?", var_text, re.I)
+            if m:
+                event_val = m.group(1)
+        elif proc.options.get("var"):
+            var_col = str(proc.options["var"]).lower()
+        if response_clause:
+            # response clause is a raw string like 'response y;'
+            resp_text = str(response_clause).rstrip(";").strip()
+            resp_parts = resp_text.split()
+            # skip leading keyword 'response' if present
+            if resp_parts and resp_parts[0].lower() == "response":
+                resp_parts = resp_parts[1:]
+            response_col = resp_parts[0].lower() if resp_parts else None
+        elif proc.options.get("response"):
+            response_col = str(proc.options["response"]).lower()
+        if proc.options.get("event"):
+            event_val = str(proc.options["event"]).strip("'\"")
+
+        if not var_col:
+            raise CodegenError("PROC ASSESS requires a VAR statement naming the probability column")
+        if not response_col:
+            raise CodegenError("PROC ASSESS requires a RESPONSE statement naming the actual outcome column")
+
+        self.w(f"_df = {self._proc_src(proc, dsname)}")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_r.proc_assess(_df, response={response_col!r}, prob_col={var_col!r}, "
+            f"event={event_val!r})"
+        )
 
     def _gen_proc_distance(self, proc: A.ProcStep):
         """PROC DISTANCE: pairwise row-to-row distance/dissimilarity matrix
