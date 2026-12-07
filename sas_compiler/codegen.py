@@ -2704,6 +2704,8 @@ class CodeGen:
             self._gen_proc_transreg(proc)
         elif name == "hpdmdb":
             self._gen_proc_hpdmdb(proc)
+        elif name == "hpimpute":
+            self._gen_proc_hpimpute(proc)
         elif name == "optex":
             self._gen_proc_optex(proc)
         elif name == "timeid":
@@ -10676,6 +10678,16 @@ class CodeGen:
         minleafsize = int(minleafsize_raw) if isinstance(minleafsize_raw, str) else None
         criterion_raw = proc.options.get("criterion") or proc.options.get("splitcrit")
         criterion = str(criterion_raw).lower() if criterion_raw else None
+        # PRUNING=COSTCOMPLEXITY ALPHA= for cost-complexity pruning (ccp_alpha)
+        prune_raw = proc.options.get("pruning") or proc.options.get("prune")
+        ccp_alpha = 0.0
+        if prune_raw and str(prune_raw).lower() in ("costcomplexity", "cc"):
+            alpha_raw = proc.options.get("alpha")
+            if alpha_raw is not None:
+                try:
+                    ccp_alpha = float(alpha_raw)
+                except (TypeError, ValueError):
+                    raise CodegenError("PROC HPSPLIT ALPHA= requires a numeric value")
         output_clause = self._clause(proc, "output")
         out = None
         out_raw = None
@@ -10690,7 +10702,8 @@ class CodeGen:
         self.w(
             f"_classified = _r.proc_hpsplit_fit(_df, {class_var!r}, {xs!r}, "
             f"max_depth={max_depth!r}, mode={mode!r}, minnodes={minnodes!r}, "
-            f"minleafsize={minleafsize!r}, criterion={criterion!r})"
+            f"minleafsize={minleafsize!r}, criterion={criterion!r}, "
+            f"ccp_alpha={ccp_alpha!r})"
         )
         if out:
             self._store_out(out_raw, out, "_classified")
@@ -10947,6 +10960,7 @@ class CodeGen:
         nn_maxiter = None
         solver = None
         activation = None
+        weight_decay = None
         if train_clause:
             ts = str(train_clause)
             m = re.search(r"\blearningrate\s*=\s*([0-9]*\.?[0-9]+)", ts, re.I)
@@ -10958,6 +10972,9 @@ class CodeGen:
             m = re.search(r"\bsolver\s*=\s*(\w+)", ts, re.I)
             if m:
                 solver = m.group(1).lower()
+            m = re.search(r"\bweightdecay\s*=\s*([0-9]*\.?[0-9]+(?:e[+-]?\d+)?)", ts, re.I)
+            if m:
+                weight_decay = float(m.group(1))
         # PROC-level ACTIVATION= (global default for hidden layers)
         act_raw = proc.options.get("activation") or proc.options.get("act")
         if act_raw:
@@ -10969,7 +10986,8 @@ class CodeGen:
             f"_classified = _r.proc_hpneural_fit(_df, {class_var!r}, {xs!r}, "
             f"hidden={hidden!r}, train_frac={train_frac!r}, mode={mode!r}, "
             f"learning_rate={learning_rate!r}, maxiter={nn_maxiter!r}, "
-            f"solver={solver!r}, activation={activation!r})"
+            f"solver={solver!r}, activation={activation!r}, "
+            f"weight_decay={weight_decay!r})"
         )
         if out:
             self._store_out(out_raw, out, "_classified")
@@ -13954,6 +13972,60 @@ class CodeGen:
         )
         if out:
             self._store_out(out_raw, out, "_dmdb_out")
+
+    def _gen_proc_hpimpute(self, proc: A.ProcStep):
+        """PROC HPIMPUTE — High-Performance missing value imputation."""
+        self._validate_proc_options(
+            proc,
+            ("data", "out", "method", "constant", "obs", "firstobs"),
+            "HPIMPUTE",
+        )
+        self._validate_proc_clauses(proc, ("input", "class", "where"), "HPIMPUTE", "INPUT, CLASS, WHERE")
+        dsname = self._resolve_ds(proc)
+        out_raw = proc.options.get("out")
+        out = normalize_dsname(out_raw) if isinstance(out_raw, str) else dsname
+
+        # INPUT var /LEVEL=INT  for continuous variables
+        input_clauses = [(k, v) for k, v in proc.clauses if k == "input"]
+        int_vars = []
+        for _, inp_raw in input_clauses:
+            inp_text = str(inp_raw).rstrip(";").split("/")[0].strip()
+            inp_parts = inp_text.split()
+            if inp_parts and inp_parts[0].lower() == "input":
+                inp_parts = inp_parts[1:]
+            int_vars.extend(v.lower() for v in inp_parts if v)
+
+        # CLASS var  for nominal variables
+        class_clause = self._clause(proc, "class")
+        nom_vars = [n for n, _ in class_clause] if class_clause else []
+
+        if not int_vars and not nom_vars:
+            raise CodegenError("PROC HPIMPUTE requires at least one INPUT or CLASS statement")
+
+        method_raw = proc.options.get("method", "mean")
+        method = str(method_raw).lower()
+        if method not in ("mean", "median", "midrange", "mode", "constant"):
+            raise CodegenError(
+                f"PROC HPIMPUTE: METHOD={method_raw.upper()} is not supported "
+                "(supported: MEAN, MEDIAN, MIDRANGE, MODE, CONSTANT)"
+            )
+        constant = None
+        if method == "constant":
+            const_raw = proc.options.get("constant")
+            if const_raw is None:
+                raise CodegenError("PROC HPIMPUTE: METHOD=CONSTANT requires CONSTANT=")
+            try:
+                constant = float(const_raw)
+            except (TypeError, ValueError):
+                raise CodegenError("PROC HPIMPUTE: CONSTANT= requires a numeric value")
+
+        self.w(f"_df = ({self._proc_src(proc, dsname)}).copy()")
+        self._gen_proc_filters(proc)
+        self.w(
+            f"_df = _r.proc_hpimpute_fit(_df, {int_vars!r}, {nom_vars!r}, "
+            f"method={method!r}, constant={constant!r})"
+        )
+        self._store_out(out_raw, out, "_df")
 
     def _gen_proc_optex(self, proc: A.ProcStep):
         """Generate a focused D-optimal exact design with PROC OPTEX."""

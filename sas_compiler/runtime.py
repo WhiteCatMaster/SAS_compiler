@@ -15816,7 +15816,8 @@ def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
                       mode: str = "classification",
                       minnodes: int | None = None,
                       minleafsize: int | None = None,
-                      criterion: str | None = None) -> pd.DataFrame:
+                      criterion: str | None = None,
+                      ccp_alpha: float = 0.0) -> pd.DataFrame:
     """PROC HPSPLIT — decision tree via scikit-learn, SAS-matched output."""
     import math
 
@@ -15838,7 +15839,8 @@ def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
         tree = DecisionTreeRegressor(max_depth=max_depth, random_state=0,
                                      min_samples_split=minnodes if minnodes else 2,
                                      min_samples_leaf=minleafsize if minleafsize else 1,
-                                     criterion=reg_criterion)
+                                     criterion=reg_criterion,
+                                     ccp_alpha=ccp_alpha)
         tree.fit(X, y)
         pred = tree.predict(X)
 
@@ -15909,7 +15911,8 @@ def proc_hpsplit_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
         tree = DecisionTreeClassifier(max_depth=max_depth, random_state=0,
                                       min_samples_split=minnodes if minnodes else 2,
                                       min_samples_leaf=minleafsize if minleafsize else 1,
-                                      criterion=cls_criterion)
+                                      criterion=cls_criterion,
+                                      ccp_alpha=ccp_alpha)
         tree.fit(X, y)
         pred = tree.predict(X)
 
@@ -16153,7 +16156,8 @@ def proc_hpneural_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
                        learning_rate: float | None = None,
                        maxiter: int | None = None,
                        solver: str | None = None,
-                       activation: str | None = None) -> pd.DataFrame:
+                       activation: str | None = None,
+                       weight_decay: float | None = None) -> pd.DataFrame:
     """PROC HPNEURAL — feedforward neural network via scikit-learn, SAS-matched output."""
     import math
 
@@ -16223,7 +16227,8 @@ def proc_hpneural_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
         _solver = solver if solver in ("adam", "sgd", "lbfgs") else "adam"
         mlp = MLPRegressor(hidden_layer_sizes=hidden_sizes, random_state=0,
                            max_iter=maxiter or 2000, activation=_act,
-                           solver=_solver, learning_rate_init=_lr)
+                           solver=_solver, learning_rate_init=_lr,
+                           alpha=weight_decay if weight_decay is not None else 0.0001)
         mlp.fit(X_train, y_train)
         iters = mlp.n_iter_
 
@@ -16294,7 +16299,8 @@ def proc_hpneural_fit(df: pd.DataFrame, class_var: str | None, var_names: list,
         _solver = solver if solver in ("adam", "sgd", "lbfgs") else "adam"
         mlp = MLPClassifier(hidden_layer_sizes=hidden_sizes, random_state=0,
                             max_iter=maxiter or 2000, activation=_act,
-                            solver=_solver, learning_rate_init=_lr)
+                            solver=_solver, learning_rate_init=_lr,
+                            alpha=weight_decay if weight_decay is not None else 0.0001)
         mlp.fit(X_train, y_train)
         iters = mlp.n_iter_
         n_out = len(mlp.classes_)
@@ -21430,6 +21436,90 @@ def proc_hpdmdb_fit(df: pd.DataFrame, class_vars: list, var_names: list,
     print()
     print(f"NOTE: PROC HPDMDB processed {len(all_vars)} variable(s), {len(df)} observations.")
     return pd.DataFrame(rows)
+
+
+def proc_hpimpute_fit(df: pd.DataFrame, int_vars: list, nom_vars: list,
+                      method: str = "mean",
+                      constant: float | None = None) -> pd.DataFrame:
+    """PROC HPIMPUTE — High-Performance missing value imputation.
+
+    int_vars: continuous variables (LEVEL=INT). Imputed by METHOD=.
+    nom_vars: nominal/class variables (LEVEL=NOM). Imputed by MODE.
+    method: MEAN | MEDIAN | MIDRANGE | MODE | CONSTANT. CONSTANT requires constant=.
+    Returns the imputed DataFrame. Prints an imputation summary table.
+    """
+    result = df.copy()
+    method = str(method).lower()
+    valid = ("mean", "median", "midrange", "mode", "constant")
+    if method not in valid:
+        raise ValueError(
+            f"PROC HPIMPUTE: METHOD={method.upper()} is not supported "
+            f"(supported: {', '.join(m.upper() for m in valid)})"
+        )
+    if method == "constant" and constant is None:
+        raise ValueError("PROC HPIMPUTE: METHOD=CONSTANT requires a CONSTANT= value")
+
+    print("                           The HPIMPUTE Procedure")
+    print()
+    print(f"{'Variable':<20} {'Type':<10} {'NMiss':<8} {'Imputed With':<20}")
+    print("-" * 60)
+
+    # Impute continuous variables
+    for col in int_vars:
+        if col not in result.columns:
+            continue
+        series = pd.to_numeric(result[col], errors="coerce")
+        n_miss = int(series.isna().sum())
+        clean = series.dropna()
+        if n_miss == 0:
+            result[col] = series
+            print(f"{col:<20} {'INT':<10} {0:<8} {'(none)':<20}")
+            continue
+        if method == "mean":
+            fill = float(clean.mean()) if len(clean) else 0.0
+            label = f"Mean={fill:.4f}"
+        elif method == "median":
+            fill = float(clean.median()) if len(clean) else 0.0
+            label = f"Median={fill:.4f}"
+        elif method == "midrange":
+            fill = float((clean.min() + clean.max()) / 2) if len(clean) else 0.0
+            label = f"Midrange={fill:.4f}"
+        elif method == "mode":
+            mode_v = clean.mode()
+            fill = float(mode_v.iloc[0]) if len(mode_v) else 0.0
+            label = f"Mode={fill:.4f}"
+        else:  # constant
+            fill = float(constant)
+            label = f"Constant={fill:.4f}"
+        result[col] = series.fillna(fill)
+        print(f"{col:<20} {'INT':<10} {n_miss:<8} {label:<20}")
+
+    # Impute nominal variables by mode
+    for col in nom_vars:
+        if col not in result.columns:
+            continue
+        series = result[col].astype(str).replace({"nan": pd.NA, ".": pd.NA})
+        n_miss = int(series.isna().sum())
+        if n_miss == 0:
+            print(f"{col:<20} {'NOM':<10} {0:<8} {'(none)':<20}")
+            continue
+        clean = series.dropna()
+        mode_v = clean.mode()
+        fill = str(mode_v.iloc[0]) if len(mode_v) else ""
+        result[col] = series.fillna(fill)
+        print(f"{col:<20} {'NOM':<10} {n_miss:<8} {f'Mode={fill!r}':<20}")
+
+    print()
+    total_int_miss = sum(
+        int(pd.to_numeric(df[c], errors="coerce").isna().sum())
+        for c in int_vars if c in df.columns
+    )
+    total_nom_miss = sum(
+        int(df[c].astype(str).replace({"nan": pd.NA, ".": pd.NA}).isna().sum())
+        for c in nom_vars if c in df.columns
+    )
+    print(f"NOTE: PROC HPIMPUTE imputed {total_int_miss + total_nom_miss} missing value(s).")
+    return result
 
 
 def _nested_group_stats(values: pd.Series, keys: list[pd.Series]):
